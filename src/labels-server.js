@@ -582,6 +582,8 @@ async function startLabelsServer(options) {
           : `Labels on ${url} is too old for shop Print — replacing foreign Labels process ${stale.pid}.`,
       );
       try {
+        const stopUnit = options.stopUserLabelsServiceFn || stopUserLabelsService;
+        await stopUnit();
         killLabelsProcess(stale.pid, null);
         if (ownerFile) clearOwnerRecord(ownerFile);
       } catch (error) {
@@ -763,18 +765,54 @@ async function startLabelsServer(options) {
   };
 }
 
+/**
+ * Stop Manjaro user labels.service before replacing a stale :8080 owner.
+ * Legacy units pointed at ~/label-connect; leaving the unit running races Tools.
+ * Best-effort — missing systemctl / inactive unit is fine.
+ */
+function stopUserLabelsService({
+  platform = process.platform,
+  execFileFn,
+  unit = "labels.service",
+} = {}) {
+  if (platform !== "linux") return Promise.resolve({ stopped: false, reason: "not-linux" });
+  const execFile = execFileFn || require("node:child_process").execFile;
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        "systemctl",
+        ["--user", "stop", unit],
+        { encoding: "utf8", timeout: 8000 },
+        (error) => {
+          resolve(error ? { stopped: false, reason: String(error.message || error) } : { stopped: true });
+        },
+      );
+    } catch (error) {
+      resolve({ stopped: false, reason: String(error && error.message ? error.message : error) });
+    }
+  });
+}
+
 function killLabelsProcess(pid, child) {
   if (process.platform === "win32") {
-    if (child) child.kill();
-    else process.kill(pid);
+    try {
+      if (child) child.kill();
+      else process.kill(pid);
+    } catch {
+      // already gone
+    }
     return;
   }
   try {
     // Detached: the server leads its own process group.
     process.kill(-pid, "SIGTERM");
   } catch {
-    if (child) child.kill("SIGTERM");
-    else process.kill(pid, "SIGTERM");
+    try {
+      if (child) child.kill("SIGTERM");
+      else process.kill(pid, "SIGTERM");
+    } catch {
+      // already gone (ESRCH) — port wait still decides readiness
+    }
   }
 }
 
@@ -832,4 +870,5 @@ module.exports = {
   ensureLabelsDepsAsync,
   startLabelsServer,
   stopLabelsServer,
+  stopUserLabelsService,
 };

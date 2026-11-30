@@ -75,6 +75,7 @@ From **1.5.9**, Black Forest Tools **owns the Labels print service** (no day-to-
 
 - Vendored under [`labels/`](labels/) (synced from [label-connect](https://github.com/BlackForestPorsche/label-connect)).
 - On Tools start: probe `127.0.0.1:8080`; if empty, spawn `node labels/server.mjs` (system Node, CUPS / Windows PrintTo unchanged). **Adopts** an already-running server (e.g. Manjaro `labels.service`).
+- Manjaro install (`install-manjaro.sh` / `install-labels-service.sh`) points **systemd --user `labels.service`** at the vendored `labels/server.mjs` so reboot does not bring back a stale `~/label-connect` on `:8080`.
 - Desk extension keeps `POST /api/print-ro` to localhost — unchanged API.
 - Print / settings **buttons** belong on the shop site — Tools does not embed Labels UI chrome.
 - Thin menu: **Labels → status / restart** only.
@@ -82,6 +83,7 @@ From **1.5.9**, Black Forest Tools **owns the Labels print service** (no day-to-
 
 ```bash
 npm run ensure-labels
+bash scripts/install-labels-service.sh
 npm run sync-labels -- ~/label-connect
 ```
 
@@ -165,6 +167,7 @@ What Tools does on Windows, matching Manjaro:
 - **Create RO CORS (1.5.44):** Desk `chrome-extension://` / `moz-extension://` Origins may `POST /api/print-ro` again. Tools 1.5.42 hardened non-shop POST to `origin_not_allowed`, which blocked Create RO after the vendored Labels server owned `:8080`. Shop live print-ro stays dry-run-only.
 - **Pirate idle toggle (1.5.45):** **Settings → Pirate idle overlay** (default on) turns off automatic idle ships on weaker PCs. Preference is saved on the desk. **Launch pirate game** still starts combat when idle is off.
 - **Labels CUPS queue (1.5.46):** Linux Labels finds the LabelWriter even when CUPS renamed it (`LabelWriter-550` instead of `LabelWriter550`) and always prints with `lp -d <that queue>` — it never changes the OS default printer (shop HP / HP9130e stays default). Override with `LABELS_PRINTER` if more than one DYMO queue is installed.
+- **Labels service (1.5.47):** Manjaro `labels.service` is rewritten to the vendored Labels tree on install/update, so boot no longer starts legacy `~/label-connect` (wrong CUPS queue name + Desk/shop CORS 403). Tools also `systemctl --user stop labels.service` before replacing a stale `:8080` owner.
 - **Look (1.5.36):** the Yard says what each refit does, what it costs, and how far it is fitted; the wreck screen hides the helm readout behind it and scrolls as one page; ships already on the sea hold fire for 2.5 seconds when you take the helm. The Shop Widget has named buttons (Refresh, Tools, Lock), names with capitals, a "Loading…" state, its own words for an empty lot, book, or notes, and an unlock form that fits the window.
 - **Follow AllData (1.5.37):** **Settings → Follow AllData R/O** (off by default). When on, Desk posting an RO to Tools on `127.0.0.1:8788/v1/follow` opens that job on the shop site at `/job?ro=…` (optional `tab`). Labels still print if Follow fails.
 - **Follow no-flash (1.5.38):** repeated `/v1/follow` pings for the same RO and tab no longer reload `/job` — only a new RO or tab change navigates.

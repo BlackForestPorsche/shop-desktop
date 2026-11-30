@@ -228,6 +228,7 @@ test("startLabelsServer replaces a foreign Labels process that lacks shop Print 
   const appRoot = path.join(__dirname, "..");
   const ownerFile = tmpOwnerFile();
   let killed = 0;
+  let unitStopped = 0;
   let spawnCalled = false;
   const handle = await startLabelsServer({
     appRoot,
@@ -243,6 +244,10 @@ test("startLabelsServer replaces a foreign Labels process that lacks shop Print 
       version: "",
       foreign: true,
     }),
+    stopUserLabelsServiceFn: async () => {
+      unitStopped += 1;
+      return { stopped: true };
+    },
     waitUntilDownFn: async () => {
       killed += 1;
       return true;
@@ -254,6 +259,7 @@ test("startLabelsServer replaces a foreign Labels process that lacks shop Print 
       return { pid: 4242, unref() {}, on() {}, kill() {} };
     },
   });
+  assert.equal(unitStopped, 1);
   assert.equal(killed, 1);
   assert.equal(spawnCalled, true);
   assert.equal(handle.ok, true);
@@ -277,6 +283,7 @@ test("startLabelsServer respawns when Tools-owned Labels lacks shop Print CORS",
       entry: labelsServerEntry(path.join(appRoot, "labels")),
       version: "1.5.0",
     }),
+    stopUserLabelsServiceFn: async () => ({ stopped: true }),
     waitUntilDownFn: async () => true,
     waitFn: async () => true,
     ensureDepsFn: () => ({ ok: true, installed: false }),
@@ -289,6 +296,25 @@ test("startLabelsServer respawns when Tools-owned Labels lacks shop Print CORS",
   assert.equal(handle.ok, true);
   assert.equal(handle.owned, true);
   assert.equal(handle.adopted, false);
+});
+
+test("stopUserLabelsService skips non-Linux and invokes systemctl --user stop", async () => {
+  const { stopUserLabelsService } = require("../src/labels-server");
+  const skip = await stopUserLabelsService({ platform: "win32" });
+  assert.equal(skip.stopped, false);
+  assert.equal(skip.reason, "not-linux");
+
+  let seen;
+  const ok = await stopUserLabelsService({
+    platform: "linux",
+    execFileFn: (bin, args, opts, cb) => {
+      seen = { bin, args };
+      cb(null, "", "");
+    },
+  });
+  assert.equal(ok.stopped, true);
+  assert.equal(seen.bin, "systemctl");
+  assert.deepEqual(seen.args, ["--user", "stop", "labels.service"]);
 });
 
 test("stopLabelsServer never touches a server Tools did not start", () => {
