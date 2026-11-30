@@ -23,6 +23,7 @@ chmod +x \
   "$ROOT/scripts/install-manjaro.sh" \
   "$ROOT/scripts/ensure-electron.sh" \
   "$ROOT/scripts/ensure-labels.sh" \
+  "$ROOT/scripts/install-labels-service.sh" \
   "$ROOT/scripts/sync-labels-vendor.sh" \
   "$ROOT/scripts/enable-tools-autostart.sh" \
   "$ROOT/scripts/disable-tools-autostart.sh" \
@@ -41,6 +42,9 @@ fi
 
 echo "Installing Labels server dependencies..."
 bash "$ROOT/scripts/ensure-labels.sh"
+
+echo "Pointing labels.service at vendored Labels (LabelWriter-550 + Desk CORS)..."
+bash "$ROOT/scripts/install-labels-service.sh"
 
 echo "Installing the window runtime..."
 bash "$ROOT/scripts/ensure-electron.sh"
@@ -96,7 +100,7 @@ fi
 echo "Black Forest Tools is in the application menu."
 echo "Command: blackforest-tools"
 echo "Firefox signed-in: blackforest-firefox-signed-in (or Shop → Open in Firefox signed in)"
-echo "Labels service: starts with Tools on :8080 (adopts existing labels.service) — Labels → status / restart"
+echo "Labels service: systemd --user labels.service → vendored labels/ on :8080 (Tools adopts when open)"
 echo "If the command is not found, log out once, or open it from the menu."
 
 if [[ "$ENABLE_AUTOSTART" -eq 1 ]]; then
