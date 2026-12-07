@@ -31,6 +31,7 @@ function installedRevisionLabel() {
  *   onHardReload: () => void,
  *   onCheckSiteUpdates: () => void,
  *   onCheckAppUpdates: () => void,
+ *   onApplyShopLook?: () => void,
  *   onLaunchPirateGame?: () => void,
  *   onPirateLeaderboard?: () => void,
  *   pirateIdleOverlayEnabled?: boolean,
@@ -117,6 +118,16 @@ function buildAppMenuTemplate(handlers) {
           label: "Check for updates",
           click: handlers.onCheckAppUpdates,
         },
+        ...(typeof handlers.onApplyShopLook === "function"
+          ? [
+              {
+                label: "Apply shop look…",
+                toolTip:
+                  "Explicit one-shot: wallpaper, printer pointers, Tools autostart, Desk policy checklist. Not covert; boot logo out of scope.",
+                click: handlers.onApplyShopLook,
+              },
+            ]
+          : []),
         { type: "separator" },
         ...followItem,
         ...(typeof handlers.onTogglePirateIdleOverlay === "function"
