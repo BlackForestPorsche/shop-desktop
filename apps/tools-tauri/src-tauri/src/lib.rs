@@ -4,6 +4,7 @@ pub mod desk_bridge;
 pub mod labels;
 pub mod labels_native;
 pub mod lock_latch;
+pub mod migrate_login;
 pub mod pirate_pref;
 pub mod revision;
 pub mod services;
@@ -725,6 +726,11 @@ pub fn run() {
                 desk_bridge::bridge_port(),
                 labels::labels_port(),
                 desk_bridge::side_by_side_enabled()
+            ));
+            let migration = migrate_login::ensure_login_migration();
+            crash_log::info(format!(
+                "login migration had_shared_session={}",
+                migration.had_shared_session
             ));
 
             let handle = app.handle().clone();
