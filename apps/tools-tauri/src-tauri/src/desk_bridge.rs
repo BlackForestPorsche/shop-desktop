@@ -548,18 +548,26 @@ pub async fn start_desk_session_bridge(state: Arc<BridgeState>) -> anyhow::Resul
 mod tests {
     use super::*;
     use crate::session::{ensure_session_dir, write_session};
-    use std::sync::Once;
+    use parking_lot::Mutex;
+    use std::sync::OnceLock;
 
-    static ENV_LOCK: Once = Once::new();
+    /// Serialize bridge HTTP tests — they share on-disk session/latch via env override.
+    fn test_lock() -> parking_lot::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(())).lock()
+    }
 
     async fn boot_test_bridge() -> BridgeHandle {
-        ENV_LOCK.call_once(|| {});
-        // Isolate session dir via temp XDG when possible — tests use real paths carefully.
+        let dir = tempfile::tempdir().expect("temp session dir");
+        // Keep the TempDir alive for the process by leaking; tests are short-lived.
+        let path = dir.path().to_path_buf();
+        std::mem::forget(dir);
+        std::env::set_var("BF_TOOLS_SESSION_DIR", &path);
         let _ = ensure_session_dir();
         let _ = clear_session();
         lock_latch::clear_latch();
         let state = Arc::new(BridgeState::default());
-        // Bind ephemeral by setting env — use port 0 via direct bind in test helper.
+        // Bind ephemeral (port 0).
         start_on_port(state, 0).await.expect("bind")
     }
 
@@ -587,6 +595,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_and_session_round_trip() {
+        let _guard = test_lock();
         let bridge = boot_test_bridge().await;
         let base = format!("http://127.0.0.1:{}", bridge.port);
 
@@ -642,6 +651,7 @@ mod tests {
 
     #[tokio::test]
     async fn publish_and_lock() {
+        let _guard = test_lock();
         let bridge = boot_test_bridge().await;
         let base = format!("http://127.0.0.1:{}", bridge.port);
         let client = reqwest::Client::new();

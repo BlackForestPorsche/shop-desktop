@@ -48,6 +48,12 @@ pub fn data_home() -> PathBuf {
 }
 
 pub fn session_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("BF_TOOLS_SESSION_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
     if cfg!(windows) {
         dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"))
