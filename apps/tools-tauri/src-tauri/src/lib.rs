@@ -1,0 +1,554 @@
+pub mod desk_bridge;
+pub mod labels;
+pub mod lock_latch;
+pub mod revision;
+pub mod services;
+pub mod session;
+pub mod shop_api;
+
+use labels::LabelsHandle;
+use lock_latch::accepts_publish;
+use revision::{check_git_update, revision_label};
+use serde::Deserialize;
+use services::{follow_enabled, set_follow_enabled, start_core_services, RuntimeServices};
+use session::{
+    clear_session, read_session, shop_home_from_env, write_session, WidgetSession, SHOP_BASE,
+};
+use shop_api::{exchange_widget_session, mint_widget_session};
+use tauri::{
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
+    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder,
+};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+
+pub struct AppState {
+    pub services: RuntimeServices,
+    pub labels: parking_lot::RwLock<LabelsHandle>,
+}
+
+const INJECT_JS: &str = include_str!("inject.js");
+
+fn parse_unlock_session(body: &str) -> Option<WidgetSession> {
+    let data: serde_json::Value = serde_json::from_str(body).ok()?;
+    let obj = data.as_object()?;
+    // Nested unlock shapes
+    let root = obj
+        .get("result")
+        .and_then(|v| v.as_object())
+        .unwrap_or(obj);
+    let token = root
+        .get("token")
+        .or_else(|| root.get("widgetToken"))
+        .or_else(|| root.get("accessToken"))
+        .or_else(|| root.get("bearer"))
+        .and_then(|v| v.as_str())?;
+    let expires_at = root
+        .get("expiresAt")
+        .or_else(|| root.get("widgetExpiresAt"))
+        .and_then(|v| v.as_str())?;
+    Some(WidgetSession {
+        token: token.to_string(),
+        expires_at: expires_at.to_string(),
+        person: root
+            .get("person")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_lowercase(),
+        role: root
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        login_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    })
+}
+
+fn parse_person_pin(body: &str) -> Option<(String, String)> {
+    // form or json
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        let person = v
+            .get("person")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let pin = v.get("pin").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if !person.is_empty() && !pin.is_empty() {
+            return Some((person, pin));
+        }
+    }
+    let mut person = String::new();
+    let mut pin = String::new();
+    for part in body.split('&') {
+        let mut kv = part.splitn(2, '=');
+        let k = kv.next().unwrap_or("");
+        let v = kv.next().unwrap_or("");
+        let decoded = urlencoding_decode(v);
+        if k == "person" {
+            person = decoded.trim().to_lowercase();
+        } else if k == "pin" {
+            pin = decoded;
+        }
+    }
+    if !person.is_empty() && !pin.is_empty() {
+        Some((person, pin))
+    } else {
+        None
+    }
+}
+
+fn urlencoding_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = &s[i + 1..i + 3];
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn inject_gate_cookie(app: &AppHandle, gate_token: &str) -> Result<(), String> {
+    if gate_token.is_empty() {
+        return Ok(());
+    }
+    let Some(window) = app.get_webview_window("main") else {
+        return Err("no main window".into());
+    };
+    // Prefer cookie API when available; also set via document as fallback after navigation.
+    let script = format!(
+        r#"(function(){{try{{document.cookie="bf_shop_gate={}; path=/; Secure; SameSite=None";}}catch(e){{}}}})();"#,
+        gate_token.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    window.eval(&script).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn exchange_and_inject(app: AppHandle, token: String) {
+    match exchange_widget_session(&token).await {
+        Ok(ex) => {
+            if let Err(err) = inject_gate_cookie(&app, &ex.gate_token).await {
+                eprintln!("gate cookie inject: {err}");
+            } else if let Some(win) = app.get_webview_window("main") {
+                let _ = win.eval("location.reload()");
+            }
+        }
+        Err(err) => eprintln!("exchange failed: {err}"),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BodyPayload {
+    body: String,
+}
+
+#[tauri::command]
+fn shop_lock(app: AppHandle, state: State<AppState>) {
+    if let Some(session) = read_session() {
+        lock_latch::set_latch("spa", &session::session_id(&session));
+        let token = session.token.clone();
+        let _ = clear_session();
+        tauri::async_runtime::spawn(async move {
+            shop_api::revoke_widget_session(&token).await;
+        });
+    } else {
+        lock_latch::set_latch("spa", "");
+        let _ = clear_session();
+    }
+    navigate_shop(&app, &format!("{SHOP_BASE}/unlock"));
+    let _ = app.emit("tools://locked", ());
+    let _ = state;
+}
+
+#[tauri::command]
+fn shop_unlock_creds(app: AppHandle, payload: BodyPayload) {
+    if let Some((person, pin)) = parse_person_pin(&payload.body) {
+        tauri::async_runtime::spawn(async move {
+            match mint_widget_session(&person, &pin).await {
+                Ok(session) => {
+                    lock_latch::clear_latch();
+                    exchange_and_inject(app, session.token).await;
+                }
+                Err(err) => eprintln!("mint from PIN failed: {err}"),
+            }
+        });
+    }
+}
+
+#[tauri::command]
+fn shop_unlock_json(app: AppHandle, payload: BodyPayload) {
+    if let Some(session) = parse_unlock_session(&payload.body) {
+        if !accepts_publish(&session) {
+            eprintln!("unlock publish rejected — lock latched");
+            return;
+        }
+        if write_session(&session).is_ok() {
+            lock_latch::clear_latch();
+            let token = session.token.clone();
+            tauri::async_runtime::spawn(async move {
+                exchange_and_inject(app, token).await;
+            });
+        }
+    }
+}
+
+#[tauri::command]
+fn check_for_updates(app: AppHandle, state: State<AppState>) {
+    let detail = check_git_update(&state.services.app_root);
+    app.dialog()
+        .message(detail)
+        .kind(MessageDialogKind::Info)
+        .title("Check for updates")
+        .blocking_show();
+}
+
+#[tauri::command]
+fn labels_status(state: State<AppState>) -> String {
+    let labels = state.labels.read();
+    format!(
+        "ok={} owned={} adopted={}\n{}\n{}",
+        labels.ok, labels.owned, labels.adopted, labels.url, labels.reason
+    )
+}
+
+fn navigate_shop(app: &AppHandle, href: &str) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.eval(&format!("location.href = {}", serde_json::json!(href)));
+    }
+}
+
+fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wry>> {
+    let rev = revision_label(&state.services.app_root);
+    let follow = follow_enabled(&state.services.bridge_state);
+
+    let shop_home = MenuItem::with_id(app, "shop_home", "Shop home", true, Some("Alt+Home"))?;
+    let back = MenuItem::with_id(app, "back", "Back", true, Some("Alt+Left"))?;
+    let forward = MenuItem::with_id(app, "forward", "Forward", true, Some("Alt+Right"))?;
+    let reload = MenuItem::with_id(app, "reload", "Reload", true, Some("CmdOrCtrl+R"))?;
+    let hard_reload = MenuItem::with_id(
+        app,
+        "hard_reload",
+        "Reload and pick up site updates",
+        true,
+        Some("CmdOrCtrl+Shift+R"),
+    )?;
+    let check_site = MenuItem::with_id(app, "check_site", "Check for site updates", true, None::<&str>)?;
+    let lock_shop = MenuItem::with_id(
+        app,
+        "lock_shop",
+        "Lock shop (widgets + this window)",
+        true,
+        None::<&str>,
+    )?;
+    let quit = PredefinedMenuItem::quit(app, Some("Quit"))?;
+
+    let shop = Submenu::with_items(
+        app,
+        "Shop",
+        true,
+        &[
+            &shop_home,
+            &back,
+            &forward,
+            &PredefinedMenuItem::separator(app)?,
+            &reload,
+            &hard_reload,
+            &PredefinedMenuItem::separator(app)?,
+            &check_site,
+            &PredefinedMenuItem::separator(app)?,
+            &lock_shop,
+            &PredefinedMenuItem::separator(app)?,
+            &quit,
+        ],
+    )?;
+
+    let labels_status = MenuItem::with_id(
+        app,
+        "labels_status",
+        "Labels service status…",
+        true,
+        None::<&str>,
+    )?;
+    let labels_restart =
+        MenuItem::with_id(app, "labels_restart", "Restart Labels service", true, None::<&str>)?;
+    let labels_menu = Submenu::with_items(app, "Labels", true, &[&labels_status, &labels_restart])?;
+
+    let rev_item = MenuItem::with_id(app, "revision", &rev, false, None::<&str>)?;
+    let check_updates =
+        MenuItem::with_id(app, "check_updates", "Check for updates", true, None::<&str>)?;
+    let follow_item = CheckMenuItem::with_id(
+        app,
+        "follow_mode",
+        "Follow AllData R/O",
+        true,
+        follow,
+        None::<&str>,
+    )?;
+    let pirate_note = MenuItem::with_id(
+        app,
+        "pirate_gap",
+        "Pirate idle overlay (not ported — blocking cutover)",
+        false,
+        None::<&str>,
+    )?;
+    let settings = Submenu::with_items(
+        app,
+        "Settings",
+        true,
+        &[
+            &rev_item,
+            &check_updates,
+            &PredefinedMenuItem::separator(app)?,
+            &follow_item,
+            &pirate_note,
+            &PredefinedMenuItem::separator(app)?,
+            &labels_status,
+            &labels_restart,
+            &PredefinedMenuItem::separator(app)?,
+            &lock_shop,
+        ],
+    )?;
+
+    let edit = Submenu::with_items(
+        app,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, None)?,
+            &PredefinedMenuItem::redo(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, None)?,
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &PredefinedMenuItem::select_all(app, None)?,
+        ],
+    )?;
+
+    let view = Submenu::with_items(
+        app,
+        "View",
+        true,
+        &[
+            &PredefinedMenuItem::actual_size(app, None)?,
+            &PredefinedMenuItem::zoom_in(app, None)?,
+            &PredefinedMenuItem::zoom_out(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::fullscreen(app, None)?,
+        ],
+    )?;
+
+    let about = MenuItem::with_id(app, "about", "About Black Forest Tools", true, None::<&str>)?;
+    let open_firefox =
+        MenuItem::with_id(app, "open_firefox", "Open this page in Firefox signed in", true, None::<&str>)?;
+    let help = Submenu::with_items(app, "Help", true, &[&open_firefox, &about])?;
+
+    Menu::with_items(app, &[&shop, &labels_menu, &settings, &edit, &view, &help])
+}
+
+fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
+    match id {
+        "shop_home" => navigate_shop(app, &shop_home_from_env()),
+        "back" => {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.eval("history.back()");
+            }
+        }
+        "forward" => {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.eval("history.forward()");
+            }
+        }
+        "reload" | "hard_reload" | "check_site" => {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.eval("location.reload(true)");
+            }
+        }
+        "lock_shop" => {
+            if let Some(session) = read_session() {
+                lock_latch::set_latch("menu", &session::session_id(&session));
+                let token = session.token.clone();
+                tauri::async_runtime::spawn(async move {
+                    shop_api::revoke_widget_session(&token).await;
+                });
+            } else {
+                lock_latch::set_latch("menu", "");
+                let _ = clear_session();
+            }
+            navigate_shop(app, &format!("{SHOP_BASE}/unlock"));
+        }
+        "check_updates" => {
+            let detail = check_git_update(&state.services.app_root);
+            app.dialog()
+                .message(detail)
+                .kind(MessageDialogKind::Info)
+                .title("Check for updates")
+                .blocking_show();
+        }
+        "labels_status" => {
+            let detail = {
+                let labels = state.labels.read();
+                format!(
+                    "ok={} owned={} adopted={}\n{}\n{}",
+                    labels.ok, labels.owned, labels.adopted, labels.url, labels.reason
+                )
+            };
+            app.dialog()
+                .message(detail)
+                .kind(MessageDialogKind::Info)
+                .title("Labels service")
+                .blocking_show();
+        }
+        "labels_restart" => {
+            let app_root = state.services.app_root.clone();
+            let app2 = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let handle = labels::restart_labels_server(&app_root).await;
+                if let Some(st) = app2.try_state::<AppState>() {
+                    *st.labels.write() = handle.clone();
+                }
+                app2.dialog()
+                    .message(handle.reason)
+                    .kind(MessageDialogKind::Info)
+                    .title("Labels service")
+                    .blocking_show();
+            });
+        }
+        "follow_mode" => {
+            let next = !follow_enabled(&state.services.bridge_state);
+            set_follow_enabled(&state.services.bridge_state, next);
+        }
+        "about" => {
+            let detail = format!(
+                "Black Forest Tools (Tauri demo)\n{}\n\nElectron remains the shipping product until cutover.\nPirate idle overlay is not ported yet (blocking).",
+                revision_label(&state.services.app_root)
+            );
+            app.dialog()
+                .message(detail)
+                .kind(MessageDialogKind::Info)
+                .title("About Black Forest Tools")
+                .blocking_show();
+        }
+        "open_firefox" => {
+            let app2 = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Some(session) = read_session() {
+                    match shop_api::request_firefox_handoff(&session.token).await {
+                        Ok(url) => {
+                            let _ = open::that(url);
+                        }
+                        Err(err) => {
+                            app2.dialog()
+                                .message(format!("Firefox handoff failed: {err}"))
+                                .kind(MessageDialogKind::Warning)
+                                .title("Firefox")
+                                .blocking_show();
+                        }
+                    }
+                } else {
+                    let _ = open::that(SHOP_BASE);
+                }
+            });
+        }
+        "pirate_gap" => {}
+        "revision" => {}
+        _ => {}
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    // Single-instance-ish: try binding bridge early; second copy fails loudly.
+    tauri::Builder::default()
+        .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--autostart"]),
+        ))
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let services = tauri::async_runtime::block_on(start_core_services())?;
+            let labels = parking_lot::RwLock::new(services.labels.clone());
+            let state = AppState { services, labels };
+            let menu = build_menu(&handle, &state)?;
+            app.set_menu(menu)?;
+            app.manage(state);
+
+            let shop = shop_home_from_env();
+            let win = WebviewWindowBuilder::new(
+                app,
+                "main",
+                WebviewUrl::External(shop.parse().expect("shop url")),
+            )
+            .title("Black Forest Tools")
+            .inner_size(1280.0, 840.0)
+            .min_inner_size(900.0, 600.0)
+            .initialization_script(INJECT_JS)
+            .build()?;
+
+            // Boot: if we already have a shared Bearer, exchange into this WebView.
+            let boot_app = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Some(session) = read_session() {
+                    exchange_and_inject(boot_app, session.token).await;
+                }
+            });
+
+            let _ = win;
+            Ok(())
+        })
+        .on_menu_event(|app, event| {
+            if let Some(state) = app.try_state::<AppState>() {
+                handle_menu(&app, event.id().as_ref(), state.inner());
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            shop_lock,
+            shop_unlock_creds,
+            shop_unlock_json,
+            check_for_updates,
+            labels_status,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Black Forest Tools (Tauri)");
+}
+
+mod open {
+    pub fn that(url: impl AsRef<str>) -> std::io::Result<()> {
+        let url = url.as_ref();
+        #[cfg(target_os = "linux")]
+        {
+            std::process::Command::new("xdg-open").arg(url).spawn()?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open").arg(url).spawn()?;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "start", "", url])
+                .spawn()?;
+        }
+        Ok(())
+    }
+}

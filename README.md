@@ -2,6 +2,8 @@
 
 A desktop window for [shop.blackforestautomotive.com](https://shop.blackforestautomotive.com). It is another way to open the shop tools, on Manjaro, in their own window.
 
+**Shipping product:** this Electron app (`npm start`). A Rust/Tauri cutover demo lives in [`apps/tools-tauri/`](apps/tools-tauri/) — Desk `:8788` + Labels `:8080` + shop WebView — and does not replace Electron until Cap’n signs off full parity (see that folder’s README).
+
 The window loads the live site. The book, the lot, notes, parts, crew, invoices, and the service calendar stay on the site. Publishing the site updates this window. This project does not keep a copy of the shop, and it does not need a new API.
 
 ## Install on Manjaro

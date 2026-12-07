@@ -1,5 +1,8 @@
 node_modules/
 labels/node_modules/
+apps/tools-tauri/node_modules/
+apps/tools-tauri/src-tauri/target/
+apps/tools-tauri/src-tauri/gen/
 dist/
 *.log
 .DS_Store

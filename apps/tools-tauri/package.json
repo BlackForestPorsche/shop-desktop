@@ -1,0 +1,17 @@
+{
+  "name": "blackforest-tools-tauri",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Rust/Tauri demo shell for Black Forest Tools (Electron remains default).",
+  "type": "module",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "services": "cargo run --manifest-path src-tauri/Cargo.toml --bin tools-services",
+    "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0"
+  }
+}
