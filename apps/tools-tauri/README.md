@@ -4,7 +4,18 @@ Rust/Tauri shell meant as a **full Electron replacement** for desk production be
 
 **Electron at the repo root remains the shipping product** (`npm start`). This folder is the cutover demo.
 
-Parity matrix (Project store): `docs/tools-tauri-parity.md`
+- Parity matrix (Project store): `docs/tools-tauri-parity.md`
+- **Public download / asset names:** [`RELEASE_ASSETS.md`](./RELEASE_ASSETS.md)
+
+## Platform compatibility
+
+| OS | Webview | Package CI produces | Notes |
+| --- | --- | --- | --- |
+| **Linux x86_64** | WebKitGTK 4.1 | AppImage (+ deb) | Manjaro / Ubuntu desks; cloud headless via `tools-services` |
+| **Windows x86_64** | WebView2 | NSIS Setup `.exe` | Same desk class as Electron Setup |
+| macOS | — | not packaged here | Out of cutover scope |
+
+GitHub Actions: `.github/workflows/build-tauri.yml` (jobs `tauri-linux` + `tauri-windows` → floating tag `tauri-demo`).
 
 ## What runs
 
@@ -19,17 +30,23 @@ Parity matrix (Project store): `docs/tools-tauri-parity.md`
 
 Labels/DYMO rules are unchanged: never set the OS default printer (HP9130e stays default).
 
+## One-click downloads (after CI publish)
+
+Stable public URLs (not `releases/latest` — that is Electron):
+
+- Windows: `…/releases/download/tauri-demo/Black.Forest.Tools-Tauri-Setup.exe`
+- Linux: `…/releases/download/tauri-demo/Black.Forest.Tools-Tauri.AppImage`
+
+Shop Downloads UI is edited in **`blackforest-tools`** (sibling worker), linking these names.
+
 ## Linux demo (cloud VM / Manjaro)
 
 ### Services only (no display)
 
-Starts the Desk bridge and Labels spawn — useful when WebKit/GUI is unavailable:
-
 ```bash
 cd apps/tools-tauri
 npm install
-npm run services
-# or: BF_SHOP_URL=https://shop.blackforestautomotive.com cargo run --manifest-path src-tauri/Cargo.toml --bin tools-services
+BF_TOOLS_ROOT="$(cd ../.. && pwd)" npm run services
 ```
 
 Smoke:
@@ -58,15 +75,15 @@ Env overrides:
 
 ## Windows build path
 
-On a Windows desk with WebView2 + Rust toolchain:
+On a Windows desk (or `windows-latest` CI) with WebView2 + Rust:
 
 ```bat
 cd apps\tools-tauri
 npm install
-npm run build
+npx tauri build --bundles nsis
 ```
 
-Retarget Setup / Start Menu shortcuts only after Cap’n signs off cutover. Do not install on logan-a8 from the cloud demo turn.
+Retarget Setup / Start Menu shortcuts only after Cap’n signs off cutover.
 
 ## Tests
 

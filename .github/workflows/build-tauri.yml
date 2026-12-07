@@ -1,0 +1,182 @@
+name: Build Tauri
+
+# Linux + Windows packages for the Tools Tauri demo.
+# Publishes stable filenames to the floating tag `tauri-demo` (not Electron `latest`).
+
+on:
+  push:
+    branches: [main, "cursor/tools-tauri-demo-*"]
+    paths:
+      - "apps/tools-tauri/**"
+      - ".github/workflows/build-tauri.yml"
+  pull_request:
+    paths:
+      - "apps/tools-tauri/**"
+      - ".github/workflows/build-tauri.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-tauri-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TAURI_DEMO_TAG: tauri-demo
+
+jobs:
+  tauri-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux WebKit / GTK deps
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev patchelf \
+            libayatana-appindicator3-dev libssl-dev
+
+      - name: Install npm deps
+        working-directory: apps/tools-tauri
+        run: npm ci
+
+      - name: Cargo test (bridge / session)
+        working-directory: apps/tools-tauri
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build AppImage (+ deb)
+        working-directory: apps/tools-tauri
+        run: npx tauri build --bundles appimage,deb
+
+      - name: Stage stable Linux asset names
+        working-directory: apps/tools-tauri
+        run: |
+          set -euo pipefail
+          mkdir -p dist-publish
+          shopt -s nullglob
+          appimages=(src-tauri/target/release/bundle/appimage/*.AppImage)
+          debs=(src-tauri/target/release/bundle/deb/*.deb)
+          if [ ${#appimages[@]} -lt 1 ]; then
+            echo "No AppImage produced" >&2
+            find src-tauri/target/release/bundle -type f || true
+            exit 1
+          fi
+          cp "${appimages[0]}" dist-publish/Black.Forest.Tools-Tauri.AppImage
+          chmod +x dist-publish/Black.Forest.Tools-Tauri.AppImage
+          if [ ${#debs[@]} -ge 1 ]; then
+            cp "${debs[0]}" dist-publish/Black.Forest.Tools-Tauri.deb
+          fi
+          ls -la dist-publish
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: blackforest-tools-tauri-linux
+          path: apps/tools-tauri/dist-publish/*
+          if-no-files-found: error
+
+  tauri-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install npm deps
+        working-directory: apps/tools-tauri
+        run: npm ci
+
+      - name: Cargo test (bridge / session)
+        working-directory: apps/tools-tauri
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build NSIS Setup
+        working-directory: apps/tools-tauri
+        env:
+          # Unsigned demo build (same posture as Electron CI).
+          TAURI_SIGNING_PRIVATE_KEY: ""
+        run: npx tauri build --bundles nsis
+
+      - name: Stage stable Windows asset name
+        working-directory: apps/tools-tauri
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-publish | Out-Null
+          $nsis = Get-ChildItem -Path "src-tauri\target\release\bundle\nsis\*.exe" -ErrorAction SilentlyContinue
+          if (-not $nsis -or $nsis.Count -lt 1) {
+            Get-ChildItem -Path "src-tauri\target\release\bundle" -Recurse -File | ForEach-Object { $_.FullName }
+            throw "No NSIS exe produced"
+          }
+          Copy-Item $nsis[0].FullName "dist-publish\Black.Forest.Tools-Tauri-Setup.exe"
+          Get-ChildItem dist-publish
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: blackforest-tools-tauri-windows
+          path: apps/tools-tauri/dist-publish/*
+          if-no-files-found: error
+
+  publish-tauri-demo:
+    needs: [tauri-linux, tauri-windows]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: blackforest-tools-tauri-linux
+          path: publish
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: blackforest-tools-tauri-windows
+          path: publish
+
+      - name: List publish payload
+        run: ls -la publish
+
+      - name: Publish / refresh tauri-demo release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAURI_DEMO_TAG }}
+          name: Black Forest Tools (Tauri demo)
+          draft: false
+          prerelease: true
+          generate_release_notes: false
+          files: publish/*
+          body: |
+            **Tauri demo** of Black Forest Tools (Electron remains the shipping default).
+
+            ### One-click downloads (stable names)
+            - **Black.Forest.Tools-Tauri-Setup.exe** — Windows x86_64 (WebView2)
+            - **Black.Forest.Tools-Tauri.AppImage** — Linux x86_64 (WebKitGTK)
+            - **Black.Forest.Tools-Tauri.deb** — Linux deb when produced
+
+            Direct URLs (public, no sign-in):
+            - https://github.com/BlackForestPorsche/shop-desktop/releases/download/tauri-demo/Black.Forest.Tools-Tauri-Setup.exe
+            - https://github.com/BlackForestPorsche/shop-desktop/releases/download/tauri-demo/Black.Forest.Tools-Tauri.AppImage
+
+            Do not use `releases/latest` for these — that channel is Electron Windows builds.
+            Asset contract: `apps/tools-tauri/RELEASE_ASSETS.md`
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
