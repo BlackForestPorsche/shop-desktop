@@ -32,8 +32,23 @@
     return /lockShop|\/api\/.*lock/i.test(u) || /"lock"|lockShop/i.test(b);
   }
 
+  function nativeOriginOk() {
+    try {
+      const h = String(location.hostname || "");
+      return (
+        /shop\.blackforestautomotive\.com$/i.test(h) ||
+        h === "127.0.0.1" ||
+        h === "localhost" ||
+        h === "tauri.localhost"
+      );
+    } catch {
+      return false;
+    }
+  }
+
   function emit(cmd, payload) {
     try {
+      if (!nativeOriginOk()) return;
       if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) {
         window.__TAURI__.core.invoke(cmd, payload || {});
       }

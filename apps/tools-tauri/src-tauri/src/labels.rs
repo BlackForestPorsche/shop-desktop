@@ -6,7 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-pub const DEFAULT_PORT: u16 = 8080;
+/// Electron / cutover Labels port.
+pub const ELECTRON_COMPAT_PORT: u16 = 8080;
+/// Side-by-side demo port next to Electron Labels.
+pub const SIDE_BY_SIDE_PORT: u16 = 8081;
+pub const DEFAULT_PORT: u16 = SIDE_BY_SIDE_PORT;
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 
 #[derive(Debug, Clone)]
@@ -21,12 +25,19 @@ pub struct LabelsHandle {
 }
 
 pub fn labels_port() -> u16 {
-    std::env::var("LABELS_PORT")
+    if let Some(port) = std::env::var("LABELS_PORT")
         .or_else(|_| std::env::var("BF_LABELS_PORT"))
         .ok()
         .and_then(|s| s.parse().ok())
         .filter(|n: &u16| *n > 0)
-        .unwrap_or(DEFAULT_PORT)
+    {
+        return port;
+    }
+    if crate::desk_bridge::side_by_side_enabled() {
+        SIDE_BY_SIDE_PORT
+    } else {
+        ELECTRON_COMPAT_PORT
+    }
 }
 
 pub fn labels_url(port: u16) -> String {

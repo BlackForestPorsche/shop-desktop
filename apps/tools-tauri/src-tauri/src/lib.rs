@@ -1,5 +1,8 @@
+pub mod allowlist;
+pub mod crash_log;
 pub mod desk_bridge;
 pub mod labels;
+pub mod labels_native;
 pub mod lock_latch;
 pub mod pirate_pref;
 pub mod revision;
@@ -7,6 +10,7 @@ pub mod services;
 pub mod session;
 pub mod shop_api;
 pub mod updates;
+pub mod window_state;
 
 use labels::LabelsHandle;
 use lock_latch::accepts_publish;
@@ -20,9 +24,25 @@ use session::{
 use shop_api::{exchange_widget_session, mint_widget_session};
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
-    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder,
+    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+fn webview_url(win: &WebviewWindow) -> String {
+    win.url()
+        .map(|u| u.to_string())
+        .unwrap_or_default()
+}
+
+fn require_shop_origin(win: &WebviewWindow) -> Result<(), String> {
+    let url = webview_url(win);
+    if allowlist::shop_origin_allowed(&url) {
+        Ok(())
+    } else {
+        crash_log::warn(format!("blocked native invoke from origin url={url}"));
+        Err("native invoke not allowed from this page".into())
+    }
+}
 
 pub struct AppState {
     pub services: RuntimeServices,
@@ -176,7 +196,8 @@ pub struct BodyPayload {
 }
 
 #[tauri::command]
-fn shop_lock(app: AppHandle, state: State<AppState>) {
+fn shop_lock(app: AppHandle, win: WebviewWindow, state: State<AppState>) -> Result<(), String> {
+    require_shop_origin(&win)?;
     if let Some(session) = read_session() {
         lock_latch::set_latch("spa", &session::session_id(&session));
         let token = session.token.clone();
@@ -191,10 +212,16 @@ fn shop_lock(app: AppHandle, state: State<AppState>) {
     navigate_shop(&app, &format!("{SHOP_BASE}/unlock"));
     let _ = app.emit("tools://locked", ());
     let _ = state;
+    Ok(())
 }
 
 #[tauri::command]
-fn shop_unlock_creds(app: AppHandle, payload: BodyPayload) {
+fn shop_unlock_creds(
+    app: AppHandle,
+    win: WebviewWindow,
+    payload: BodyPayload,
+) -> Result<(), String> {
+    require_shop_origin(&win)?;
     if let Some((person, pin)) = parse_person_pin(&payload.body) {
         tauri::async_runtime::spawn(async move {
             match mint_widget_session(&person, &pin).await {
@@ -202,18 +229,28 @@ fn shop_unlock_creds(app: AppHandle, payload: BodyPayload) {
                     lock_latch::clear_latch();
                     exchange_and_inject(app, session.token).await;
                 }
-                Err(err) => eprintln!("mint from PIN failed: {err}"),
+                Err(err) => {
+                    crash_log::warn(format!("mint from PIN failed: {err}"));
+                    eprintln!("mint from PIN failed: {err}");
+                }
             }
         });
     }
+    Ok(())
 }
 
 #[tauri::command]
-fn shop_unlock_json(app: AppHandle, payload: BodyPayload) {
+fn shop_unlock_json(
+    app: AppHandle,
+    win: WebviewWindow,
+    payload: BodyPayload,
+) -> Result<(), String> {
+    require_shop_origin(&win)?;
     if let Some(session) = parse_unlock_session(&payload.body) {
         if !accepts_publish(&session) {
+            crash_log::warn("unlock publish rejected — lock latched");
             eprintln!("unlock publish rejected — lock latched");
-            return;
+            return Ok(());
         }
         if write_session(&session).is_ok() {
             lock_latch::clear_latch();
@@ -223,6 +260,7 @@ fn shop_unlock_json(app: AppHandle, payload: BodyPayload) {
             });
         }
     }
+    Ok(())
 }
 
 #[tauri::command]
@@ -309,7 +347,9 @@ pub struct ShellErrorPayload {
 
 #[tauri::command]
 fn shell_renderer_error(payload: ShellErrorPayload) {
-    eprintln!("shell error [{}]: {}", payload.where_, payload.text);
+    let line = format!("shell error [{}]: {}", payload.where_, payload.text);
+    crash_log::error(&line);
+    eprintln!("{line}");
 }
 
 #[derive(Deserialize)]
@@ -321,7 +361,9 @@ pub struct PirateStatusPayload {
 
 #[tauri::command]
 fn shell_pirate_status(payload: PirateStatusPayload) {
-    eprintln!("pirate status: {} {}", payload.event, payload.reason);
+    let line = format!("pirate status: {} {}", payload.event, payload.reason);
+    crash_log::info(&line);
+    eprintln!("{line}");
 }
 
 #[derive(Deserialize)]
@@ -586,8 +628,14 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
             let detail = {
                 let labels = state.labels.read();
                 format!(
-                    "ok={} owned={} adopted={}\n{}\n{}",
-                    labels.ok, labels.owned, labels.adopted, labels.url, labels.reason
+                    "ok={} owned={} adopted={}\n{}\n{}\n{}\nbridge=:{}",
+                    labels.ok,
+                    labels.owned,
+                    labels.adopted,
+                    labels.url,
+                    labels.reason,
+                    labels_native::describe_native_status(),
+                    desk_bridge::bridge_port()
                 )
             };
             app.dialog()
@@ -617,8 +665,16 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
         }
         "about" => {
             let detail = format!(
-                "Black Forest Tools (Tauri)\n{}\n\nElectron remains the shipping default until Cap’n enables the prefer-tauri-shell hop.\nDesk :8788 + Labels + pirate shell are in this build.",
-                revision_label(&state.services.app_root)
+                "Black Forest Tools (Tauri)\n{}\n\nElectron remains the shipping default until Cap’n enables the prefer-tauri-shell hop.\nDesk bridge :{} (side-by-side {}) · Labels :{} · pirate in-process.\nCrash log: {}",
+                revision_label(&state.services.app_root),
+                desk_bridge::bridge_port(),
+                if desk_bridge::side_by_side_enabled() {
+                    "on"
+                } else {
+                    "off / cutover"
+                },
+                labels::labels_port(),
+                crash_log::log_path().display()
             );
             app.dialog()
                 .message(detail)
@@ -663,8 +719,22 @@ pub fn run() {
             Some(vec!["--autostart"]),
         ))
         .setup(|app| {
+            crash_log::mirror_session_dir_note();
+            crash_log::info(format!(
+                "boot bridge=:{} labels=:{} side_by_side={}",
+                desk_bridge::bridge_port(),
+                labels::labels_port(),
+                desk_bridge::side_by_side_enabled()
+            ));
+
             let handle = app.handle().clone();
             let services = tauri::async_runtime::block_on(start_core_services())?;
+            crash_log::info(format!(
+                "services up revision={} labels_ok={} labels_url={}",
+                revision_label(&services.app_root),
+                services.labels.ok,
+                services.labels.url
+            ));
             let labels = parking_lot::RwLock::new(services.labels.clone());
             let state = AppState { services, labels };
             let menu = build_menu(&handle, &state)?;
@@ -673,7 +743,7 @@ pub fn run() {
 
             let shop = shop_home_from_env();
             // Single-instance: refuse if another Tools owns the prefer lock file softly;
-            // Desk bridge bind already fails if :8788 is taken (Electron still running).
+            // Desk bridge bind fails if the chosen port is taken (Electron on :8788 / other Tauri).
             let instance_lock = session::session_dir().join("tauri-instance.lock");
             let _ = std::fs::create_dir_all(session::session_dir());
             if instance_lock.exists() {
@@ -691,17 +761,67 @@ pub fn run() {
                 format!("{}\n", std::process::id()),
             );
 
-            let win = WebviewWindowBuilder::new(
+            let mut builder = WebviewWindowBuilder::new(
                 app,
                 "main",
                 WebviewUrl::External(shop.parse().expect("shop url")),
             )
             .title("Black Forest Tools")
-            .inner_size(1280.0, 840.0)
-            .min_inner_size(900.0, 600.0)
+            .min_inner_size(window_state::MIN_WIDTH, window_state::MIN_HEIGHT)
             .initialization_script(PIRATE_BUNDLE)
             .initialization_script(INJECT_JS)
-            .build()?;
+            .on_navigation(|url| {
+                let allowed = allowlist::navigation_allowed(url.as_str());
+                if !allowed {
+                    crash_log::warn(format!("blocked navigation to {url}"));
+                }
+                allowed
+            });
+
+            if let Some(bounds) = window_state::load() {
+                builder = builder
+                    .inner_size(bounds.width, bounds.height)
+                    .position(bounds.x, bounds.y);
+            } else {
+                builder = builder.inner_size(
+                    window_state::DEFAULT_WIDTH,
+                    window_state::DEFAULT_HEIGHT,
+                );
+            }
+
+            let win = builder.build()?;
+
+            let persist_win = win.clone();
+            win.on_window_event(move |event| {
+                if let tauri::WindowEvent::Moved(pos) = event {
+                    if let Ok(size) = persist_win.inner_size() {
+                        let scale = persist_win.scale_factor().unwrap_or(1.0);
+                        window_state::save(&window_state::WindowBounds {
+                            x: f64::from(pos.x),
+                            y: f64::from(pos.y),
+                            width: f64::from(size.width) / scale,
+                            height: f64::from(size.height) / scale,
+                            maximized: persist_win.is_maximized().unwrap_or(false),
+                        });
+                    }
+                }
+                if let tauri::WindowEvent::Resized(size) = event {
+                    if let Ok(pos) = persist_win.outer_position() {
+                        let scale = persist_win.scale_factor().unwrap_or(1.0);
+                        window_state::save(&window_state::WindowBounds {
+                            x: f64::from(pos.x),
+                            y: f64::from(pos.y),
+                            width: f64::from(size.width) / scale,
+                            height: f64::from(size.height) / scale,
+                            maximized: persist_win.is_maximized().unwrap_or(false),
+                        });
+                    }
+                }
+                if let tauri::WindowEvent::Destroyed = event {
+                    let _ = std::fs::remove_file(session::session_dir().join("tauri-instance.lock"));
+                    crash_log::info("window destroyed — cleared tauri-instance.lock");
+                }
+            });
 
             // Boot: if we already have a shared Bearer, exchange into this WebView.
             let boot_app = handle.clone();

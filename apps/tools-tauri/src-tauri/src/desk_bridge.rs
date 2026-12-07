@@ -22,7 +22,11 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
-pub const DEFAULT_PORT: u16 = 8788;
+/// Electron / cutover Desk port.
+pub const ELECTRON_COMPAT_PORT: u16 = 8788;
+/// Side-by-side demo port so Tauri can run next to Electron without clashing.
+pub const SIDE_BY_SIDE_PORT: u16 = 8789;
+pub const DEFAULT_PORT: u16 = SIDE_BY_SIDE_PORT;
 pub const PATH_HEALTH: &str = "/health";
 pub const PATH_SESSION: &str = "/v1/widget-session";
 pub const PATH_LOCK: &str = "/v1/lock";
@@ -38,13 +42,45 @@ pub struct BridgeState {
     pub on_session_miss: Arc<RwLock<Option<Arc<dyn Fn(bool) + Send + Sync>>>>,
 }
 
+/// Side-by-side is **on by default** for the Tauri demo so Electron can keep `:8788`.
+/// Cutover / solo Desk soak: `BLACKFOREST_TAURI_CUTOVER=1` or `BF_SIDE_BY_SIDE=0` → `:8788`.
+pub fn side_by_side_enabled() -> bool {
+    if env_truthy("BLACKFOREST_TAURI_CUTOVER") {
+        return false;
+    }
+    if let Ok(raw) = std::env::var("BF_SIDE_BY_SIDE") {
+        let t = raw.trim().to_ascii_lowercase();
+        if t == "0" || t == "false" || t == "no" || t == "off" {
+            return false;
+        }
+        if t == "1" || t == "true" || t == "yes" || t == "on" {
+            return true;
+        }
+    }
+    true
+}
+
+fn env_truthy(key: &str) -> bool {
+    std::env::var(key)
+        .map(|v| {
+            let t = v.trim().to_ascii_lowercase();
+            t == "1" || t == "true" || t == "yes" || t == "on"
+        })
+        .unwrap_or(false)
+}
+
 pub fn bridge_port() -> u16 {
     let raw = std::env::var("BLACKFOREST_DESK_BRIDGE_PORT")
         .or_else(|_| std::env::var("BF_DESK_BRIDGE_PORT"))
         .ok();
-    raw.and_then(|s| s.parse().ok())
-        .filter(|n: &u16| *n > 0)
-        .unwrap_or(DEFAULT_PORT)
+    if let Some(port) = raw.and_then(|s| s.parse().ok()).filter(|n: &u16| *n > 0) {
+        return port;
+    }
+    if side_by_side_enabled() {
+        SIDE_BY_SIDE_PORT
+    } else {
+        ELECTRON_COMPAT_PORT
+    }
 }
 
 pub fn bridge_host() -> String {
@@ -642,5 +678,21 @@ mod tests {
         std::env::set_var("BLACKFOREST_DESK_BRIDGE_HOST", "0.0.0.0");
         assert_eq!(bridge_host(), "127.0.0.1");
         std::env::remove_var("BLACKFOREST_DESK_BRIDGE_HOST");
+    }
+
+    #[test]
+    fn side_by_side_defaults_to_8789() {
+        std::env::remove_var("BLACKFOREST_DESK_BRIDGE_PORT");
+        std::env::remove_var("BF_DESK_BRIDGE_PORT");
+        std::env::remove_var("BLACKFOREST_TAURI_CUTOVER");
+        std::env::set_var("BF_SIDE_BY_SIDE", "1");
+        assert_eq!(bridge_port(), SIDE_BY_SIDE_PORT);
+        std::env::set_var("BLACKFOREST_TAURI_CUTOVER", "1");
+        assert_eq!(bridge_port(), ELECTRON_COMPAT_PORT);
+        std::env::remove_var("BLACKFOREST_TAURI_CUTOVER");
+        std::env::remove_var("BF_SIDE_BY_SIDE");
+        std::env::set_var("BF_DESK_BRIDGE_PORT", "8799");
+        assert_eq!(bridge_port(), 8799);
+        std::env::remove_var("BF_DESK_BRIDGE_PORT");
     }
 }

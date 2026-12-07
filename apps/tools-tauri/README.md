@@ -1,10 +1,10 @@
 # Black Forest Tools — Tauri demo
 
-Rust/Tauri shell meant as a **full Electron replacement** for desk production behavior. The shop website stays React and is loaded live.
+Rust/Tauri shell meant as a **full Electron replacement** for desk production behavior. The shop website stays React and is loaded live. Prefer **one in-app Rust binary** (Desk bridge, Labels path, pirate) — no extra always-on side helpers when avoidable.
 
-**Electron at the repo root remains the shipping product** (`npm start`). This folder is the cutover demo.
+**Electron at the repo root remains the shipping product** (`npm start`). This folder is the cutover demo. Cap’n holds Grok paste.
 
-- Parity matrix (Project store): `docs/tools-tauri-parity.md`
+- Parity matrix (Project store): `docs/tools-tauri-parity.md` (bot must-pass rows)
 - **Public download / asset names:** [`RELEASE_ASSETS.md`](./RELEASE_ASSETS.md)
 
 ## Platform compatibility
@@ -13,7 +13,7 @@ Rust/Tauri shell meant as a **full Electron replacement** for desk production be
 | --- | --- | --- | --- |
 | **Linux x86_64** | WebKitGTK 4.1 | AppImage (+ deb) | Manjaro / Ubuntu desks; cloud headless via `tools-services` |
 | **Windows x86_64** | WebView2 | NSIS Setup `.exe` | Same desk class as Electron Setup |
-| macOS | — | not packaged here | Out of cutover scope |
+| macOS | — | not packaged here | Out of cutover scope; Desk browser extension covers Mac gap for bots |
 
 GitHub Actions: `.github/workflows/build-tauri.yml` (jobs `tauri-linux` + `tauri-windows` → floating tag `tauri-demo`).
 
@@ -21,14 +21,32 @@ GitHub Actions: `.github/workflows/build-tauri.yml` (jobs `tauri-linux` + `tauri
 
 | Piece | Port / path | Status |
 | --- | --- | --- |
-| Desk session bridge | `127.0.0.1:8788` (+ `::1`) | Full Desk API |
-| Labels print server | `127.0.0.1:8080` | Adopt or spawn vendored `../../labels` |
-| Shop window | live shop URL | Tauri WebView |
-| Menus / revision / Check for updates | native menu | Present; update channel still demo-grade |
-| Autostart | plugin + scripts note | Feasible; installers still Electron |
-| Pirate idle overlay | shell | **Not ported — blocking cutover** |
+| Desk session bridge | default **`:8789`** side-by-side (cutover `:8788`) | Full Desk API in Rust |
+| Labels print server | default **`:8081`** side-by-side (cutover `:8080`) | Adopt/spawn vendored `../../labels`; Rust CUPS helpers in `labels_native.rs` |
+| Shop window | live shop URL | Tauri WebView + origin allowlist |
+| Menus / revision / Check for updates | native menu | Present; signing/updater still blocking |
+| Autostart / single-instance / window pos | plugin + lock + state file | Present |
+| Pirate idle / combat | in-process bundle | Ported |
+| Crash/ops log | `tools-tauri.log` (redacted) | For nightly backup |
 
 Labels/DYMO rules are unchanged: never set the OS default printer (HP9130e stays default).
+
+**Desk** stays a **browser** extension talking to the in-app bridge (not a Chrome extension loaded inside the WebView).
+
+## Side-by-side (A8 week)
+
+Install next to Electron without clashing:
+
+| Service | Electron | Tauri demo default |
+| --- | --- | --- |
+| Desk bridge | `:8788` | `:8789` |
+| Labels | `:8080` | `:8081` |
+
+Cutover / solo Desk soak on Electron ports:
+
+```bash
+BLACKFOREST_TAURI_CUTOVER=1   # or BF_SIDE_BY_SIDE=0
+```
 
 ## One-click downloads (after CI publish)
 
@@ -49,11 +67,11 @@ npm install
 BF_TOOLS_ROOT="$(cd ../.. && pwd)" npm run services
 ```
 
-Smoke:
+Smoke (side-by-side defaults):
 
 ```bash
-curl -s http://127.0.0.1:8788/health | jq .
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/
+curl -s http://127.0.0.1:8789/health | jq .
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8081/
 ```
 
 ### Full window
@@ -69,9 +87,12 @@ npm run dev
 Env overrides:
 
 - `BF_SHOP_URL` / `BLACKFOREST_SHOP_URL` — shop home (default production shop)
-- `BLACKFOREST_DESK_BRIDGE_PORT` / `BF_DESK_BRIDGE_PORT` — bridge port (default `8788`)
-- `LABELS_PORT` / `BF_LABELS_PORT` — Labels port (default `8080`)
-- `BF_TOOLS_ROOT` — repo root containing `labels/` (default: two levels up from the binary crate)
+- `BLACKFOREST_DESK_BRIDGE_PORT` / `BF_DESK_BRIDGE_PORT` — bridge port (else side-by-side `8789` or cutover `8788`)
+- `LABELS_PORT` / `BF_LABELS_PORT` — Labels port (else `8081` / cutover `8080`)
+- `BF_SIDE_BY_SIDE` / `BLACKFOREST_TAURI_CUTOVER` — side-by-side on/off
+- `BF_TOOLS_ROOT` — repo root containing `labels/`
+- `BF_TOOLS_LOG_DIR` — crash/ops log folder
+- `BF_NATIVE_ORIGIN_ALLOWLIST` — extra comma-separated origins for native invoke
 
 ## Windows build path
 
