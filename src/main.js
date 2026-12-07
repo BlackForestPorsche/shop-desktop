@@ -32,8 +32,11 @@ const {
   gitUpdateDetail,
   updateFailedDetail,
   releaseUpdateDetail,
+  shopLookConfirmDetail,
+  shopLookResultDetail,
   aboutDetail,
 } = require("./dialog-copy");
+const { applyShopLook } = require("./shop-look");
 const { getRevision } = require("./revision");
 const { buildAppMenuTemplate } = require("./app-menu");
 const {
@@ -1022,6 +1025,57 @@ async function showPirateAbortDialog(reason) {
 }
 
 /**
+ * Settings → Apply shop look…
+ * Explicit confirm, then one-shot platform script (wallpaper / printers /
+ * autostart / Desk pointers). Never a background service; boot logo out of scope.
+ */
+async function applyShopLookFromSettings() {
+  console.log("shop-look: menu-click");
+  const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+  const confirm = await dialog.showMessageBox(win, {
+    type: "question",
+    buttons: ["Cancel", "Apply shop look"],
+    defaultId: 1,
+    cancelId: 0,
+    title: "Apply shop look",
+    message: "Apply Black Forest shop look on this PC?",
+    detail: shopLookConfirmDetail(process.platform),
+  });
+  if (confirm.response !== 1) {
+    console.log("shop-look: cancelled");
+    return;
+  }
+
+  let outcome;
+  try {
+    outcome = applyShopLook({ root: APP_ROOT, platform: process.platform, yes: true });
+  } catch (error) {
+    console.error("shop-look: apply failed", error);
+    await dialog.showMessageBox(win, {
+      type: "error",
+      buttons: ["OK"],
+      defaultId: 0,
+      title: "Apply shop look",
+      message: "Shop look could not run",
+      detail: error instanceof Error ? error.message : String(error),
+    });
+    return;
+  }
+
+  console.log(
+    `shop-look: finished ok=${Boolean(outcome && outcome.ok)} code=${outcome && outcome.code}`,
+  );
+  await dialog.showMessageBox(win, {
+    type: outcome && outcome.ok ? "info" : "warning",
+    buttons: ["OK"],
+    defaultId: 0,
+    title: "Apply shop look",
+    message: outcome && outcome.ok ? "Shop look applied" : "Shop look finished with issues",
+    detail: shopLookResultDetail(outcome && outcome.results),
+  });
+}
+
+/**
  * Settings → Launch pirate game.
  * 1) Log immediately (console.log → tools.log).
  * 2) Try in-page overlay on the shop page (default — same as idle).
@@ -1194,6 +1248,11 @@ function shopMenu() {
       onHardReload: () => send("hard"),
       onCheckSiteUpdates: () => checkForSiteUpdate({ interactive: true }),
       onCheckAppUpdates: () => checkForShellUpdate({ interactive: true }),
+      onApplyShopLook: () => {
+        applyShopLookFromSettings().catch((error) => {
+          console.error("shop-look handler failed:", error);
+        });
+      },
       followModeEnabled: follow.isEnabled(),
       onToggleFollowMode: (menuItem) => {
         const enabled = Boolean(menuItem && menuItem.checked);

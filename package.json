@@ -1,7 +1,7 @@
 {
   "name": "blackforest-tools",
   "productName": "Black Forest Tools",
-  "version": "1.5.48",
+  "version": "1.5.49",
   "private": true,
   "description": "Desktop window for the Black Forest Automotive shop tools site.",
   "main": "src/entry.js",
@@ -22,6 +22,7 @@
     "setup-windows": "powershell -ExecutionPolicy Bypass -File scripts/compile-windows-setup.ps1",
     "enable-autostart": "bash scripts/enable-tools-autostart.sh",
     "disable-autostart": "bash scripts/disable-tools-autostart.sh",
+    "apply-shop-look": "node -e \"const {applyShopLook}=require('./src/shop-look'); const r=applyShopLook({root:process.cwd(),yes:true}); console.log(r.raw||''); process.exit(r.ok?0:(r.code==null?1:r.code));\"",
     "firefox-signed-in": "bash scripts/open-firefox-signed-in.sh",
     "ensure-icon": "node scripts/ensure-icon.js",
     "dist": "npm run ensure-icon && electron-builder --linux AppImage",

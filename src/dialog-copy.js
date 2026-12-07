@@ -81,6 +81,26 @@ function releaseUpdateDetail(info) {
   return lines.join("\n");
 }
 
+function shopLookConfirmDetail(platform = process.platform) {
+  try {
+    return require("./shop-look").shopLookConfirmDetail(platform);
+  } catch {
+    return [
+      "Apply the Black Forest shop look on this computer?",
+      "Wallpaper, printer pointers, Tools login autostart, and Desk install checklist.",
+      "One-shot only — boot logo out of scope.",
+    ].join("\n");
+  }
+}
+
+function shopLookResultDetail(results) {
+  try {
+    return require("./shop-look").shopLookResultDetail(results);
+  } catch {
+    return "Shop look finished. See the terminal or desk-policy-pointers.txt for details.";
+  }
+}
+
 function aboutDetail({ version, revision = "", labelsRunning = false } = {}) {
   return [
     revision || `Version ${version}`,
@@ -103,5 +123,7 @@ module.exports = {
   gitUpdateDetail,
   updateFailedDetail,
   releaseUpdateDetail,
+  shopLookConfirmDetail,
+  shopLookResultDetail,
   aboutDetail,
 };
