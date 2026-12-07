@@ -64,7 +64,7 @@ The window keeps a normal Electron menu bar: **Shop**, **Labels**, **Settings**,
 - **Shop** — home, back/forward, reload, site-update check, quit
 - **Labels** — thin service controls only: **Labels service status…** / **Restart Labels service** (also under Settings). Not a second Labels app; print buttons live on the shop site.
 - **Settings → Check for updates** — desktop app updater (git pull in place on Manjaro and Windows Setup; Portable download only when there is no shop-desktop git checkout)
-- **Settings → Apply shop look…** — explicit one-shot retrofit for Black Forest–owned desks (wallpaper, printer pointers, Tools login autostart, Desk policy checklist). Confirms before changing anything. Boot logo / Plymouth out of scope. Same steps from the terminal: `npm run apply-shop-look` (or `scripts/apply-shop-look.ps1` / `scripts/apply-shop-look.sh`).
+- **Settings → Apply shop look…** — explicit one-shot retrofit for Black Forest–owned desks (printer pointers, Tools login autostart, Desk policy checklist). Does **not** change wallpapers (desktop or Roadster slideshow). Confirms before changing anything. Boot logo / Plymouth out of scope. Same steps from the terminal: `npm run apply-shop-look` (or `scripts/apply-shop-look.ps1` / `scripts/apply-shop-look.sh`).
 - **Help → About** — version info; About dialog also offers **Check for updates**
 
 There is no in-page **Check for updates** button next to the avatar/header.
@@ -77,7 +77,7 @@ For coworker / Cap’n shop PCs that should match the Black Forest desk standard
 2. Open Tools → **Settings → Apply shop look…** and confirm, **or** run the one-shot script from the checkout.
 3. Install Desk yourself from the pointers file the wizard writes (Firefox Hub signed XPI, or Chrome/Edge unpacked zip). The wizard does not force-install extensions.
 
-Windows applies a brand wallpaper, nudges the office default printer toward **HP9130e** (never DYMO), enables Tools login autostart, and writes Desk pointers. Linux (A8) checks HP9130e, enables autostart, points at the Roadster slideshow when present, and leaves Plymouth alone.
+Windows nudges the office default printer toward **HP9130e** (never DYMO), enables Tools login autostart, and writes Desk pointers. Linux (A8) checks HP9130e, enables autostart, and leaves Plymouth alone. Neither platform changes wallpapers or the Roadster slideshow.
 
 
 ## Labels service (LabelWriter 550)
@@ -181,6 +181,7 @@ What Tools does on Windows, matching Manjaro:
 - **Labels service (1.5.47):** Manjaro `labels.service` is rewritten to the vendored Labels tree on install/update, so boot no longer starts legacy `~/label-connect` (wrong CUPS queue name + Desk/shop CORS 403). Tools also `systemctl --user stop labels.service` before replacing a stale `:8080` owner.
 - **Windows Create RO Labels (1.5.48):** Tools finds Labels on Windows by `labels/server.mjs` / `label-connect/server.mjs` in the command line — not only `node.exe` — so Electron-as-Node Labels on Setup desks (no system Node) can be restarted and replaced when shop Print CORS is stale. Restart uses `taskkill`. Print still targets LabelWriter/DYMO only; **HP9130e stays the OS default**.
 - **Shop look wizard (1.5.49):** **Settings → Apply shop look…** (and `npm run apply-shop-look`) is an explicit one-shot for owned desks: brand wallpaper, HP9130e printer pointers, Tools login autostart, Desk install checklist. Boot logo / Plymouth out of scope; no new always-on services.
+- **Shop look no wallpaper (1.5.50):** Cap’n correction — Apply shop look no longer changes desktop wallpaper or the Roadster slideshow. Printers (HP9130e default, never DYMO), Tools autostart, and Desk policy pointers remain.
 - **Look (1.5.36):** the Yard says what each refit does, what it costs, and how far it is fitted; the wreck screen hides the helm readout behind it and scrolls as one page; ships already on the sea hold fire for 2.5 seconds when you take the helm. The Shop Widget has named buttons (Refresh, Tools, Lock), names with capitals, a "Loading…" state, its own words for an empty lot, book, or notes, and an unlock form that fits the window.
 - **Follow AllData (1.5.37):** **Settings → Follow AllData R/O** (off by default). When on, Desk posting an RO to Tools on `127.0.0.1:8788/v1/follow` opens that job on the shop site at `/job?ro=…` (optional `tab`). Labels still print if Follow fails.
 - **Follow no-flash (1.5.38):** repeated `/v1/follow` pings for the same RO and tab no longer reload `/job` — only a new RO or tab change navigates.

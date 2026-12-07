@@ -123,7 +123,7 @@ function buildAppMenuTemplate(handlers) {
               {
                 label: "Apply shop look…",
                 toolTip:
-                  "Explicit one-shot: wallpaper, printer pointers, Tools autostart, Desk policy checklist. Not covert; boot logo out of scope.",
+                  "Explicit one-shot: printer pointers, Tools autostart, Desk policy checklist. Does not change wallpapers. Not covert; boot logo out of scope.",
                 click: handlers.onApplyShopLook,
               },
             ]

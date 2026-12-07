@@ -37,18 +37,10 @@ const PRINTER_POLICY = {
     "Office default printer stays the HP OfficeJet Pro 9130e (HP9130e). DYMO LabelWriter is Labels-only — never the OS default.",
 };
 
-const STEP_IDS = ["wallpaper", "printers", "autostart", "desk"];
+const STEP_IDS = ["printers", "autostart", "desk"];
 
 function shopLookSteps(platform = process.platform) {
-  const win = platform === "win32";
   return [
-    {
-      id: "wallpaper",
-      title: "Wallpaper",
-      detail: win
-        ? "Set the desktop wallpaper to the Black Forest shop look (brand wallpaper under assets/)."
-        : "A8 / Manjaro: prefer the Roadster slideshow when ~/Desktop/Roadster exists; otherwise leave a pointer. Does not touch Plymouth / boot logo.",
-    },
     {
       id: "printers",
       title: "Printers",
@@ -73,6 +65,7 @@ function shopLookConfirmDetail(platform = process.platform) {
   return [
     `This applies the Black Forest shop look on this computer.`,
     `It is explicit and one-shot — nothing runs in the background after it finishes.`,
+    `Does not change wallpapers (desktop or Roadster slideshow).`,
     `Boot logo / Plymouth is out of scope.`,
     "",
     "It will:",

@@ -87,7 +87,7 @@ function shopLookConfirmDetail(platform = process.platform) {
   } catch {
     return [
       "Apply the Black Forest shop look on this computer?",
-      "Wallpaper, printer pointers, Tools login autostart, and Desk install checklist.",
+      "Printer pointers, Tools login autostart, and Desk install checklist. Does not change wallpapers.",
       "One-shot only — boot logo out of scope.",
     ].join("\n");
   }

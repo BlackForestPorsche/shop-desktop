@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Black Forest shop look — explicit one-shot for owned Linux desks (A8 / Manjaro).
-# Wallpaper pointer / Roadster slideshow, printer check, Tools autostart, Desk pointers.
-# Boot logo / Plymouth is OUT OF SCOPE. No new always-on services.
+# Printer check, Tools autostart, Desk pointers.
+# Does NOT change wallpapers or Roadster slideshow. Boot logo / Plymouth is
+# OUT OF SCOPE. No new always-on services.
 #
 #   bash scripts/apply-shop-look.sh
 #   bash scripts/apply-shop-look.sh --yes --json
@@ -10,7 +11,6 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 YES=0
 JSON=0
-SKIP_WALLPAPER=0
 SKIP_PRINTERS=0
 SKIP_AUTOSTART=0
 SKIP_DESK=0
@@ -19,7 +19,6 @@ for arg in "$@"; do
   case "$arg" in
     --yes|-y) YES=1 ;;
     --json) JSON=1 ;;
-    --skip-wallpaper) SKIP_WALLPAPER=1 ;;
     --skip-printers) SKIP_PRINTERS=1 ;;
     --skip-autostart) SKIP_AUTOSTART=1 ;;
     --skip-desk) SKIP_DESK=1 ;;
@@ -61,10 +60,10 @@ confirm() {
   if [[ "$YES" -eq 1 ]]; then return 0; fi
   echo
   echo "Apply Black Forest shop look on this PC?"
-  echo "  • Wallpaper (Roadster slideshow when present; else pointer)"
   echo "  • Printers (HP9130e should stay default; DYMO never default)"
   echo "  • Tools login autostart"
   echo "  • Desk policy pointers (no force-install)"
+  echo "Does not change wallpapers or Roadster slideshow."
   echo "Boot logo / Plymouth is out of scope. One-shot only."
   echo
   read -r -p "Type YES to continue: " answer
@@ -80,31 +79,6 @@ if ! confirm; then
     echo '{"ok":false,"cancelled":true,"results":[]}'
   fi
   exit 2
-fi
-
-# --- wallpaper ---
-if [[ "$SKIP_WALLPAPER" -eq 0 ]]; then
-  ROADSTER="${HOME}/Desktop/Roadster"
-  APPLY_SLIDESHOW="${HOME}/.local/bin/apply-roadster-slideshow.sh"
-  if [[ -d "$ROADSTER" ]] && [[ -x "$APPLY_SLIDESHOW" ]]; then
-    if "$APPLY_SLIDESHOW"; then
-      add_result wallpaper Wallpaper 1 \
-        "Ran apply-roadster-slideshow.sh for desktop/lock slideshow ($ROADSTER)." \
-        "Plymouth / boot logo left alone (out of scope)."
-    else
-      add_result wallpaper Wallpaper 0 \
-        "apply-roadster-slideshow.sh failed." \
-        "Set Plasma wallpaper manually to $ROADSTER, or fix the slideshow script."
-    fi
-  elif [[ -d "$ROADSTER" ]]; then
-    add_result wallpaper Wallpaper 1 \
-      "Roadster folder present at $ROADSTER — set Plasma wallpaper / lock to that slideshow in System Settings." \
-      "Optional helper: ~/.local/bin/apply-roadster-slideshow.sh when installed. Plymouth not touched."
-  else
-    add_result wallpaper Wallpaper 1 \
-      "No Roadster folder yet — skipped wallpaper change." \
-      "A8: put Roadster images in ~/Desktop/Roadster and re-run, or set wallpaper manually. Boot logo out of scope."
-  fi
 fi
 
 # --- printers ---
