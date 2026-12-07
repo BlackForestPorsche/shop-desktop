@@ -1,6 +1,7 @@
 # Black Forest shop look — explicit one-shot retrofit for owned Windows desks.
-# Wallpaper, printer policy pointers, Tools login autostart, Desk install pointers.
-# Boot logo out of scope. No always-on services beyond existing Tools autostart.
+# Printer policy pointers, Tools login autostart, Desk install pointers.
+# Does NOT change wallpapers. Boot logo out of scope. No always-on services
+# beyond existing Tools autostart.
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\apply-shop-look.ps1
 #   powershell -ExecutionPolicy Bypass -File scripts\apply-shop-look.ps1 -Yes -Json
@@ -11,7 +12,6 @@
 param(
   [switch]$Yes,
   [switch]$Json,
-  [switch]$SkipWallpaper,
   [switch]$SkipPrinters,
   [switch]$SkipAutostart,
   [switch]$SkipDesk
@@ -45,68 +45,14 @@ function Confirm-Apply {
   if ($Yes) { return $true }
   Write-Host ""
   Write-Host "Apply Black Forest shop look on this PC?"
-  Write-Host "  • Wallpaper (brand)"
   Write-Host "  • Printers (HP9130e default; DYMO never default)"
   Write-Host "  • Tools login autostart"
   Write-Host "  • Desk policy pointers (no force-install)"
-  Write-Host "Boot logo is out of scope. One-shot only — no new background services."
+  Write-Host "Does not change wallpapers. Boot logo is out of scope."
+  Write-Host "One-shot only — no new background services."
   Write-Host ""
   $answer = Read-Host "Type YES to continue"
   return ($answer -eq "YES")
-}
-
-function Ensure-BrandWallpaper {
-  $assets = Join-Path $Root "assets"
-  $pngPath = Join-Path $assets "shop-wallpaper.png"
-  $bmpPath = Join-Path $assets "shop-wallpaper.bmp"
-  if (Test-Path $bmpPath) { return $bmpPath }
-  if (Test-Path $pngPath) { return $pngPath }
-
-  New-Item -ItemType Directory -Force -Path $assets | Out-Null
-  Add-Type -AssemblyName System.Drawing
-  $w = 1920
-  $h = 1080
-  $bmp = New-Object System.Drawing.Bitmap $w, $h
-  $g = [System.Drawing.Graphics]::FromImage($bmp)
-  try {
-    $g.Clear([System.Drawing.Color]::FromArgb(255, 12, 18, 28))
-    $accent = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 5, 130, 255))
-    $g.FillRectangle($accent, 0, ($h - 12), $w, 12)
-    $titleFont = New-Object System.Drawing.Font "Segoe UI Semibold", 54, ([System.Drawing.FontStyle]::Bold)
-    $subFont = New-Object System.Drawing.Font "Segoe UI", 22, ([System.Drawing.FontStyle]::Regular)
-    $white = [System.Drawing.Brushes]::White
-    $muted = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 180, 196, 214))
-    $g.DrawString("BLACK FOREST", $titleFont, $white, 120, 400)
-    $g.DrawString("Automotive  ·  shop desk", $subFont, $muted, 124, 490)
-  } finally {
-    $g.Dispose()
-  }
-  $bmp.Save($bmpPath, [System.Drawing.Imaging.ImageFormat]::Bmp)
-  $bmp.Dispose()
-  return $bmpPath
-}
-
-function Set-DesktopWallpaper([string]$ImagePath) {
-  if (-not (Test-Path $ImagePath)) { throw "Wallpaper missing: $ImagePath" }
-  $abs = (Resolve-Path $ImagePath).Path
-  # Persist style: Fill (10) + wallpaper path under HKCU.
-  $deskKey = "HKCU:\Control Panel\Desktop"
-  Set-ItemProperty -Path $deskKey -Name WallpaperStyle -Value "10"
-  Set-ItemProperty -Path $deskKey -Name TileWallpaper -Value "0"
-  Set-ItemProperty -Path $deskKey -Name Wallpaper -Value $abs
-  Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public class BfWallpaper {
-  [DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
-  public static extern bool SystemParametersInfo(int uAction, int uParam, string lpvParam, int fuWinIni);
-}
-"@
-  $SPI_SETDESKWALLPAPER = 0x0014
-  $UPDATE = 0x01 -bor 0x02
-  if (-not [BfWallpaper]::SystemParametersInfo($SPI_SETDESKWALLPAPER, 0, $abs, $UPDATE)) {
-    throw "SystemParametersInfo failed for wallpaper"
-  }
 }
 
 function Get-PrinterNames {
@@ -231,16 +177,6 @@ if (-not (Confirm-Apply)) {
     Write-Output (@{ ok = $false; cancelled = $true; results = @() } | ConvertTo-Json -Compress)
   }
   exit 2
-}
-
-if (-not $SkipWallpaper) {
-  try {
-    $image = Ensure-BrandWallpaper
-    Set-DesktopWallpaper -ImagePath $image
-    Add-Result -Id "wallpaper" -Title "Wallpaper" -Ok $true -Message "Desktop wallpaper set ($image)."
-  } catch {
-    Add-Result -Id "wallpaper" -Title "Wallpaper" -Ok $false -Message $_.Exception.Message
-  }
 }
 
 if (-not $SkipPrinters) {

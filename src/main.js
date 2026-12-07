@@ -1026,8 +1026,9 @@ async function showPirateAbortDialog(reason) {
 
 /**
  * Settings → Apply shop look…
- * Explicit confirm, then one-shot platform script (wallpaper / printers /
- * autostart / Desk pointers). Never a background service; boot logo out of scope.
+ * Explicit confirm, then one-shot platform script (printers / autostart /
+ * Desk pointers). Does not change wallpapers. Never a background service;
+ * boot logo out of scope.
  */
 async function applyShopLookFromSettings() {
   console.log("shop-look: menu-click");
