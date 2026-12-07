@@ -1,14 +1,17 @@
 pub mod desk_bridge;
 pub mod labels;
 pub mod lock_latch;
+pub mod pirate_pref;
 pub mod revision;
 pub mod services;
 pub mod session;
 pub mod shop_api;
+pub mod updates;
 
 use labels::LabelsHandle;
 use lock_latch::accepts_publish;
-use revision::{check_git_update, revision_label};
+use pirate_pref::{read_pirate_idle_enabled, write_pirate_idle_enabled};
+use revision::{package_version, revision_label};
 use serde::Deserialize;
 use services::{follow_enabled, set_follow_enabled, start_core_services, RuntimeServices};
 use session::{
@@ -19,13 +22,14 @@ use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder,
 };
-use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 pub struct AppState {
     pub services: RuntimeServices,
     pub labels: parking_lot::RwLock<LabelsHandle>,
 }
 
+const PIRATE_BUNDLE: &str = include_str!("../assets/pirate-shell.bundle.js");
 const INJECT_JS: &str = include_str!("inject.js");
 
 fn parse_unlock_session(body: &str) -> Option<WidgetSession> {
@@ -134,12 +138,22 @@ async fn inject_gate_cookie(app: &AppHandle, gate_token: &str) -> Result<(), Str
     let Some(window) = app.get_webview_window("main") else {
         return Err("no main window".into());
     };
-    // Prefer cookie API when available; also set via document as fallback after navigation.
-    let script = format!(
-        r#"(function(){{try{{document.cookie="bf_shop_gate={}; path=/; Secure; SameSite=None";}}catch(e){{}}}})();"#,
-        gate_token.replace('\\', "\\\\").replace('"', "\\\"")
-    );
-    window.eval(&script).map_err(|e| e.to_string())?;
+    // Prefer WebView cookie jar (SameSite=None / Secure) — desk from-gate/exchange path.
+    let cookie = tauri::webview::cookie::Cookie::build(("bf_shop_gate", gate_token.to_string()))
+        .domain("shop.blackforestautomotive.com")
+        .path("/")
+        .secure(true)
+        .http_only(false)
+        .same_site(tauri::webview::cookie::SameSite::None)
+        .build();
+    if let Err(err) = window.set_cookie(cookie) {
+        eprintln!("set_cookie failed ({err}); falling back to document.cookie");
+        let script = format!(
+            r#"(function(){{try{{document.cookie="bf_shop_gate={}; path=/; Secure; SameSite=None";}}catch(e){{}}}})();"#,
+            gate_token.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+        window.eval(&script).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -212,13 +226,50 @@ fn shop_unlock_json(app: AppHandle, payload: BodyPayload) {
 }
 
 #[tauri::command]
-fn check_for_updates(app: AppHandle, state: State<AppState>) {
-    let detail = check_git_update(&state.services.app_root);
-    app.dialog()
-        .message(detail)
-        .kind(MessageDialogKind::Info)
-        .title("Check for updates")
-        .blocking_show();
+fn check_for_updates(app: AppHandle, _state: State<AppState>) {
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let info = updates::check_shell_update().await;
+        if info.available && info.mode == "git" {
+            let apply = app2
+                .dialog()
+                .message(&info.detail)
+                .kind(MessageDialogKind::Info)
+                .title("Check for updates")
+                .buttons(MessageDialogButtons::OkCancelCustom(
+                    "Update and restart".into(),
+                    "Later".into(),
+                ))
+                .blocking_show();
+            if apply {
+                if let Some(root) = info.root {
+                    match updates::apply_git_update(&root) {
+                        Ok(msg) => {
+                            app2.dialog()
+                                .message(msg)
+                                .kind(MessageDialogKind::Info)
+                                .title("Update applied")
+                                .blocking_show();
+                            app2.restart();
+                        }
+                        Err(err) => {
+                            app2.dialog()
+                                .message(err)
+                                .kind(MessageDialogKind::Warning)
+                                .title("Update failed")
+                                .blocking_show();
+                        }
+                    }
+                }
+            }
+        } else {
+            app2.dialog()
+                .message(&info.detail)
+                .kind(MessageDialogKind::Info)
+                .title("Check for updates")
+                .blocking_show();
+        }
+    });
 }
 
 #[tauri::command]
@@ -228,6 +279,81 @@ fn labels_status(state: State<AppState>) -> String {
         "ok={} owned={} adopted={}\n{}\n{}",
         labels.ok, labels.owned, labels.adopted, labels.url, labels.reason
     )
+}
+
+#[tauri::command]
+fn pirate_idle_pref_get() -> serde_json::Value {
+    serde_json::json!({ "enabled": read_pirate_idle_enabled() })
+}
+
+#[tauri::command]
+fn pirate_idle_pref_set(app: AppHandle, enabled: bool) {
+    write_pirate_idle_enabled(enabled);
+    let _ = app.emit("shell://pirate-idle-pref", serde_json::json!({ "enabled": enabled }));
+}
+
+#[tauri::command]
+fn tools_revision(state: State<AppState>) -> serde_json::Value {
+    serde_json::json!({
+        "version": package_version(),
+        "label": revision_label(&state.services.app_root),
+    })
+}
+
+#[derive(Deserialize)]
+pub struct ShellErrorPayload {
+    #[serde(rename = "where")]
+    where_: String,
+    text: String,
+}
+
+#[tauri::command]
+fn shell_renderer_error(payload: ShellErrorPayload) {
+    eprintln!("shell error [{}]: {}", payload.where_, payload.text);
+}
+
+#[derive(Deserialize)]
+pub struct PirateStatusPayload {
+    event: String,
+    #[serde(default)]
+    reason: String,
+}
+
+#[tauri::command]
+fn shell_pirate_status(payload: PirateStatusPayload) {
+    eprintln!("pirate status: {} {}", payload.event, payload.reason);
+}
+
+#[derive(Deserialize)]
+pub struct PirateRunPayload {
+    run: serde_json::Value,
+}
+
+#[tauri::command]
+async fn pirate_board_submit(payload: PirateRunPayload) -> Result<serde_json::Value, String> {
+    let token = read_session().map(|s| s.token).unwrap_or_default();
+    if token.is_empty() {
+        return Ok(serde_json::json!({
+            "ok": false,
+            "message": "Sign in on this desk. A score posts only while that person is signed in."
+        }));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let res = client
+        .post(format!("{SHOP_BASE}/api/widget/pirate-board"))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json")
+        .json(&payload.run)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = res.status().as_u16();
+    let body: serde_json::Value = res.json().await.unwrap_or(serde_json::json!({}));
+    Ok(serde_json::json!({ "ok": status == 200, "status": status, "body": body }))
 }
 
 fn navigate_shop(app: &AppHandle, href: &str) {
@@ -303,13 +429,20 @@ fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wr
         follow,
         None::<&str>,
     )?;
-    let pirate_note = MenuItem::with_id(
+    let pirate_idle = CheckMenuItem::with_id(
         app,
-        "pirate_gap",
-        "Pirate idle overlay (not ported — blocking cutover)",
-        false,
+        "pirate_idle",
+        "Pirate idle overlay",
+        true,
+        read_pirate_idle_enabled(),
         None::<&str>,
     )?;
+    let pirate_launch =
+        MenuItem::with_id(app, "pirate_launch", "Launch pirate game", true, None::<&str>)?;
+    let pirate_board =
+        MenuItem::with_id(app, "pirate_board", "Pirate leaderboard", true, None::<&str>)?;
+    let enable_autostart =
+        MenuItem::with_id(app, "enable_autostart", "Start at login (enable)", true, None::<&str>)?;
     let settings = Submenu::with_items(
         app,
         "Settings",
@@ -319,7 +452,11 @@ fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wr
             &check_updates,
             &PredefinedMenuItem::separator(app)?,
             &follow_item,
-            &pirate_note,
+            &pirate_idle,
+            &pirate_launch,
+            &pirate_board,
+            &PredefinedMenuItem::separator(app)?,
+            &enable_autostart,
             &PredefinedMenuItem::separator(app)?,
             &labels_status,
             &labels_restart,
@@ -395,13 +532,55 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
             }
             navigate_shop(app, &format!("{SHOP_BASE}/unlock"));
         }
-        "check_updates" => {
-            let detail = check_git_update(&state.services.app_root);
-            app.dialog()
-                .message(detail)
-                .kind(MessageDialogKind::Info)
-                .title("Check for updates")
-                .blocking_show();
+        "check_updates" => check_for_updates(app.clone(), app.state::<AppState>()),
+        "pirate_idle" => {
+            let next = !read_pirate_idle_enabled();
+            pirate_idle_pref_set(app.clone(), next);
+        }
+        "pirate_launch" => {
+            let _ = app.emit("shell://launch-pirate", ());
+        }
+        "pirate_board" => {
+            let app2 = app.clone();
+            tauri::async_runtime::spawn(async move {
+                match pirate_board_submit(PirateRunPayload {
+                    run: serde_json::json!({}),
+                })
+                .await
+                {
+                    Ok(body) => {
+                        app2.dialog()
+                            .message(body.to_string())
+                            .kind(MessageDialogKind::Info)
+                            .title("Pirate leaderboard")
+                            .blocking_show();
+                    }
+                    Err(err) => {
+                        app2.dialog()
+                            .message(err)
+                            .kind(MessageDialogKind::Warning)
+                            .title("Pirate leaderboard")
+                            .blocking_show();
+                    }
+                }
+            });
+        }
+        "enable_autostart" => {
+            use tauri_plugin_autostart::ManagerExt;
+            match app.autolaunch().enable() {
+                Ok(()) => app
+                    .dialog()
+                    .message("Start at login enabled for Black Forest Tools (Tauri).")
+                    .kind(MessageDialogKind::Info)
+                    .title("Autostart")
+                    .blocking_show(),
+                Err(err) => app
+                    .dialog()
+                    .message(format!("Could not enable autostart: {err}"))
+                    .kind(MessageDialogKind::Warning)
+                    .title("Autostart")
+                    .blocking_show(),
+            };
         }
         "labels_status" => {
             let detail = {
@@ -438,7 +617,7 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
         }
         "about" => {
             let detail = format!(
-                "Black Forest Tools (Tauri demo)\n{}\n\nElectron remains the shipping product until cutover.\nPirate idle overlay is not ported yet (blocking).",
+                "Black Forest Tools (Tauri)\n{}\n\nElectron remains the shipping default until Cap’n enables the prefer-tauri-shell hop.\nDesk :8788 + Labels + pirate shell are in this build.",
                 revision_label(&state.services.app_root)
             );
             app.dialog()
@@ -468,7 +647,6 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
                 }
             });
         }
-        "pirate_gap" => {}
         "revision" => {}
         _ => {}
     }
@@ -494,6 +672,25 @@ pub fn run() {
             app.manage(state);
 
             let shop = shop_home_from_env();
+            // Single-instance: refuse if another Tools owns the prefer lock file softly;
+            // Desk bridge bind already fails if :8788 is taken (Electron still running).
+            let instance_lock = session::session_dir().join("tauri-instance.lock");
+            let _ = std::fs::create_dir_all(session::session_dir());
+            if instance_lock.exists() {
+                // Stale lock from a crash is cleared after 2h.
+                if let Ok(meta) = std::fs::metadata(&instance_lock) {
+                    if let Ok(modified) = meta.modified() {
+                        if modified.elapsed().map(|d| d.as_secs() > 7200).unwrap_or(true) {
+                            let _ = std::fs::remove_file(&instance_lock);
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::write(
+                &instance_lock,
+                format!("{}\n", std::process::id()),
+            );
+
             let win = WebviewWindowBuilder::new(
                 app,
                 "main",
@@ -502,6 +699,7 @@ pub fn run() {
             .title("Black Forest Tools")
             .inner_size(1280.0, 840.0)
             .min_inner_size(900.0, 600.0)
+            .initialization_script(PIRATE_BUNDLE)
             .initialization_script(INJECT_JS)
             .build()?;
 
@@ -527,6 +725,12 @@ pub fn run() {
             shop_unlock_json,
             check_for_updates,
             labels_status,
+            pirate_idle_pref_get,
+            pirate_idle_pref_set,
+            tools_revision,
+            shell_renderer_error,
+            shell_pirate_status,
+            pirate_board_submit,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Black Forest Tools (Tauri)");

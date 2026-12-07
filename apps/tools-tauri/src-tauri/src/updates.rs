@@ -1,0 +1,221 @@
+//! Check for updates — git in-place (desk checkout) + tauri-demo release assets.
+
+use crate::labels::resolve_app_root;
+use crate::revision::{package_version, read_git_tip, revision_label};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const REPO: &str = "BlackForestPorsche/shop-desktop";
+const TAURI_TAG: &str = "tauri-demo";
+const WIN_ASSET: &str = "Black.Forest.Tools-Tauri-Setup.exe";
+const LINUX_ASSET: &str = "Black.Forest.Tools-Tauri.AppImage";
+
+pub fn resolve_git_update_root(app_root: &Path) -> Option<PathBuf> {
+    let mut candidates = vec![app_root.to_path_buf()];
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join("shop-desktop"));
+    }
+    if let Ok(env_root) = std::env::var("BF_SHOP_DESKTOP_ROOT") {
+        candidates.insert(0, PathBuf::from(env_root));
+    }
+    for candidate in candidates {
+        if has_shop_desktop_remote(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn has_shop_desktop_remote(root: &Path) -> bool {
+    if !root.join(".git").exists() && !root.join(".git").is_file() {
+        // .git may be a file (worktree) — still try git
+        if !root.join(".git").exists() {
+            return false;
+        }
+    }
+    let out = Command::new("git")
+        .args(["-C", &root.to_string_lossy(), "remote", "get-url", "origin"])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            let url = String::from_utf8_lossy(&o.stdout);
+            url.contains("BlackForestPorsche/shop-desktop")
+        }
+        _ => false,
+    }
+}
+
+fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(root).args([
+        "-c",
+        "safe.directory=*",
+        "-c",
+        "credential.helper=",
+        "-c",
+        "http.https://github.com/.extraheader=",
+    ]);
+    cmd.args(args);
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+pub async fn check_git_update_async(root: &Path) -> Result<UpdateInfo, String> {
+    run_git(root, &["fetch", "--quiet", "origin", "main"])?;
+    let current = run_git(root, &["rev-parse", "HEAD"])?;
+    let upstream = run_git(root, &["rev-parse", "origin/main"])?;
+    if current == upstream {
+        return Ok(UpdateInfo {
+            mode: "git".into(),
+            available: false,
+            detail: format!("Up to date.\n\n{}", revision_label(root)),
+            current: current[..7.min(current.len())].to_string(),
+            upstream: upstream[..7.min(upstream.len())].to_string(),
+            download_url: None,
+            root: Some(root.to_path_buf()),
+        });
+    }
+    let summary = run_git(
+        root,
+        &[
+            "log",
+            "--oneline",
+            "--no-decorate",
+            &format!("{current}..{upstream}"),
+        ],
+    )
+    .unwrap_or_default();
+    Ok(UpdateInfo {
+        mode: "git".into(),
+        available: true,
+        detail: format!(
+            "Update available (git).\n\nLocal:  {}\nOrigin: {}\n\n{}\n\nChoose Update to git pull --ff-only, then restart Tools.",
+            &current[..7.min(current.len())],
+            &upstream[..7.min(upstream.len())],
+            summary.lines().take(12).collect::<Vec<_>>().join("\n")
+        ),
+        current: current[..7.min(current.len())].to_string(),
+        upstream: upstream[..7.min(upstream.len())].to_string(),
+        download_url: None,
+        root: Some(root.to_path_buf()),
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateInfo {
+    pub mode: String,
+    pub available: bool,
+    pub detail: String,
+    pub current: String,
+    pub upstream: String,
+    pub download_url: Option<String>,
+    pub root: Option<PathBuf>,
+}
+
+pub async fn check_tauri_demo_release() -> Result<UpdateInfo, String> {
+    let asset = if cfg!(windows) { WIN_ASSET } else { LINUX_ASSET };
+    let url = format!("https://github.com/{REPO}/releases/download/{TAURI_TAG}/{asset}");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let res = client
+        .head(&url)
+        .header("User-Agent", "BlackForestTools-tauri")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let ok = res.status().as_u16() == 200;
+    Ok(UpdateInfo {
+        mode: "tauri-demo".into(),
+        available: ok,
+        detail: if ok {
+            format!(
+                "Tauri package on tag {TAURI_TAG} is published.\n\n{asset}\n\nRunning version {}.\nDownload/reinstall from the public release if you need a fresh binary.",
+                package_version()
+            )
+        } else {
+            format!(
+                "No public {TAURI_TAG} asset yet ({asset}).\n\n{}",
+                revision_label(&resolve_app_root())
+            )
+        },
+        current: package_version(),
+        upstream: TAURI_TAG.into(),
+        download_url: if ok { Some(url) } else { None },
+        root: None,
+    })
+}
+
+pub async fn check_shell_update() -> UpdateInfo {
+    let app_root = resolve_app_root();
+    if let Some(git_root) = resolve_git_update_root(&app_root) {
+        match check_git_update_async(&git_root).await {
+            Ok(info) => return info,
+            Err(err) => {
+                let mut release = check_tauri_demo_release()
+                    .await
+                    .unwrap_or(UpdateInfo {
+                        mode: "error".into(),
+                        available: false,
+                        detail: err.clone(),
+                        current: String::new(),
+                        upstream: String::new(),
+                        download_url: None,
+                        root: None,
+                    });
+                if release.detail.is_empty() {
+                    release.detail = err;
+                } else {
+                    release.detail = format!("Git check failed: {err}\n\n{}", release.detail);
+                }
+                return release;
+            }
+        }
+    }
+    check_tauri_demo_release().await.unwrap_or(UpdateInfo {
+        mode: "none".into(),
+        available: false,
+        detail: format!(
+            "No shop-desktop git checkout found.\n\n{}",
+            revision_label(&app_root)
+        ),
+        current: read_git_tip(&app_root).unwrap_or_default(),
+        upstream: String::new(),
+        download_url: None,
+        root: None,
+    })
+}
+
+pub fn apply_git_update(root: &Path) -> Result<String, String> {
+    run_git(root, &["pull", "--ff-only", "origin", "main"])?;
+    Ok(format!(
+        "Updated checkout at {}.\nRestart Black Forest Tools to load the new shell.",
+        root.display()
+    ))
+}
+
+pub async fn fetch_github_json(path: &str) -> Result<Value, String> {
+    let url = format!("https://api.github.com/repos/{REPO}/{path}");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let res = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "BlackForestTools-tauri")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !res.status().is_success() {
+        return Err(format!("GitHub {}", res.status()));
+    }
+    res.json().await.map_err(|e| e.to_string())
+}

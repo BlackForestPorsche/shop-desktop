@@ -51,6 +51,10 @@ jobs:
         working-directory: apps/tools-tauri
         run: npm ci
 
+      - name: Bundle pirate shell
+        working-directory: apps/tools-tauri
+        run: npm run bundle:pirate
+
       - name: Cargo test (bridge / session)
         working-directory: apps/tools-tauri
         run: cargo test --manifest-path src-tauri/Cargo.toml
@@ -103,6 +107,10 @@ jobs:
       - name: Install npm deps
         working-directory: apps/tools-tauri
         run: npm ci
+
+      - name: Bundle pirate shell
+        working-directory: apps/tools-tauri
+        run: npm run bundle:pirate
 
       - name: Cargo test (bridge / session)
         working-directory: apps/tools-tauri
