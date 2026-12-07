@@ -2,6 +2,7 @@ pub mod allowlist;
 pub mod crash_log;
 pub mod desk_bridge;
 pub mod labels;
+pub mod labels_http;
 pub mod labels_native;
 pub mod lock_latch;
 pub mod migrate_login;
@@ -10,6 +11,7 @@ pub mod revision;
 pub mod services;
 pub mod session;
 pub mod shop_api;
+pub mod tray_chrome;
 pub mod updates;
 pub mod window_state;
 
@@ -461,7 +463,7 @@ fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wr
         MenuItem::with_id(app, "labels_restart", "Restart Labels service", true, None::<&str>)?;
     let labels_menu = Submenu::with_items(app, "Labels", true, &[&labels_status, &labels_restart])?;
 
-    let rev_item = MenuItem::with_id(app, "revision", &rev, false, None::<&str>)?;
+    let rev_item = MenuItem::with_id(app, "revision", &rev, true, None::<&str>)?;
     let check_updates =
         MenuItem::with_id(app, "check_updates", "Check for updates", true, None::<&str>)?;
     let follow_item = CheckMenuItem::with_id(
@@ -704,7 +706,15 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
                 }
             });
         }
-        "revision" => {}
+        "revision" => {
+            // Alpha revision history click — open commit history for this shell.
+            let url = "https://github.com/BlackForestPorsche/shop-desktop/commits/cursor/tools-tauri-demo-672d";
+            let _ = open::that(url);
+            tray_chrome::notify_best_effort(
+                "Black Forest Tools",
+                &format!("Revision history · {}", revision_label(&state.services.app_root)),
+            );
+        }
         _ => {}
     }
 }
@@ -727,25 +737,30 @@ pub fn run() {
                 labels::labels_port(),
                 desk_bridge::side_by_side_enabled()
             ));
-            let migration = migrate_login::ensure_login_migration();
+            let (migration, imported_gate) = migrate_login::ensure_login_migration();
             crash_log::info(format!(
-                "login migration had_shared_session={}",
-                migration.had_shared_session
+                "login migration had_shared_session={} imported_gate={}",
+                migration.had_shared_session, migration.imported_gate_cookie
             ));
 
             let handle = app.handle().clone();
             let services = tauri::async_runtime::block_on(start_core_services())?;
             crash_log::info(format!(
-                "services up revision={} labels_ok={} labels_url={}",
+                "services up revision={} labels_ok={} labels_url={} labels_reason={}",
                 revision_label(&services.app_root),
                 services.labels.ok,
-                services.labels.url
+                services.labels.url,
+                services.labels.reason
             ));
             let labels = parking_lot::RwLock::new(services.labels.clone());
             let state = AppState { services, labels };
             let menu = build_menu(&handle, &state)?;
             app.set_menu(menu)?;
             app.manage(state);
+
+            if let Err(err) = tray_chrome::install_tray(&handle) {
+                crash_log::warn(format!("tray unavailable: {err}"));
+            }
 
             let shop = shop_home_from_env();
             // Single-instance: refuse if another Tools owns the prefer lock file softly;
@@ -829,11 +844,24 @@ pub fn run() {
                 }
             });
 
-            // Boot: if we already have a shared Bearer, exchange into this WebView.
+            // Boot: shared Bearer exchange, else imported Electron gate cookie.
             let boot_app = handle.clone();
             tauri::async_runtime::spawn(async move {
                 if let Some(session) = read_session() {
                     exchange_and_inject(boot_app, session.token).await;
+                } else if let Some(gate) = imported_gate {
+                    match shop_api::mint_from_gate(&gate).await {
+                        Ok(session) => {
+                            crash_log::info("minted session from imported Electron gate cookie");
+                            exchange_and_inject(boot_app, session.token).await;
+                        }
+                        Err(err) => {
+                            crash_log::warn(format!(
+                                "imported gate mint failed ({err}); injecting cookie only"
+                            ));
+                            let _ = inject_gate_cookie(&boot_app, &gate).await;
+                        }
+                    }
                 }
             });
 

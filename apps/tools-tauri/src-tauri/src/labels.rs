@@ -175,12 +175,69 @@ fn write_owner(pid: u32, port: u16, entry: &Path) {
     let _ = fs::write(owner_file(), body.to_string());
 }
 
-/// Probe :8080; adopt healthy Labels or spawn vendored `labels/server.mjs`.
+/// Prefer in-process Rust Labels HTTP; else adopt/spawn Node `labels/server.mjs`.
 pub async fn start_labels_server(app_root: &Path) -> LabelsHandle {
     let port = labels_port();
     let url = labels_url(port);
     let root = labels_root(app_root);
     let entry = labels_entry(&root);
+
+    if crate::labels_http::prefer_native() {
+        if probe_labels(&url).await {
+            // Something already owns the port (often Electron Node Labels).
+            let cors_ok = probe_labels_shop_print_cors(&url).await;
+            return LabelsHandle {
+                ok: true,
+                owned: false,
+                adopted: true,
+                port,
+                url: url.clone(),
+                reason: if cors_ok {
+                    format!(
+                        "Adopted existing Labels on :{port} (Rust native skipped — port busy)."
+                    )
+                } else {
+                    format!(
+                        "Adopted Labels on :{port} (may be old CORS). Rust native preferred when free."
+                    )
+                },
+                pid: None,
+            };
+        }
+        match crate::labels_http::start_labels_http(port).await {
+            Ok(handle) => {
+                // Keep handle alive for process lifetime (leak like Node child).
+                std::mem::forget(handle);
+                if wait_until_ready(&url).await {
+                    return LabelsHandle {
+                        ok: true,
+                        owned: true,
+                        adopted: false,
+                        port,
+                        url: url.clone(),
+                        reason: format!(
+                            "In-process Rust Labels on :{port} (CUPS silent print; live Create RO still Node until RO PDF port)."
+                        ),
+                        pid: Some(std::process::id()),
+                    };
+                }
+                return LabelsHandle {
+                    ok: false,
+                    owned: false,
+                    adopted: false,
+                    port,
+                    url: url.clone(),
+                    reason: "Rust Labels bound but health probe failed.".into(),
+                    pid: None,
+                };
+            }
+            Err(err) => {
+                crate::crash_log::warn(format!(
+                    "Rust Labels failed on :{port}: {err}; falling back to Node embed"
+                ));
+            }
+        }
+    }
 
     if probe_labels(&url).await {
         let cors_ok = probe_labels_shop_print_cors(&url).await;
