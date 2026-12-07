@@ -315,6 +315,32 @@ async function findLabelsLikeProcess({
   return null;
 }
 
+/**
+ * Windows: find Labels by CommandLine, not Name='node.exe'.
+ * Setup desks often run Labels as Electron-as-Node (`electron.exe` /
+ * `Black Forest Tools.exe`), so a node.exe-only filter misses the process and
+ * Restart / stale CORS replace cannot reclaim :8080.
+ */
+const WINDOWS_LIST_LABELS_PROCESSES_SCRIPT = [
+  "$ErrorActionPreference = 'SilentlyContinue'",
+  "Get-CimInstance Win32_Process | Where-Object {",
+  "  $_.CommandLine -and (",
+  "    $_.CommandLine -match 'labels[\\\\/]+server\\.mjs' -or",
+  "    $_.CommandLine -match 'label-connect[\\\\/]+server\\.mjs'",
+  "  )",
+  "} | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }",
+].join("; ");
+
+/** Parse `pid commandLine` lines from listProcesses output (Windows or `ps`). */
+function parseProcessList(stdout) {
+  const rows = [];
+  for (const line of String(stdout || "").split(/\r?\n/)) {
+    const match = /^\s*(\d+)\s+(.+)$/.exec(line);
+    if (match) rows.push({ pid: Number(match[1]), commandLine: match[2].trim() });
+  }
+  return rows;
+}
+
 /** Every running process as { pid, commandLine }. Empty when the list cannot be read. */
 function listProcesses({ platform = process.platform, execFileFn } = {}) {
   if (platform === "linux") {
@@ -339,15 +365,7 @@ function listProcesses({ platform = process.platform, execFileFn } = {}) {
   const execFile = execFileFn || require("node:child_process").execFile;
   const [bin, args] =
     platform === "win32"
-      ? [
-          "powershell.exe",
-          [
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }",
-          ],
-        ]
+      ? ["powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_LIST_LABELS_PROCESSES_SCRIPT]]
       : ["ps", ["-axo", "pid=,command="]];
   return new Promise((resolve) => {
     try {
@@ -360,12 +378,7 @@ function listProcesses({ platform = process.platform, execFileFn } = {}) {
             resolve([]);
             return;
           }
-          const rows = [];
-          for (const line of String(stdout || "").split(/\r?\n/)) {
-            const match = /^\s*(\d+)\s+(.+)$/.exec(line);
-            if (match) rows.push({ pid: Number(match[1]), commandLine: match[2].trim() });
-          }
-          resolve(rows);
+          resolve(parseProcessList(stdout));
         },
       );
     } catch {
@@ -795,11 +808,21 @@ function stopUserLabelsService({
 
 function killLabelsProcess(pid, child) {
   if (process.platform === "win32") {
+    // Detached Electron-as-Node Labels often ignores a soft kill from the parent
+    // handle; taskkill ends the PID so Restart / stale CORS replace can reclaim :8080.
     try {
-      if (child) child.kill();
-      else process.kill(pid);
+      require("node:child_process").execFileSync(
+        "taskkill",
+        ["/PID", String(pid), "/T", "/F"],
+        { windowsHide: true, stdio: "ignore", timeout: 8000 },
+      );
     } catch {
-      // already gone
+      try {
+        if (child) child.kill();
+        else process.kill(pid);
+      } catch {
+        // already gone
+      }
     }
     return;
   }
@@ -866,6 +889,8 @@ module.exports = {
   findLabelsLikeProcess,
   isLabelsServerCommand,
   listProcesses,
+  parseProcessList,
+  WINDOWS_LIST_LABELS_PROCESSES_SCRIPT,
   ensureLabelsDeps,
   ensureLabelsDepsAsync,
   startLabelsServer,
