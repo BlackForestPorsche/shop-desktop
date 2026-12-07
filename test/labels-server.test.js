@@ -30,6 +30,31 @@ test("isLabelsServerCommand matches Tools and legacy label-connect", () => {
   assert.equal(isLabelsServerCommand("node /usr/bin/something-else.js"), false);
 });
 
+test("Windows process list finds Electron-as-Node Labels, not only node.exe", () => {
+  const { parseProcessList, WINDOWS_LIST_LABELS_PROCESSES_SCRIPT, findLabelsLikeProcess } = require("../src/labels-server");
+  assert.match(WINDOWS_LIST_LABELS_PROCESSES_SCRIPT, /labels\[\\\\\/\]\+server/);
+  assert.match(WINDOWS_LIST_LABELS_PROCESSES_SCRIPT, /label-connect/);
+  assert.doesNotMatch(WINDOWS_LIST_LABELS_PROCESSES_SCRIPT, /Name='node\.exe'/);
+
+  const rows = parseProcessList(
+    [
+      '4120 "C:\\Users\\desk\\shop-desktop\\node_modules\\electron\\dist\\electron.exe" C:\\Users\\desk\\shop-desktop\\labels\\server.mjs',
+      "88 C:\\Program Files\\nodejs\\node.exe C:\\Users\\desk\\label-connect\\server.mjs",
+    ].join("\n"),
+  );
+  assert.equal(rows[0].pid, 4120);
+  assert.match(rows[0].commandLine, /electron\.exe/i);
+  assert.equal(rows[1].pid, 88);
+
+  return findLabelsLikeProcess({
+    listProcessesFn: async () => rows,
+    excludePid: -1,
+  }).then((found) => {
+    assert.equal(found.pid, 4120);
+    assert.equal(found.foreign, true);
+  });
+});
+
 test("labelsPort defaults to 8080 and honors LABELS_PORT", () => {
   assert.equal(labelsPort({}), 8080);
   assert.equal(labelsPort({ LABELS_PORT: "8099" }), 8099);
