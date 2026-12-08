@@ -32,6 +32,8 @@ function installedRevisionLabel() {
  *   onCheckSiteUpdates: () => void,
  *   onCheckAppUpdates: () => void,
  *   onApplyShopLook?: () => void,
+ *   preferTauriShellEnabled?: boolean,
+ *   onTogglePreferTauriShell?: (menuItem: { checked?: boolean }) => void,
  *   onLaunchPirateGame?: () => void,
  *   onPirateLeaderboard?: () => void,
  *   pirateIdleOverlayEnabled?: boolean,
@@ -125,6 +127,18 @@ function buildAppMenuTemplate(handlers) {
                 toolTip:
                   "Explicit one-shot: printer pointers, Tools autostart, Desk policy checklist. Does not change wallpapers. Not covert; boot logo out of scope.",
                 click: handlers.onApplyShopLook,
+              },
+            ]
+          : []),
+        ...(typeof handlers.onTogglePreferTauriShell === "function"
+          ? [
+              {
+                label: "Beta: Tauri (Rust) Tools shell",
+                type: "checkbox",
+                checked: Boolean(handlers.preferTauriShellEnabled),
+                toolTip:
+                  "Opt-in beta. Downloads/launches the tauri-demo Rust shell when available; Desk uses side-by-side ports unless cutover is set. Turn off to stay on Electron (shipping default).",
+                click: handlers.onTogglePreferTauriShell,
               },
             ]
           : []),

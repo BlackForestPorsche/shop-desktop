@@ -25,6 +25,13 @@ const {
   checkShellUpdate,
   relaunchAfterGitUpdate,
 } = require("./shell-update");
+const {
+  checkTauriHopAvailable,
+  prepareTauriHop,
+  launchHopArtifact,
+  isPreferTauri,
+  setPreferTauri,
+} = require("./tauri-shell-hop");
 const { openUpdateProgress, openStartingNotice } = require("./update-progress");
 const { bindShopInputUnblock } = require("./input-block-guards");
 const {
@@ -468,12 +475,47 @@ async function checkForShellUpdate({ interactive }) {
 
     if (!info.available) {
       if (interactive) {
-        await dialog.showMessageBox(mainWindow, {
-          type: "info",
-          title: "Black Forest Tools",
-          message: "Black Forest Tools is up to date",
-          detail: upToDateDetail(info.mode, app.getVersion(), process.platform),
-        });
+        const hop = await checkTauriHopAvailable().catch(() => ({ available: false }));
+        if (hop.available && !isPreferTauri()) {
+          const hopChoice = await dialog.showMessageBox(mainWindow, {
+            type: "info",
+            buttons: ["Switch to Tauri Tools", "Keep Electron"],
+            defaultId: 1,
+            cancelId: 1,
+            title: "Black Forest Tools",
+            message: "Black Forest Tools is up to date",
+            detail: [
+              upToDateDetail(info.mode, app.getVersion(), process.platform),
+              "",
+              "Beta: a Tauri (Rust) shell build is published on tag tauri-demo.",
+              "Switch downloads it, marks this desk to prefer Tauri, and opens the installer/AppImage.",
+              "Or use Settings → Beta: Tauri (Rust) Tools shell. Electron stays the shipping default.",
+              "Turn the beta off (or delete prefer-tauri-shell) to come back to Electron.",
+              "",
+              hop.url,
+            ].join("\n"),
+          });
+          if (hopChoice.response === 0) {
+            try {
+              await hopToTauriShell({ interactive: true });
+              return;
+            } catch (error) {
+              await dialog.showMessageBox(mainWindow, {
+                type: "warning",
+                title: "Black Forest Tools",
+                message: "Could not switch to Tauri Tools",
+                detail: error instanceof Error ? error.message : String(error),
+              });
+            }
+          }
+        } else {
+          await dialog.showMessageBox(mainWindow, {
+            type: "info",
+            title: "Black Forest Tools",
+            message: "Black Forest Tools is up to date",
+            detail: upToDateDetail(info.mode, app.getVersion(), process.platform),
+          });
+        }
       }
       return;
     }
@@ -1227,6 +1269,91 @@ function handleFollowPost(text) {
   return openFollowJob(payload);
 }
 
+/**
+ * Settings beta toggle / Check for updates hop → download (or reuse) tauri-demo
+ * artifact, set prefer-tauri-shell, launch Tauri, quit Electron.
+ */
+async function hopToTauriShell({ interactive = true } = {}) {
+  const prepared = await prepareTauriHop();
+  if (!prepared.ok) {
+    setPreferTauri(false);
+    const detail =
+      prepared.reason === "tauri_assets_missing"
+        ? [
+            "The tauri-demo Setup/AppImage is not published yet (or this PC is offline).",
+            "Electron stays the default. Try again after Cap’n publishes tag tauri-demo,",
+            "or keep using Settings → Check for updates.",
+          ].join("\n")
+        : prepared.reason || "hop_failed";
+    if (interactive && mainWindow && !mainWindow.isDestroyed()) {
+      await dialog.showMessageBox(mainWindow, {
+        type: "warning",
+        title: "Black Forest Tools",
+        message: "Could not switch to Tauri Tools (Beta)",
+        detail,
+      });
+    }
+    throw new Error(detail);
+  }
+  console.log(
+    `tauri-hop: prepared dest=${prepared.dest} reused=${Boolean(prepared.hop && prepared.hop.reused)}`,
+  );
+  launchHopArtifact(prepared.dest);
+  app.exit(0);
+}
+
+/** Settings → Beta: Tauri (Rust) Tools shell — reversible prefer marker. */
+async function togglePreferTauriShell(menuItem) {
+  const want = Boolean(menuItem && menuItem.checked);
+  if (!want) {
+    setPreferTauri(false);
+    console.log("tauri-hop: prefer off (Electron default)");
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      await dialog.showMessageBox(mainWindow, {
+        type: "info",
+        title: "Black Forest Tools",
+        message: "Back to Electron Tools",
+        detail: [
+          "Cleared the prefer-tauri-shell marker.",
+          "This window stays on Electron. Next blackforest-tools / Start Menu launch",
+          "also stays on Electron (shipping default) until you turn the beta on again.",
+        ].join("\n"),
+      });
+    }
+    Menu.setApplicationMenu(shopMenu());
+    return;
+  }
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    const confirm = await dialog.showMessageBox(mainWindow, {
+      type: "question",
+      buttons: ["Switch to Tauri (Beta)", "Cancel"],
+      defaultId: 1,
+      cancelId: 1,
+      title: "Black Forest Tools",
+      message: "Use the Tauri (Rust) Tools shell? (Beta)",
+      detail: [
+        "Downloads the public tauri-demo AppImage/Setup when needed, marks this desk",
+        "to prefer Tauri, launches it, and quits Electron.",
+        "Side-by-side defaults: Desk :8789 / Labels :8081 (unless BLACKFOREST_TAURI_CUTOVER=1).",
+        "Turn this off anytime to return to Electron. Downloads paste stays Electron.",
+      ].join("\n"),
+    });
+    if (confirm.response !== 0) {
+      Menu.setApplicationMenu(shopMenu());
+      return;
+    }
+  }
+
+  try {
+    await hopToTauriShell({ interactive: true });
+  } catch (error) {
+    console.warn("tauri-hop: toggle on failed", error);
+    setPreferTauri(false);
+    Menu.setApplicationMenu(shopMenu());
+  }
+}
+
 function shopMenu() {
   const send = (channel) => {
     const win = mainWindow;
@@ -1252,6 +1379,14 @@ function shopMenu() {
       onApplyShopLook: () => {
         applyShopLookFromSettings().catch((error) => {
           console.error("shop-look handler failed:", error);
+        });
+      },
+      preferTauriShellEnabled: isPreferTauri(),
+      onTogglePreferTauriShell: (menuItem) => {
+        togglePreferTauriShell(menuItem).catch((error) => {
+          console.error("tauri-hop: toggle handler failed:", error);
+          setPreferTauri(false);
+          Menu.setApplicationMenu(shopMenu());
         });
       },
       followModeEnabled: follow.isEnabled(),

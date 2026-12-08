@@ -59,6 +59,37 @@ if ! bash "$ROOT/scripts/ensure-electron.sh" >>"$LOG_FILE" 2>&1; then
   exit 1
 fi
 
+# Electron → Tauri hop: prefer marker under shared data dir (same as widget-session).
+# Settings → Beta: Tauri (Rust) Tools shell sets this; default remains Electron.
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/blackforest-tools"
+PREFER_TAURI="$DATA_HOME/prefer-tauri-shell"
+TAURI_APPIMAGE="$DATA_HOME/tauri-hop/Black.Forest.Tools-Tauri.AppImage"
+TAURI_DEV_BIN="$ROOT/apps/tools-tauri/src-tauri/target/release/blackforest-tools-tauri"
+
+if [[ "${BF_PREFER_TAURI:-}" == "1" || -f "$PREFER_TAURI" ]]; then
+  {
+    echo "Prefer Tauri shell (marker or BF_PREFER_TAURI=1)"
+    # Quit any stale claim on :8788 by not starting Electron alongside Tauri.
+    if [[ -x "$TAURI_APPIMAGE" ]]; then
+      echo "Starting Tauri AppImage: $TAURI_APPIMAGE"
+      set +e
+      "$TAURI_APPIMAGE" "$@" >>"$LOG_FILE" 2>&1
+      status=$?
+      set -e
+      exit "$status"
+    fi
+    if [[ -x "$TAURI_DEV_BIN" ]]; then
+      echo "Starting Tauri release binary: $TAURI_DEV_BIN"
+      set +e
+      BF_TOOLS_ROOT="$ROOT" "$TAURI_DEV_BIN" "$@" >>"$LOG_FILE" 2>&1
+      status=$?
+      set -e
+      exit "$status"
+    fi
+    echo "Prefer-Tauri set but no AppImage/binary yet — falling back to Electron"
+  } >>"$LOG_FILE"
+fi
+
 cd "$ROOT"
 set +e
 "$ELECTRON" "$ROOT" "$@" >>"$LOG_FILE" 2>&1
