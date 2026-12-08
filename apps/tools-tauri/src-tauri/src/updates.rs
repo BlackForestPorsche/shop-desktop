@@ -2,14 +2,69 @@
 
 use crate::labels::resolve_app_root;
 use crate::revision::{package_version, read_git_tip, revision_label};
+use once_cell::sync::Lazy;
+use parking_lot::Mutex;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 const REPO: &str = "BlackForestPorsche/shop-desktop";
 const TAURI_TAG: &str = "tauri-demo";
 const WIN_ASSET: &str = "Black.Forest.Tools-Tauri-Setup.exe";
 const LINUX_ASSET: &str = "Black.Forest.Tools-Tauri.AppImage";
+
+/// Electron `SHELL_UPDATE_EVERY_MS`.
+pub const SHELL_UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// Electron shell Later snooze (~2h).
+pub const SHELL_SNOOZE: Duration = Duration::from_secs(2 * 60 * 60);
+
+static SNOOZED_KEY: Lazy<Mutex<String>> = Lazy::new(|| Mutex::new(String::new()));
+static SNOOZE_UNTIL: Lazy<Mutex<Option<Instant>>> = Lazy::new(|| Mutex::new(None));
+static SHELL_CHECKING: AtomicBool = AtomicBool::new(false);
+static SHELL_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub fn shell_update_key(info: &UpdateInfo) -> String {
+    if info.mode == "git" {
+        format!("git:{}", info.upstream)
+    } else {
+        format!("release:{}", info.upstream)
+    }
+}
+
+pub fn snooze_shell_key(key: &str) {
+    *SNOOZED_KEY.lock() = key.to_string();
+    *SNOOZE_UNTIL.lock() = Some(Instant::now() + SHELL_SNOOZE);
+}
+
+pub fn clear_shell_snooze() {
+    *SNOOZED_KEY.lock() = String::new();
+    *SNOOZE_UNTIL.lock() = None;
+}
+
+pub fn shell_snoozed_for(key: &str) -> bool {
+    match *SNOOZE_UNTIL.lock() {
+        Some(until) if Instant::now() < until => *SNOOZED_KEY.lock() == key,
+        _ => false,
+    }
+}
+
+pub fn try_begin_shell_check() -> bool {
+    !SHELL_CHECKING.swap(true, Ordering::SeqCst)
+}
+
+pub fn end_shell_check() {
+    SHELL_CHECKING.store(false, Ordering::SeqCst);
+}
+
+pub fn try_begin_shell_prompt() -> bool {
+    !SHELL_PROMPT_OPEN.swap(true, Ordering::SeqCst)
+}
+
+pub fn end_shell_prompt() {
+    SHELL_PROMPT_OPEN.store(false, Ordering::SeqCst);
+}
 
 pub fn resolve_git_update_root(app_root: &Path) -> Option<PathBuf> {
     let mut candidates = vec![app_root.to_path_buf()];
@@ -198,6 +253,30 @@ pub fn apply_git_update(root: &Path) -> Result<String, String> {
         "Updated checkout at {}.\nRestart Black Forest Tools to load the new shell.",
         root.display()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_update_key_shapes() {
+        let git = UpdateInfo {
+            mode: "git".into(),
+            available: true,
+            detail: String::new(),
+            current: "abc".into(),
+            upstream: "def1234".into(),
+            download_url: None,
+            root: None,
+        };
+        assert_eq!(shell_update_key(&git), "git:def1234");
+        clear_shell_snooze();
+        snooze_shell_key("git:def1234");
+        assert!(shell_snoozed_for("git:def1234"));
+        assert!(!shell_snoozed_for("git:other"));
+        clear_shell_snooze();
+    }
 }
 
 pub async fn fetch_github_json(path: &str) -> Result<Value, String> {

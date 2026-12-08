@@ -32,13 +32,67 @@ fn marker_path() -> PathBuf {
     session_dir().join(MARKER)
 }
 
+fn local_storage_dirs_for_root(root: &Path) -> Vec<PathBuf> {
+    vec![
+        root.join("Partitions/shop/Local Storage/leveldb"),
+        root.join("Local Storage/leveldb"),
+    ]
+}
+
 fn local_storage_dirs() -> Vec<PathBuf> {
     let mut out = Vec::new();
+    // Overnight/dry soak: point at a fixture Electron userdata tree.
+    if let Ok(fixture) = std::env::var("BF_PIRATE_FIXTURE_ROOT") {
+        let trimmed = fixture.trim();
+        if !trimmed.is_empty() {
+            out.extend(local_storage_dirs_for_root(Path::new(trimmed)));
+            return out;
+        }
+    }
     for root in electron_userdata_candidates() {
-        out.push(root.join("Partitions/shop/Local Storage/leveldb"));
-        out.push(root.join("Local Storage/leveldb"));
+        out.extend(local_storage_dirs_for_root(&root));
     }
     out
+}
+
+/// Dry soak / tests: scan one Electron userdata root (no Cap’n, no network).
+/// When `write_session_files` is true, writes import + marker under session_dir.
+pub fn import_from_userdata_root(root: &Path, write_session_files: bool) -> PirateImport {
+    let mut found_save = None;
+    let mut found_sound = None;
+    let mut source = "not-found".to_string();
+    for dir in local_storage_dirs_for_root(root) {
+        if !dir.is_dir() {
+            continue;
+        }
+        let (save, sound) = scan_dir(&dir);
+        if save.is_some() || sound.is_some() {
+            source = dir.display().to_string();
+            found_save = save;
+            found_sound = sound;
+            break;
+        }
+    }
+    let record = PirateImport {
+        save: found_save,
+        sound: found_sound,
+        source,
+    };
+    if write_session_files {
+        let _ = fs::create_dir_all(session_dir());
+        if let Ok(text) = serde_json::to_string_pretty(&record) {
+            let _ = fs::write(import_path(), text);
+        }
+        let marker = serde_json::json!({
+            "migratedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "hadSave": record.save.is_some(),
+            "hadSound": record.sound.is_some(),
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&marker) {
+            let _ = fs::write(marker_path(), text);
+        }
+    }
+    record
 }
 
 fn decode_utf16le_lossy(bytes: &[u8]) -> String {
@@ -353,5 +407,33 @@ mod tests {
         blob.extend_from_slice(SAVE_KEY.as_bytes());
         blob.extend_from_slice(br#"{"foo":1}"#);
         assert!(scan_bytes_for_pirate_save(&blob).is_none());
+    }
+
+    #[test]
+    fn fixture_userdata_root_imports_without_echoing_save() {
+        let _guard = crate::session::test_env_lock();
+        let electron = tempfile::tempdir().unwrap();
+        let session = tempfile::tempdir().unwrap();
+        std::env::set_var("BF_TOOLS_SESSION_DIR", session.path());
+        let leveldb = electron
+            .path()
+            .join("Partitions/shop/Local Storage/leveldb");
+        fs::create_dir_all(&leveldb).unwrap();
+        let mut blob = Vec::new();
+        blob.extend_from_slice(SAVE_KEY.as_bytes());
+        blob.extend_from_slice(br#"{"best":7,"doubloons":2,"hull":1,"runs":3}"#);
+        blob.extend_from_slice(SOUND_KEY.as_bytes());
+        blob.extend_from_slice(b"on");
+        fs::write(leveldb.join("LOG"), &blob).unwrap();
+
+        let record = import_from_userdata_root(electron.path(), true);
+        assert!(record.save.is_some());
+        assert_eq!(record.sound.as_deref(), Some("on"));
+        assert!(import_path().is_file());
+        assert!(marker_path().is_file());
+        let marker_text = fs::read_to_string(marker_path()).unwrap();
+        assert!(marker_text.contains("\"hadSave\": true"));
+        assert!(!marker_text.contains("doubloons"));
+        std::env::remove_var("BF_TOOLS_SESSION_DIR");
     }
 }

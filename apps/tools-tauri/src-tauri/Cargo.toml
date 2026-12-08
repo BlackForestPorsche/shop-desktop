@@ -22,6 +22,10 @@ path = "src/bin/tools-services.rs"
 name = "ro-pdf-dump"
 path = "src/bin/ro-pdf-dump.rs"
 
+[[bin]]
+name = "pirate-import-soak"
+path = "src/bin/pirate-import-soak.rs"
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

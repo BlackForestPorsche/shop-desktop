@@ -261,8 +261,7 @@ fn open_classified_url(app: AppHandle, win: WebviewWindow, payload: UrlPayload) 
             Ok("shop".into())
         }
         (allowlist::UrlKind::Auth, Some(href)) => {
-            // Auth stays in the main WebView (popup child window later).
-            navigate_shop(&app, &href);
+            open_auth_popup(&app, &href);
             Ok("auth".into())
         }
         (allowlist::UrlKind::External, Some(href)) => {
@@ -390,14 +389,40 @@ fn shop_unlock_json(
 
 #[tauri::command]
 fn check_for_updates(app: AppHandle, _state: State<AppState>) {
+    prompt_shell_update(app, true);
+}
+
+fn prompt_shell_update(app: AppHandle, interactive: bool) {
+    if !updates::try_begin_shell_check() {
+        return;
+    }
     let app2 = app.clone();
     tauri::async_runtime::spawn(async move {
-        hang_watchdog::mark("check_for_updates");
+        hang_watchdog::mark(if interactive {
+            "check_for_updates"
+        } else {
+            "check_for_updates_background"
+        });
         let info = updates::check_shell_update().await;
-        if info.available && info.mode == "git" {
+        updates::end_shell_check();
+        if !info.available {
+            if interactive {
+                ui_dialog::info(&app2, "Check for updates", info.detail);
+            }
+            return;
+        }
+        let key = updates::shell_update_key(&info);
+        if !interactive && updates::shell_snoozed_for(&key) {
+            return;
+        }
+        if !updates::try_begin_shell_prompt() {
+            return;
+        }
+        if info.mode == "git" {
             let detail = info.detail.clone();
             let root = info.root.clone();
             let app3 = app2.clone();
+            let key2 = key.clone();
             // Never blocking_show from async — GTK/WebKit deadlock risk (logan-a8 freeze).
             app2.dialog()
                 .message(detail)
@@ -408,9 +433,13 @@ fn check_for_updates(app: AppHandle, _state: State<AppState>) {
                     "Later".into(),
                 ))
                 .show(move |apply| {
+                    updates::end_shell_prompt();
                     if !apply {
+                        updates::snooze_shell_key(&key2);
+                        hang_watchdog::mark("shell update snoozed (Later)");
                         return;
                     }
+                    updates::clear_shell_snooze();
                     if let Some(root) = root {
                         match updates::apply_git_update(&root) {
                             Ok(msg) => {
@@ -423,10 +452,60 @@ fn check_for_updates(app: AppHandle, _state: State<AppState>) {
                         }
                     }
                 });
+        } else if interactive {
+            updates::end_shell_prompt();
+            ui_dialog::info(&app2, "Check for updates", info.detail);
         } else {
+            updates::end_shell_prompt();
+            hang_watchdog::mark(format!("shell update available mode={}", info.mode));
             ui_dialog::info(&app2, "Check for updates", info.detail);
         }
     });
+}
+
+fn open_auth_popup(app: &AppHandle, href: &str) {
+    const AUTH_LABEL: &str = "auth";
+    if let Some(existing) = app.get_webview_window(AUTH_LABEL) {
+        let _ = existing.eval(&format!("location.href = {}", serde_json::json!(href)));
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return;
+    }
+    let app_nav = app.clone();
+    let built = WebviewWindowBuilder::new(
+        app,
+        AUTH_LABEL,
+        WebviewUrl::External(href.parse().expect("auth url")),
+    )
+    .title("Sign in")
+    .inner_size(520.0, 760.0)
+    .resizable(true)
+    .on_navigation(move |url| {
+        let raw = url.as_str();
+        match allowlist::classify_url(raw) {
+            (allowlist::UrlKind::Auth, _) => true,
+            (allowlist::UrlKind::Shop, Some(shop_href)) => {
+                navigate_shop(&app_nav, &shop_href);
+                if let Some(auth) = app_nav.get_webview_window(AUTH_LABEL) {
+                    let _ = auth.close();
+                }
+                false
+            }
+            (allowlist::UrlKind::External, Some(ext)) => {
+                let _ = open::that(&ext);
+                false
+            }
+            _ => false,
+        }
+    })
+    .build();
+    match built {
+        Ok(_) => hang_watchdog::mark("auth popup opened"),
+        Err(err) => {
+            crash_log::warn(format!("auth popup failed ({err}); navigating main WebView"));
+            navigate_shop(app, href);
+        }
+    }
 }
 
 #[tauri::command]
@@ -1381,6 +1460,19 @@ pub fn run() {
                     loop {
                         tokio::time::sleep(site_update::UPDATE_EVERY).await;
                         prompt_site_update_if_changed(app_stamp.clone(), false);
+                    }
+                });
+            }
+
+            // Electron shell update timer (6h) + first background check ~20s.
+            {
+                let app_shell = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                    prompt_shell_update(app_shell.clone(), false);
+                    loop {
+                        tokio::time::sleep(updates::SHELL_UPDATE_EVERY).await;
+                        prompt_shell_update(app_shell.clone(), false);
                     }
                 });
             }

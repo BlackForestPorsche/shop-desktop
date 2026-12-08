@@ -41,6 +41,10 @@ echo "== login migration probe (no secrets) ==" >&2
 BF_LOGIN_PROBE_OUT="$OUT/login-migration-probe.json" \
   "$ROOT/apps/tools-tauri/scripts/login-migration-probe.sh" | tee "$OUT/login-migration-probe.out"
 
+echo "== pirate import soak (fixture, no secrets) ==" >&2
+BF_PIRATE_SOAK_OUT="$OUT/pirate-import-soak.json" \
+  "$ROOT/apps/tools-tauri/scripts/pirate-import-soak.sh" | tee "$OUT/pirate-import-soak.out"
+
 echo "== crash log session mirror ==" >&2
 # Ensure README + logs-backup exist after a services boot (tools-services also calls hang watchdog).
 SESSION_DIR="${BF_TOOLS_SESSION_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/blackforest-tools}"
