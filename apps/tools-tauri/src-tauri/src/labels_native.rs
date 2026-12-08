@@ -80,6 +80,113 @@ pub fn send_pdf_to_queue(
     }
 }
 
+/// Windows: silent PDF → LabelWriter/DYMO via SumatraPDF `-print-to` or shell PrintTo.
+/// Never changes the Windows default printer.
+pub fn send_pdf_windows(pdf_path: &Path, page_key: &str) -> Result<String, String> {
+    if !pdf_path.is_file() {
+        return Err(format!("PDF missing: {}", pdf_path.display()));
+    }
+    let _ = page_key;
+    let printer = windows_printer_name().ok_or_else(|| {
+        "No LabelWriter/DYMO printer is installed. Install the DYMO driver, or set LABELS_PRINTER."
+            .to_string()
+    })?;
+    // Prefer SumatraPDF when present (same fallback order as Node Labels).
+    let sumatra_candidates = [
+        std::env::var("LABELS_SUMATRA").unwrap_or_default(),
+        r"C:\Program Files\SumatraPDF\SumatraPDF.exe".into(),
+        r"C:\Program Files (x86)\SumatraPDF\SumatraPDF.exe".into(),
+    ];
+    for cand in sumatra_candidates {
+        let p = PathBuf::from(cand.trim());
+        if p.is_file() {
+            let status = Command::new(&p)
+                .args([
+                    "-print-to",
+                    &printer,
+                    "-silent",
+                    &pdf_path.to_string_lossy(),
+                ])
+                .status()
+                .map_err(|e| format!("SumatraPDF spawn failed: {e}"))?;
+            if status.success() {
+                return Ok(format!("sumatra printed to {printer}"));
+            }
+        }
+    }
+    // Shell PrintTo verb (needs a PDF handler that implements PrintTo).
+    let status = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            &format!(
+                "Start-Process -FilePath '{}' -Verb PrintTo -ArgumentList '{}' -WindowStyle Hidden -Wait",
+                pdf_path.display(),
+                printer.replace('\'', "''")
+            ),
+        ])
+        .status()
+        .map_err(|e| format!("PrintTo spawn failed: {e}"))?;
+    if status.success() {
+        Ok(format!("printto printed to {printer}"))
+    } else {
+        Err(format!(
+            "Windows silent print failed (exit {:?}). Install SumatraPDF or a PrintTo PDF handler.",
+            status.code()
+        ))
+    }
+}
+
+fn windows_printer_name() -> Option<String> {
+    if let Ok(forced) = std::env::var("LABELS_PRINTER") {
+        let t = forced.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Get-CimInstance Win32_Printer | Select-Object -ExpandProperty Name",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let names: Vec<String> = text
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    names
+        .iter()
+        .find(|n| n.eq_ignore_ascii_case(QUEUE_HINT))
+        .cloned()
+        .or_else(|| {
+            names
+                .into_iter()
+                .find(|n| {
+                    let l = n.to_ascii_lowercase();
+                    l.contains("labelwriter") || l.contains("dymo")
+                })
+        })
+}
+
+/// Platform silent print entry — CUPS on Unix, Sumatra/PrintTo on Windows.
+pub fn send_pdf_silent(pdf_path: &Path, page_key: &str) -> Result<String, String> {
+    if cfg!(windows) {
+        send_pdf_windows(pdf_path, page_key)
+    } else {
+        let queue = cups_queue_name().ok_or_else(|| {
+            "No LabelWriter/DYMO CUPS queue is installed on this computer.".to_string()
+        })?;
+        send_pdf_to_queue(pdf_path, &queue, page_key)
+    }
+}
+
 pub fn describe_native_status() -> String {
     match cups_queue_name() {
         Some(q) => format!(

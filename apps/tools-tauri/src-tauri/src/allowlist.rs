@@ -61,6 +61,16 @@ pub fn navigation_allowed(page_url: &str) -> bool {
     if page_url.starts_with("about:") || page_url.starts_with("data:text/html") {
         return true;
     }
+    // Bundled offline page (file://…/offline.html or tauri asset).
+    if page_url.contains("offline.html")
+        && (page_url.starts_with("file:")
+            || page_url.starts_with("tauri:")
+            || page_url.starts_with("asset:")
+            || page_url.starts_with("http://tauri.localhost")
+            || page_url.starts_with("https://tauri.localhost"))
+    {
+        return true;
+    }
     shop_origin_allowed(page_url)
         || page_url.starts_with("https://shop.blackforestautomotive.com/")
         || page_url == "https://shop.blackforestautomotive.com"

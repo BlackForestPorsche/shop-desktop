@@ -163,6 +163,29 @@ jobs:
       - name: List publish payload
         run: ls -la publish
 
+      - name: Stage unsigned updater manifest (scaffold)
+        run: |
+          set -euo pipefail
+          # Unsigned URL manifest for hop/updater scaffolding — not minisign-signed yet.
+          # See apps/tools-tauri/SIGNING.md. Cap’n Authenticode / pubkey still blocking.
+          python3 - <<'PY'
+          import json, pathlib
+          pathlib.Path("publish/tauri-update.json").write_text(json.dumps({
+            "version": "0.1.0-tauri-demo",
+            "notes": "Tauri demo channel. Electron remains the shipping default. Unsigned scaffold.",
+            "pub_date": "2026-12-08T00:00:00Z",
+            "platforms": {
+              "linux-x86_64": {
+                "url": "https://github.com/BlackForestPorsche/shop-desktop/releases/download/tauri-demo/Black.Forest.Tools-Tauri.AppImage"
+              },
+              "windows-x86_64": {
+                "url": "https://github.com/BlackForestPorsche/shop-desktop/releases/download/tauri-demo/Black.Forest.Tools-Tauri-Setup.exe"
+              }
+            }
+          }, indent=2) + "\n")
+          PY
+          ls -la publish
+
       - name: Publish / refresh tauri-demo release
         uses: softprops/action-gh-release@v2
         with:
@@ -179,6 +202,7 @@ jobs:
             - **Black.Forest.Tools-Tauri-Setup.exe** — Windows x86_64 (WebView2)
             - **Black.Forest.Tools-Tauri.AppImage** — Linux x86_64 (WebKitGTK)
             - **Black.Forest.Tools-Tauri.deb** — Linux deb when produced
+            - **tauri-update.json** — unsigned updater scaffold (see SIGNING.md)
 
             Direct URLs (public, no sign-in):
             - https://github.com/BlackForestPorsche/shop-desktop/releases/download/tauri-demo/Black.Forest.Tools-Tauri-Setup.exe
@@ -186,5 +210,6 @@ jobs:
 
             Do not use `releases/latest` for these — that channel is Electron Windows builds.
             Asset contract: `apps/tools-tauri/RELEASE_ASSETS.md`
+            Settings beta toggle: sibling PR #93 (not this PR).
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

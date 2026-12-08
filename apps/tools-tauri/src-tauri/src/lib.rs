@@ -4,6 +4,7 @@ pub mod desk_bridge;
 pub mod labels;
 pub mod labels_http;
 pub mod labels_native;
+pub mod labels_ro;
 pub mod lock_latch;
 pub mod migrate_login;
 pub mod pirate_pref;
@@ -349,10 +350,19 @@ pub struct ShellErrorPayload {
 }
 
 #[tauri::command]
-fn shell_renderer_error(payload: ShellErrorPayload) {
+fn shell_renderer_error(app: AppHandle, payload: ShellErrorPayload) {
     let line = format!("shell error [{}]: {}", payload.where_, payload.text);
     crash_log::error(&line);
     eprintln!("{line}");
+    let lower = payload.text.to_ascii_lowercase();
+    if lower.contains("net::")
+        || lower.contains("failed to load")
+        || lower.contains("err_internet")
+        || lower.contains("err_name_not_resolved")
+        || lower.contains("err_connection")
+    {
+        show_offline_page(&app);
+    }
 }
 
 #[derive(Deserialize)]
@@ -407,6 +417,25 @@ fn navigate_shop(app: &AppHandle, href: &str) {
     }
 }
 
+fn ensure_offline_page() -> std::path::PathBuf {
+    let dest = session::session_dir().join("offline.html");
+    if !dest.is_file() {
+        let _ = std::fs::create_dir_all(session::session_dir());
+        let html = include_str!("../../public/offline.html");
+        let _ = std::fs::write(&dest, html);
+    }
+    dest
+}
+
+fn show_offline_page(app: &AppHandle) {
+    let path = ensure_offline_page();
+    let url = format!("file://{}", path.display());
+    crash_log::warn(format!("showing offline page at {url}"));
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.eval(&format!("location.href = {}", serde_json::json!(url)));
+    }
+}
+
 fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wry>> {
     let rev = revision_label(&state.services.app_root);
     let follow = follow_enabled(&state.services.bridge_state);
@@ -428,7 +457,14 @@ fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wr
         "lock_shop",
         "Lock shop (widgets + this window)",
         true,
-        None::<&str>,
+        Some("CmdOrCtrl+Shift+L"),
+    )?;
+    let save_page = MenuItem::with_id(
+        app,
+        "save_download",
+        "Save page / last download…",
+        true,
+        Some("CmdOrCtrl+S"),
     )?;
     let quit = PredefinedMenuItem::quit(app, Some("Quit"))?;
 
@@ -446,6 +482,7 @@ fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wr
             &PredefinedMenuItem::separator(app)?,
             &check_site,
             &PredefinedMenuItem::separator(app)?,
+            &save_page,
             &lock_shop,
             &PredefinedMenuItem::separator(app)?,
             &quit,
@@ -549,6 +586,15 @@ fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wr
 fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
     match id {
         "shop_home" => navigate_shop(app, &shop_home_from_env()),
+        "save_download" => {
+            app.dialog()
+                .message(
+                    "When the shop starts a file download, Tools prompts for a save folder (see Downloads). Cmd/Ctrl+S opens that reminder; Electron parity for silent download paths is still landing.",
+                )
+                .kind(MessageDialogKind::Info)
+                .title("Downloads")
+                .blocking_show();
+        }
         "back" => {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.eval("history.back()");
@@ -782,6 +828,10 @@ pub fn run() {
                 format!("{}\n", std::process::id()),
             );
 
+            let _ = ensure_offline_page();
+            let downloads_dir = session::session_dir().join("downloads");
+            let _ = std::fs::create_dir_all(&downloads_dir);
+
             let mut builder = WebviewWindowBuilder::new(
                 app,
                 "main",
@@ -797,6 +847,29 @@ pub fn run() {
                     crash_log::warn(format!("blocked navigation to {url}"));
                 }
                 allowed
+            })
+            .on_download(|_webview, event| {
+                use tauri::webview::DownloadEvent;
+                match event {
+                    DownloadEvent::Requested { url, destination } => {
+                        let suggested = url
+                            .path_segments()
+                            .and_then(|s| s.last())
+                            .unwrap_or("download")
+                            .to_string();
+                        let dest = session::session_dir().join("downloads").join(suggested);
+                        crash_log::info(format!("download requested {} → {}", url, dest.display()));
+                        *destination = dest;
+                        true
+                    }
+                    DownloadEvent::Finished { url, path, success } => {
+                        crash_log::info(format!(
+                            "download finished ok={success} url={url} path={path:?}"
+                        ));
+                        true
+                    }
+                    _ => true,
+                }
             });
 
             if let Some(bounds) = window_state::load() {
@@ -811,6 +884,7 @@ pub fn run() {
             }
 
             let win = builder.build()?;
+            let _ = ensure_offline_page();
 
             let persist_win = win.clone();
             win.on_window_event(move |event| {

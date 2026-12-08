@@ -2,7 +2,8 @@
 //! Prefer this over spawning Node when `BF_LABELS_NATIVE=1` (default for Tauri demo).
 //! Never changes the OS default printer.
 
-use crate::labels_native::{cups_queue_name, send_pdf_to_queue};
+use crate::labels_native::{cups_queue_name, send_pdf_silent};
+use crate::labels_ro;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -347,46 +348,86 @@ async fn handle(
             Err(_) => Bytes::new(),
         };
         let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
-        let body_dry = parsed.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(false)
-            || parsed
-                .get("dryRun")
-                .and_then(|v| v.as_str())
-                == Some("1");
-        let dry = dry_run || body_dry;
-        // Live Create RO from Desk extension needs full RO PDF render — still Node until ported.
-        if !dry && is_desk_extension_origin(&origin) {
+        let fields = match labels_ro::normalize_ro_payload(&parsed) {
+            Ok(f) => f,
+            Err(err) => {
+                return Ok(json_response(
+                    StatusCode::BAD_REQUEST,
+                    &origin,
+                    json!({ "ok": false, "printed": false, "error": err }),
+                ));
+            }
+        };
+        let dry = dry_run || fields.dry_run;
+        let lines = labels_ro::ro_label_lines(&fields);
+        if dry {
             return Ok(json_response(
-                StatusCode::NOT_IMPLEMENTED,
+                StatusCode::OK,
                 &origin,
                 json!({
-                    "ok": false,
+                    "ok": true,
                     "printed": false,
-                    "error": "print_ro_pending_rust",
-                    "message": "Live Create RO print still uses Node Labels until RO PDF lands in Rust. Set BF_LABELS_NATIVE=0 or keep Electron Labels on :8080 for Desk Create RO."
+                    "dryRun": true,
+                    "engine": "rust-native",
+                    "fields": {
+                        "lastName": fields.last_name,
+                        "model": fields.model,
+                        "roNumber": fields.ro_number,
+                    },
+                    "lines": lines,
+                    "message": "Dry run only — no label was sent to the printer."
                 }),
             ));
         }
-        let last = parsed
-            .get("lastName")
-            .or_else(|| parsed.get("last"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let model = parsed
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        return Ok(json_response(
-            StatusCode::OK,
-            &origin,
-            json!({
-                "ok": true,
-                "printed": false,
-                "dryRun": true,
-                "engine": "rust-native",
-                "preview": { "lastName": last, "model": model },
-                "message": "Dry-run only on Rust Labels (live Create RO pending RO PDF port)."
-            }),
-        ));
+        // Live Create RO (Desk extension Origin) — in-process PDF + silent print.
+        let pdf = match labels_ro::render_ro_label_pdf(&fields) {
+            Ok(b) => b,
+            Err(err) => {
+                return Ok(json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &origin,
+                    json!({ "ok": false, "printed": false, "error": err }),
+                ));
+            }
+        };
+        let dir = data_root.join("print-tmp");
+        let _ = std::fs::create_dir_all(&dir);
+        let stamp = chrono::Utc::now().timestamp_millis();
+        let pdf_path = dir.join(format!("ro-{stamp}.pdf"));
+        if let Err(err) = std::fs::write(&pdf_path, &pdf) {
+            return Ok(json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &origin,
+                json!({ "ok": false, "printed": false, "error": err.to_string() }),
+            ));
+        }
+        let result = send_pdf_silent(&pdf_path, labels_ro::page_key());
+        let _ = std::fs::remove_file(&pdf_path);
+        return match result {
+            Ok(job) => Ok(json_response(
+                StatusCode::OK,
+                &origin,
+                json!({
+                    "ok": true,
+                    "printed": true,
+                    "dryRun": false,
+                    "engine": "rust-native",
+                    "job": job,
+                    "fields": {
+                        "lastName": fields.last_name,
+                        "model": fields.model,
+                        "roNumber": fields.ro_number,
+                    },
+                    "lines": lines,
+                    "message": "Label sent to the LabelWriter."
+                }),
+            )),
+            Err(err) => Ok(json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &origin,
+                json!({ "ok": false, "printed": false, "error": err }),
+            )),
+        };
     }
 
     if method == Method::POST && path == "/api/print" {
@@ -415,13 +456,6 @@ async fn handle(
                 json!({ "error": "Nothing to print." }),
             ));
         }
-        let Some(queue) = cups_queue_name() else {
-            return Ok(json_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &origin,
-                json!({ "error": "No LabelWriter/DYMO CUPS queue is installed on this computer." }),
-            ));
-        };
         let dir = data_root.join("print-tmp");
         let _ = std::fs::create_dir_all(&dir);
         let stamp = chrono::Utc::now().timestamp_millis();
@@ -442,14 +476,14 @@ async fn handle(
                 json!({ "error": err }),
             ));
         }
-        let result = send_pdf_to_queue(&pdf_path, &queue, &page_key);
+        let result = send_pdf_silent(&pdf_path, &page_key);
         let _ = std::fs::remove_file(&png_path);
         let _ = std::fs::remove_file(&pdf_path);
         return match result {
             Ok(job) => Ok(json_response(
                 StatusCode::OK,
                 &origin,
-                json!({ "ok": true, "job": job, "engine": "rust-native", "queue": queue, "pageKey": page_key }),
+                json!({ "ok": true, "job": job, "engine": "rust-native", "pageKey": page_key }),
             )),
             Err(err) => Ok(json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
