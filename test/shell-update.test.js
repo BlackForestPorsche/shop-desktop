@@ -406,11 +406,17 @@ function fakeUpdateRun({ changed, platform, packagesReady = true }) {
   let npmRuns = 0;
   const steps = [];
   const sha = (ch) => ch.repeat(40);
+  const tip = sha("b");
   const result = applyGitUpdate(root, {
     platform,
     runGitFn: async (args) => {
       calls.push(args.join(" "));
-      if (args[0] === "rev-parse") return sha("a");
+      if (args[0] === "rev-parse" && args[1] === "HEAD") {
+        // Before land: feature tip; after checkout -B: main tip.
+        const landed = calls.some((c) => c.startsWith("checkout -B"));
+        return landed ? tip : sha("a");
+      }
+      if (args[0] === "rev-parse" && args[1] === "origin/main") return tip;
       if (args[0] === "diff") return changed.join("\n");
       return "";
     },
@@ -420,20 +426,53 @@ function fakeUpdateRun({ changed, platform, packagesReady = true }) {
     packagesReadyFn: () => packagesReady,
     onStep: (step) => steps.push(step),
   });
-  return result.then((value) => ({ value, calls, npmRuns: () => npmRuns, steps, root }));
+  return result.then((value) => ({ value, calls, npmRuns: () => npmRuns, steps, root, tip }));
 }
 
 test("applying an update never blocks: it awaits git and skips npm for code-only changes", async () => {
   const run = await fakeUpdateRun({ changed: ["src/main.js"], platform: "win32" });
   assert.deepEqual(run.calls, [
     "rev-parse HEAD",
-    "pull --ff-only origin main",
+    "fetch --quiet origin main",
+    "rev-parse origin/main",
+    "checkout -B main origin/main",
+    "rev-parse HEAD",
     `diff --name-only ${"a".repeat(40)} HEAD`,
   ]);
   assert.equal(run.npmRuns(), 0);
   assert.equal(run.value.applied, true);
   assert.equal(run.value.npmInstalled, false);
   assert.deepEqual(run.steps, ["download"]);
+});
+
+test("applyGitUpdate lands origin/main even from a feature branch tip", async () => {
+  const { applyGitUpdate, normalizeSha } = require("../src/shell-update");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "bft-land-"));
+  const feature = "8".repeat(40);
+  const mainTip = "4".repeat(40);
+  const calls = [];
+  let onMain = false;
+  const value = await applyGitUpdate(root, {
+    platform: "linux",
+    runGitFn: async (args) => {
+      calls.push(args.join(" "));
+      if (args[0] === "rev-parse" && args[1] === "HEAD") {
+        return onMain ? mainTip : feature;
+      }
+      if (args[0] === "rev-parse" && args[1] === "origin/main") return mainTip;
+      if (args[0] === "checkout" && args[1] === "-B") {
+        onMain = true;
+        return "";
+      }
+      if (args[0] === "diff") return "src/shell-update.js";
+      return "";
+    },
+    packagesReadyFn: () => true,
+  });
+  assert.equal(value.applied, true);
+  assert.ok(calls.includes("checkout -B main origin/main"));
+  assert.equal(normalizeSha(mainTip), mainTip);
+  assert.ok(onMain);
 });
 
 test("applying an update on Windows installs packages when the manifests changed", async () => {
@@ -459,7 +498,7 @@ test("applying an update installs packages when they are missing, whatever chang
   assert.equal(run.npmRuns(), 1);
 });
 
-test("a failed pull stops the update before anything is installed", async () => {
+test("a failed checkout to main tip stops the update before anything is installed", async () => {
   const { applyGitUpdate } = require("../src/shell-update");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "bft-apply-"));
   let npmRuns = 0;
@@ -467,14 +506,17 @@ test("a failed pull stops the update before anything is installed", async () => 
     applyGitUpdate(root, {
       platform: "win32",
       runGitFn: async (args) => {
-        if (args[0] === "pull") throw new Error("Not possible to fast-forward");
-        return "a".repeat(40);
+        if (args[0] === "checkout") {
+          throw new Error("error: Your local changes to the following files would be overwritten by checkout");
+        }
+        if (args[0] === "rev-parse") return "a".repeat(40);
+        return "";
       },
       runNpmFn: async () => {
         npmRuns += 1;
       },
     }),
-    /fast-forward/,
+    /local changes|checkout/i,
   );
   assert.equal(npmRuns, 0);
 });

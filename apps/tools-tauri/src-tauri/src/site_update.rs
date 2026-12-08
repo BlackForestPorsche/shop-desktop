@@ -5,20 +5,17 @@ use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use regex::Regex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Electron `UPDATE_EVERY_MS` — background Check for site updates.
 pub const UPDATE_EVERY: Duration = Duration::from_secs(3 * 60);
-/// Electron `SNOOZE_MS` — Later on site-update prompt.
-pub const SNOOZE: Duration = Duration::from_secs(2 * 60 * 60);
-
 static ENTRY_ASSET: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"/assets/(?:index|styles)-[A-Za-z0-9_-]+\.(?:js|css)").expect("entry asset regex")
 });
 
 static LAST_STAMP: Lazy<Mutex<String>> = Lazy::new(|| Mutex::new(String::new()));
-static SNOOZE_UNTIL: Lazy<Mutex<Option<Instant>>> = Lazy::new(|| Mutex::new(None));
-static SNOOZED_STAMP: Lazy<Mutex<String>> = Lazy::new(|| Mutex::new(String::new()));
+/// Session-only dismiss (Cap’n: no timed snooze — quiet until newer stamp or restart).
+static DISMISSED_STAMP: Lazy<Mutex<String>> = Lazy::new(|| Mutex::new(String::new()));
 static PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
 static CHECKING: AtomicBool = AtomicBool::new(false);
 
@@ -43,28 +40,19 @@ pub fn known_stamp() -> String {
 }
 
 pub fn snooze_stamp(stamp: &str) {
-    *SNOOZED_STAMP.lock() = stamp.to_string();
-    *SNOOZE_UNTIL.lock() = Some(Instant::now() + SNOOZE);
+    *DISMISSED_STAMP.lock() = stamp.to_string();
 }
 
 pub fn clear_snooze() {
-    *SNOOZED_STAMP.lock() = String::new();
-    *SNOOZE_UNTIL.lock() = None;
+    *DISMISSED_STAMP.lock() = String::new();
 }
 
 pub fn snoozed_for(stamp: &str) -> bool {
-    let until = *SNOOZE_UNTIL.lock();
-    match until {
-        Some(until) if Instant::now() < until => *SNOOZED_STAMP.lock() == stamp,
-        _ => false,
-    }
+    !stamp.is_empty() && *DISMISSED_STAMP.lock() == stamp
 }
 
 pub fn snoozed() -> bool {
-    match *SNOOZE_UNTIL.lock() {
-        Some(until) if Instant::now() < until => true,
-        _ => false,
-    }
+    !DISMISSED_STAMP.lock().is_empty()
 }
 
 pub fn try_begin_check() -> bool {

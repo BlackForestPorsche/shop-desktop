@@ -445,9 +445,9 @@ fn prompt_shell_update(app: AppHandle, interactive: bool) {
             builder.show(move |apply| {
                 updates::end_shell_prompt();
                 if !apply {
-                    // Later / dismiss — snooze only; never quit or restart.
+                    // Later / dismiss — session quiet for this tip; never quit or restart.
                     updates::snooze_shell_key(&key2);
-                    hang_watchdog::mark("shell update snoozed (Later/dismiss)");
+                    hang_watchdog::mark("shell update dismissed (Later) — quiet until newer tip/restart");
                     return;
                 }
                 updates::clear_shell_snooze();
@@ -470,6 +470,8 @@ fn prompt_shell_update(app: AppHandle, interactive: bool) {
                 let snap = mem_gate::snapshot();
                 if matches!(snap.pressure, mem_gate::Pressure::Hard) {
                     updates::end_shell_prompt();
+                    // Dismiss this tip for the session so Hard-mem defer does not re-pop every tick.
+                    updates::snooze_shell_key(&key);
                     hang_watchdog::mark(format!(
                         "shell update available mode={} — deferred (mem-gate HARD); {}",
                         info.mode,
@@ -502,12 +504,12 @@ fn prompt_shell_update(app: AppHandle, interactive: bool) {
             }
             builder.show(move |accepted| {
                 updates::end_shell_prompt();
-                // OK, Later, and dismiss all snooze — acknowledge must not quit the shell.
+                // OK / Later / dismiss — session quiet for this tip; never quit.
                 updates::snooze_shell_key(&key2);
                 hang_watchdog::mark(if accepted {
-                    "shell update acknowledged (OK); snoozed"
+                    "shell update acknowledged (OK); dismissed for session"
                 } else {
-                    "shell update snoozed (Later/dismiss)"
+                    "shell update dismissed (Later) — quiet until newer tip/restart"
                 });
             });
         }
@@ -1261,6 +1263,7 @@ pub fn run() {
                     mem.summary()
                 ));
             }
+            updates::clear_legacy_snooze_file();
             let (migration, imported_gate) = migrate_login::ensure_login_migration();
             crash_log::info(format!(
                 "login migration had_shared_session={} imported_gate={}",

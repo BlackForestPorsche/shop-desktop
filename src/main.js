@@ -125,7 +125,6 @@ const UPDATE_EVERY_MS = 3 * 60 * 1000;
 const SHELL_UPDATE_EVERY_MS = 6 * 60 * 60 * 1000;
 /** Re-mint widget-session.json from shop gate when SPA still unlocked but Bearer expired. */
 const SESSION_REFRESH_EVERY_MS = 5 * 60 * 1000;
-const SNOOZE_MS = 2 * 60 * 60 * 1000;
 /** Cap on the pre-window network sync so a dead network at logon cannot hide the window. */
 const BOOT_SYNC_TIMEOUT_MS = 8_000;
 const FETCH_TIMEOUT_MS = 20_000;
@@ -157,8 +156,8 @@ let pirateOverlayResizeHooked = false;
 /** Last-resort separate BrowserWindow (only if shell overlay cannot attach). */
 let pirateWindow = null;
 let runningStamp = "";
-let snoozedStamp = "";
-let snoozeUntil = 0;
+/** Session-only: quiet for this site stamp until newer tip or app restart (no timed snooze). */
+let dismissedSiteStamp = "";
 let updateTimer = null;
 let shellUpdateTimer = null;
 let sessionRefreshTimer = null;
@@ -167,8 +166,8 @@ let promptOpen = false;
 let checking = false;
 let shellChecking = false;
 let shellPromptOpen = false;
-let snoozedShellKey = "";
-let shellSnoozeUntil = 0;
+/** Session-only: quiet for this shell update key until newer tip or app restart (no timed snooze). */
+const dismissedShellKeys = new Set();
 let pendingUnlockCreds = null;
 let pendingUnlockUntil = 0;
 let sharedSessionWatcher = null;
@@ -541,7 +540,8 @@ async function checkForShellUpdate({ interactive }) {
     }
 
     const key = shellUpdateKey(info);
-    if (!interactive && key === snoozedShellKey && Date.now() < shellSnoozeUntil) return;
+    // Cap’n: no timed snooze — ask once per version this session; quiet until newer tip or restart.
+    if (!interactive && key && dismissedShellKeys.has(key)) return;
     if (shellPromptOpen) return;
     shellPromptOpen = true;
 
@@ -561,8 +561,7 @@ async function checkForShellUpdate({ interactive }) {
       });
       shellPromptOpen = false;
       if (choice.response !== 0) {
-        snoozedShellKey = key;
-        shellSnoozeUntil = Date.now() + SNOOZE_MS;
+        if (key) dismissedShellKeys.add(key);
         return;
       }
 
@@ -611,9 +610,8 @@ async function checkForShellUpdate({ interactive }) {
     shellPromptOpen = false;
     if (choice.response === 0 && info.downloadUrl) {
       openOutside(info.downloadUrl);
-    } else {
-      snoozedShellKey = key;
-      shellSnoozeUntil = Date.now() + SNOOZE_MS;
+    } else if (key) {
+      dismissedShellKeys.add(key);
     }
   } catch (error) {
     shellPromptOpen = false;
@@ -665,7 +663,7 @@ async function checkForSiteUpdate({ interactive }) {
       return;
     }
 
-    if (!interactive && live === snoozedStamp && Date.now() < snoozeUntil) return;
+    if (!interactive && live && live === dismissedSiteStamp) return;
     if (promptOpen) return;
     promptOpen = true;
     const choice = await dialog.showMessageBox(mainWindow, {
@@ -679,11 +677,11 @@ async function checkForSiteUpdate({ interactive }) {
     });
     promptOpen = false;
     if (choice.response === 0) {
-      snoozedStamp = "";
+      dismissedSiteStamp = "";
       mainWindow.webContents.reloadIgnoringCache();
     } else {
-      snoozedStamp = live;
-      snoozeUntil = Date.now() + SNOOZE_MS;
+      // Once per stamp this session — quiet until a newer site tip or app restart.
+      dismissedSiteStamp = live;
     }
   } catch (error) {
     promptOpen = false;

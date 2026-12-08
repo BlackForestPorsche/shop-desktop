@@ -571,6 +571,35 @@ function runNpmInstallAsync(root, { env = cleanUpdateEnv() } = {}) {
  * a pull plus `npm install` can take minutes, and doing it synchronously on
  * Electron's main thread freezes the window (Windows "Not responding").
  */
+/**
+ * Land the desk tip on origin/<branch>.
+ *
+ * Cap’n desks sometimes sit on a leftover feature branch (e.g. labels-http-health
+ * at 88b808f while origin/main is 4c1c06c). Plain `git pull --ff-only origin main`
+ * while not on main does not switch branches, so Update → restart → same prompt.
+ * Fetch + `checkout -B <branch> origin/<branch>` matches Setup / install-linux-desk.
+ */
+async function landGitTip(
+  runGitFn,
+  { remote = "origin", branch = DEFAULT_BRANCH } = {},
+) {
+  await runGitFn(["fetch", "--quiet", remote, branch]);
+  const upstream = normalizeSha(await runGitFn(["rev-parse", `${remote}/${branch}`]));
+  if (!upstream) {
+    throw new Error(`Could not read ${remote}/${branch} after fetch`);
+  }
+  // -B creates/resets local <branch> to the remote tip and checks it out, even
+  // when Tools was left on a feature branch.
+  await runGitFn(["checkout", "-B", branch, `${remote}/${branch}`]);
+  const after = normalizeSha(await runGitFn(["rev-parse", "HEAD"]));
+  if (!after || after !== upstream) {
+    throw new Error(
+      `Update did not land ${branch} tip (${(after || "unknown").slice(0, 7)} ≠ ${upstream.slice(0, 7)}).`,
+    );
+  }
+  return { beforeUpstream: upstream, after };
+}
+
 async function applyGitUpdate(
   root,
   {
@@ -590,7 +619,7 @@ async function applyGitUpdate(
   } catch {
     before = "";
   }
-  await runGitFn(["pull", "--ff-only", remote, branch]);
+  await landGitTip(runGitFn, { remote, branch });
   ensureLauncherScriptsExecutable(root);
 
   let needsNpm = true;
@@ -715,6 +744,7 @@ module.exports = {
   checkGitUpdate,
   checkReleaseUpdate,
   checkShellUpdate,
+  landGitTip,
   applyGitUpdate,
   changesNeedNpmInstall,
   linuxRelaunchSpec,
