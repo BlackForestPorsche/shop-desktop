@@ -4,7 +4,7 @@
 # Cap’n: product live print stays on; only agent soaks use this helper.
 set -euo pipefail
 
-PORT="${BF_LABELS_PORT:-8081}"
+PORT="${BF_LABELS_PORT:-8080}"
 BASE="http://127.0.0.1:${PORT}"
 ROUNDS="${BF_RO_SOAK_ROUNDS:-5}"
 OUT="${BF_RO_SOAK_OUT:-/tmp/bf-create-ro-soak-$(date +%Y%m%d-%H%M%S).json}"

@@ -51,12 +51,15 @@ pub fn has(ro_number: &str) -> bool {
         return false;
     }
     let mut doc = load();
-    let Some(obj) = doc.get_mut("prints").and_then(|v| v.as_object_mut()) else {
-        return false;
+    let found = {
+        let Some(obj) = doc.get_mut("prints").and_then(|v| v.as_object_mut()) else {
+            return false;
+        };
+        prune(obj);
+        obj.contains_key(key)
     };
-    prune(obj);
     save(&doc);
-    obj.contains_key(key)
+    found
 }
 
 pub fn mark(ro_number: &str, last_name: &str, model: &str) {

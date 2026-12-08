@@ -587,6 +587,21 @@ async fn handle(
     ))
 }
 
+fn write_labels_port_tip(port: u16, compat: Option<u16>) {
+    let tip = crate::session::session_dir().join("labels-port.json");
+    let compat_json = match compat {
+        Some(c) => c.to_string(),
+        None => "null".into(),
+    };
+    let _ = std::fs::create_dir_all(crate::session::session_dir());
+    let _ = std::fs::write(
+        tip,
+        format!(
+            "{{\n  \"port\": {port},\n  \"compatPort\": {compat_json},\n  \"url\": \"http://127.0.0.1:{port}/\",\n  \"engine\": \"rust-native\",\n  \"autoBoot\": true\n}}\n"
+        ),
+    );
+}
+
 fn spawn_labels_listener(listener: TcpListener, data_root: PathBuf) {
     tokio::spawn(async move {
         loop {
@@ -613,9 +628,10 @@ pub async fn start_labels_http(port: u16) -> anyhow::Result<LabelsHttpHandle> {
     let _ = std::fs::create_dir_all(&data_root);
 
     spawn_labels_listener(listener, data_root.clone());
+    write_labels_port_tip(port, None);
 
-    // Desk Create RO still posts http://127.0.0.1:8080 — when side-by-side primary is
-    // :8081 and Electron Labels is not on :8080, also serve the same handler there.
+    // Dual-run only: primary :8081 plus Desk-compat :8080 when free so Check again
+    // still works if something probes Electron's port. Solo cutover already owns :8080.
     let compat = crate::labels::ELECTRON_COMPAT_PORT;
     if port != compat {
         match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], compat))).await {
@@ -625,26 +641,13 @@ pub async fn start_labels_http(port: u16) -> anyhow::Result<LabelsHttpHandle> {
                 ));
                 crate::hang_watchdog::mark(format!("labels compat bind :{compat}"));
                 spawn_labels_listener(extra, data_root.clone());
-                // Advertise active Labels port for Desk/helpers that look it up.
-                let tip = crate::session::session_dir().join("labels-port.json");
-                let _ = std::fs::write(
-                    tip,
-                    format!(
-                        "{{\n  \"port\": {port},\n  \"compatPort\": {compat},\n  \"url\": \"http://127.0.0.1:{port}/\",\n  \"engine\": \"rust-native\"\n}}\n"
-                    ),
-                );
+                write_labels_port_tip(port, Some(compat));
             }
             Err(err) => {
                 crate::crash_log::warn(format!(
-                    "Labels compat :{compat} busy ({err}) — Desk Create RO may hit Electron Labels; shop Print rewritten to :{port} in WebView"
+                    "Labels compat :{compat} busy ({err}) — Desk may use Electron Labels; shop Print rewritten to :{port}"
                 ));
-                let tip = crate::session::session_dir().join("labels-port.json");
-                let _ = std::fs::write(
-                    tip,
-                    format!(
-                        "{{\n  \"port\": {port},\n  \"compatPort\": null,\n  \"url\": \"http://127.0.0.1:{port}/\",\n  \"engine\": \"rust-native\"\n}}\n"
-                    ),
-                );
+                write_labels_port_tip(port, None);
             }
         }
     }

@@ -2,8 +2,8 @@
   if (window.__bfToolsTauriInjected) return;
   window.__bfToolsTauriInjected = true;
 
-  // Shop Print / Labels UI hardcodes :8080; Tauri side-by-side owns :8081.
-  const LABELS_PORT = Number(window.__BF_LABELS_PORT__) || 8081;
+  // Shop Print hardcodes :8080 (Electron). Solo Tauri also serves :8080; dual-run uses :8081.
+  const LABELS_PORT = Number(window.__BF_LABELS_PORT__) || 8080;
 
   function rewriteLabelsUrl(url) {
     const s = String(url || "");

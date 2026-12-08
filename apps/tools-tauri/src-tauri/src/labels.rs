@@ -10,7 +10,8 @@ use std::time::Duration;
 pub const ELECTRON_COMPAT_PORT: u16 = 8080;
 /// Side-by-side demo port next to Electron Labels.
 pub const SIDE_BY_SIDE_PORT: u16 = 8081;
-pub const DEFAULT_PORT: u16 = SIDE_BY_SIDE_PORT;
+/// Solo Tauri matches Electron Labels (:8080) so Desk Check again is green.
+pub const DEFAULT_PORT: u16 = ELECTRON_COMPAT_PORT;
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 
 #[derive(Debug, Clone)]

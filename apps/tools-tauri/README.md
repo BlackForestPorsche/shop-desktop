@@ -21,8 +21,8 @@ GitHub Actions: `.github/workflows/build-tauri.yml` (jobs `tauri-linux` + `tauri
 
 | Piece | Port / path | Status |
 | --- | --- | --- |
-| Desk session bridge | default **`:8789`** side-by-side (cutover `:8788`) | Full Desk API in Rust |
-| Labels print server | default **`:8081`** side-by-side (cutover `:8080`) | Adopt/spawn vendored `../../labels`; Rust CUPS helpers in `labels_native.rs` |
+| Desk session bridge | **`:8788`** like Electron (side-by-side `:8789` only while dual-running) | Full Desk API in Rust, auto on launch |
+| Labels print server | **`:8080`** like Electron (side-by-side `:8081` only while dual-running) | In-process Rust HTTP auto on launch; live print like Electron |
 | Shop window | live shop URL | Tauri WebView + origin allowlist |
 | Menus / revision / Check for updates | native menu | Present; signing/updater still blocking |
 | Autostart / single-instance / window pos | plugin + lock + state file | Present |
@@ -37,15 +37,15 @@ Labels/DYMO rules are unchanged: never set the OS default printer (HP9130e stays
 
 Install next to Electron without clashing:
 
-| Service | Electron | Tauri demo default |
+| Service | Electron / solo Tauri | Dual-run only (`BF_SIDE_BY_SIDE=1` or Electron already on `:8788`/`:8080`) |
 | --- | --- | --- |
 | Desk bridge | `:8788` | `:8789` |
-| Labels | `:8080` | `:8081` |
+| Labels | `:8080` (in-process, auto-boot) | `:8081` (+ `:8080` compat when free) |
 
-Cutover / solo Desk soak on Electron ports:
+Solo Tauri matches Electron so Desk **Check again** is green. Force dual-run:
 
 ```bash
-BLACKFOREST_TAURI_CUTOVER=1   # or BF_SIDE_BY_SIDE=0
+BF_SIDE_BY_SIDE=1
 ```
 
 ## One-click downloads (after CI publish)

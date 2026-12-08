@@ -26,7 +26,8 @@ pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const ELECTRON_COMPAT_PORT: u16 = 8788;
 /// Side-by-side demo port so Tauri can run next to Electron without clashing.
 pub const SIDE_BY_SIDE_PORT: u16 = 8789;
-pub const DEFAULT_PORT: u16 = SIDE_BY_SIDE_PORT;
+/// Solo Tauri matches Electron (:8788).
+pub const DEFAULT_PORT: u16 = ELECTRON_COMPAT_PORT;
 pub const PATH_HEALTH: &str = "/health";
 pub const PATH_SESSION: &str = "/v1/widget-session";
 pub const PATH_LOCK: &str = "/v1/lock";
@@ -42,8 +43,12 @@ pub struct BridgeState {
     pub on_session_miss: Arc<RwLock<Option<Arc<dyn Fn(bool) + Send + Sync>>>>,
 }
 
-/// Side-by-side is **on by default** for the Tauri demo so Electron can keep `:8788`.
-/// Cutover / solo Desk soak: `BLACKFOREST_TAURI_CUTOVER=1` or `BF_SIDE_BY_SIDE=0` → `:8788`.
+/// Cap’n: “just like Electron.” Solo Tauri uses Electron ports `:8788` / Labels `:8080`
+/// so Desk Check again / Print work without a second app.
+/// Side-by-side (`:8789`/`:8081`) only while dual-running with Electron, or when forced.
+///
+/// Order: `BLACKFOREST_TAURI_CUTOVER=1` → cutover; explicit `BF_SIDE_BY_SIDE`;
+/// else auto: if `:8788` or `:8080` already has a listener → side-by-side, else cutover.
 pub fn side_by_side_enabled() -> bool {
     if env_truthy("BLACKFOREST_TAURI_CUTOVER") {
         return false;
@@ -57,7 +62,19 @@ pub fn side_by_side_enabled() -> bool {
             return true;
         }
     }
-    true
+    electron_ports_busy()
+}
+
+/// True when something (usually Electron Tools / labels.service) already owns Electron ports.
+fn electron_ports_busy() -> bool {
+    port_has_listener(ELECTRON_COMPAT_PORT) || port_has_listener(8080)
+}
+
+fn port_has_listener(port: u16) -> bool {
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
 }
 
 fn env_truthy(key: &str) -> bool {
@@ -691,7 +708,7 @@ mod tests {
     }
 
     #[test]
-    fn side_by_side_defaults_to_8789() {
+    fn side_by_side_forced_uses_8789_cutover_uses_8788() {
         std::env::remove_var("BLACKFOREST_DESK_BRIDGE_PORT");
         std::env::remove_var("BF_DESK_BRIDGE_PORT");
         std::env::remove_var("BLACKFOREST_TAURI_CUTOVER");
@@ -700,6 +717,8 @@ mod tests {
         std::env::set_var("BLACKFOREST_TAURI_CUTOVER", "1");
         assert_eq!(bridge_port(), ELECTRON_COMPAT_PORT);
         std::env::remove_var("BLACKFOREST_TAURI_CUTOVER");
+        std::env::set_var("BF_SIDE_BY_SIDE", "0");
+        assert_eq!(bridge_port(), ELECTRON_COMPAT_PORT);
         std::env::remove_var("BF_SIDE_BY_SIDE");
         std::env::set_var("BF_DESK_BRIDGE_PORT", "8799");
         assert_eq!(bridge_port(), 8799);
