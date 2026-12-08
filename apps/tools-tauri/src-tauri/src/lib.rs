@@ -244,6 +244,82 @@ pub struct BodyPayload {
     body: String,
 }
 
+#[derive(Deserialize)]
+pub struct UrlPayload {
+    url: String,
+}
+
+/// Electron `setWindowOpenHandler` / target=_blank classify — shop navigates, auth stays,
+/// external/mailto opens OS.
+#[tauri::command]
+fn open_classified_url(app: AppHandle, win: WebviewWindow, payload: UrlPayload) -> Result<String, String> {
+    require_shop_origin(&win)?;
+    let raw = payload.url.trim();
+    match allowlist::classify_url(raw) {
+        (allowlist::UrlKind::Shop, Some(href)) => {
+            navigate_shop(&app, &href);
+            Ok("shop".into())
+        }
+        (allowlist::UrlKind::Auth, Some(href)) => {
+            // Auth stays in the main WebView (popup child window later).
+            navigate_shop(&app, &href);
+            Ok("auth".into())
+        }
+        (allowlist::UrlKind::External, Some(href)) => {
+            crash_log::info(format!("external open (blank/open) {href}"));
+            let _ = open::that(&href);
+            Ok("external".into())
+        }
+        (allowlist::UrlKind::Ignore, _) => Ok("ignore".into()),
+        (allowlist::UrlKind::External, None) | (allowlist::UrlKind::Shop, None) | (allowlist::UrlKind::Auth, None) => {
+            Ok("ignore".into())
+        }
+    }
+}
+
+fn prompt_site_update_if_changed(app: AppHandle, interactive: bool) {
+    if !site_update::try_begin_check() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let result = site_update::check_for_site_update(interactive).await;
+        site_update::end_check();
+        match result {
+            Ok(check) if check.changed => {
+                if !site_update::try_begin_prompt() {
+                    return;
+                }
+                let stamp = check.stamp.clone();
+                let detail = check.detail.clone();
+                let app2 = app.clone();
+                ui_dialog::site_update_reload_or_later(&app, detail, move |reload| {
+                    site_update::end_prompt();
+                    if reload {
+                        site_update::clear_snooze();
+                        site_update::remember_stamp(&stamp);
+                        if let Some(win) = app2.get_webview_window("main") {
+                            let _ = win.eval("location.reload(true)");
+                        }
+                    } else {
+                        site_update::snooze_stamp(&stamp);
+                        hang_watchdog::mark("site update snoozed (Later)");
+                    }
+                });
+            }
+            Ok(check) if interactive => {
+                ui_dialog::info(&app, "Check for site updates", check.detail);
+            }
+            Ok(_) => {}
+            Err(err) if interactive => {
+                ui_dialog::warn(&app, "Check for site updates", err);
+            }
+            Err(err) => {
+                crash_log::warn(format!("background site update check failed: {err}"));
+            }
+        }
+    });
+}
+
 #[tauri::command]
 fn shop_lock(app: AppHandle, win: WebviewWindow, state: State<AppState>) -> Result<(), String> {
     require_shop_origin(&win)?;
@@ -812,30 +888,7 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
                 let _ = win.eval("location.reload(true)");
             }
         }
-        "check_site" => {
-            let app2 = app.clone();
-            tauri::async_runtime::spawn(async move {
-                match site_update::check_for_site_update(false).await {
-                    Ok(check) if check.changed => {
-                        site_update::remember_stamp(&check.stamp);
-                        ui_dialog::info(
-                            &app2,
-                            "Shop site updated",
-                            format!("{}\n\nReloading the shop window now.", check.detail),
-                        );
-                        if let Some(win) = app2.get_webview_window("main") {
-                            let _ = win.eval("location.reload(true)");
-                        }
-                    }
-                    Ok(check) => {
-                        ui_dialog::info(&app2, "Check for site updates", check.detail);
-                    }
-                    Err(err) => {
-                        ui_dialog::warn(&app2, "Check for site updates", err);
-                    }
-                }
-            });
-        }
+        "check_site" => prompt_site_update_if_changed(app.clone(), true),
         "lock_shop" => do_lock_shop(app, "menu"),
         "check_updates" => check_for_updates(app.clone(), app.state::<AppState>()),
         "pirate_idle" => {
@@ -1316,7 +1369,7 @@ pub fn run() {
                 );
             }
 
-            // Capture shop stamp after first paint for Check for site updates.
+            // Capture shop stamp after first paint; background Check every 3m (Electron).
             {
                 let app_stamp = handle.clone();
                 tauri::async_runtime::spawn(async move {
@@ -1324,8 +1377,10 @@ pub fn run() {
                     if let Ok(stamp) = site_update::fetch_shop_stamp().await {
                         site_update::remember_stamp(&stamp);
                         hang_watchdog::mark("site stamp captured");
-                    } else {
-                        let _ = app_stamp;
+                    }
+                    loop {
+                        tokio::time::sleep(site_update::UPDATE_EVERY).await;
+                        prompt_site_update_if_changed(app_stamp.clone(), false);
                     }
                 });
             }
@@ -1461,6 +1516,7 @@ pub fn run() {
             shop_lock,
             shop_unlock_creds,
             shop_unlock_json,
+            open_classified_url,
             check_for_updates,
             labels_status,
             pirate_idle_pref_get,

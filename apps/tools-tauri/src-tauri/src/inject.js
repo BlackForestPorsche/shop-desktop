@@ -186,7 +186,43 @@
     return xhrSend.apply(this, args);
   };
 
+  // Electron setWindowOpenHandler / target=_blank — classify via native shell.
+  function openClassified(raw) {
+    const href = String(raw || "").trim();
+    if (!href || href === "about:blank") return "ignore";
+    emit("open_classified_url", { url: href });
+    return "handled";
+  }
+
+  const originalOpen = window.open.bind(window);
+  window.open = function (url, target, features) {
+    const href = requestUrl(url);
+    if (!href) return originalOpen(url, target, features);
+    // Shop/auth/external all go through classify; never leave a blank popup.
+    openClassified(href);
+    return null;
+  };
+
+  document.addEventListener(
+    "click",
+    (event) => {
+      try {
+        const a = event.target && event.target.closest ? event.target.closest("a[href]") : null;
+        if (!a) return;
+        const target = String(a.getAttribute("target") || "").toLowerCase();
+        if (target !== "_blank" && target !== "_new") return;
+        const href = a.href || a.getAttribute("href") || "";
+        if (!href) return;
+        event.preventDefault();
+        event.stopPropagation();
+        openClassified(href);
+      } catch (_) {}
+    },
+    true,
+  );
+
   window.blackForestTools = {
     checkForDesktopUpdates: () => emit("check_for_updates", {}),
+    openClassifiedUrl: (url) => openClassified(url),
   };
 })();

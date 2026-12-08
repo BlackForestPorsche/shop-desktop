@@ -2,6 +2,9 @@
 //!
 //! Fresh lock + live peer → notify peer with shop URL argv, then exit 0.
 //! Stale / unreachable peer → clear lock and continue (Electron fallback stays usable).
+//!
+//! Peer channel: Unix domain socket on Linux/macOS; named pipe on Windows
+//! (`\\.\pipe\blackforest-tools-tauri-si`).
 
 use crate::allowlist::{classify_url, UrlKind};
 use crate::session;
@@ -12,6 +15,9 @@ use std::time::Duration;
 
 const STALE_SECS: u64 = 1800;
 const HANDSHAKE_MS: u64 = 400;
+
+#[cfg(windows)]
+pub const WIN_PIPE_NAME: &str = r"\\.\pipe\blackforest-tools-tauri-si";
 
 pub fn lock_path() -> PathBuf {
     session::session_dir().join("tauri-instance.lock")
@@ -55,14 +61,13 @@ pub fn claim(shop_url: Option<&str>) -> ClaimResult {
             .unwrap_or(true);
         if stale {
             let _ = fs::remove_file(&lock);
-            let _ = fs::remove_file(sock_path());
+            clear_peer_endpoint();
         } else if try_notify_primary(shop_url) {
             return ClaimResult::Secondary;
         } else if !pid_alive_from_lock(&lock) {
             let _ = fs::remove_file(&lock);
-            let _ = fs::remove_file(sock_path());
+            clear_peer_endpoint();
         } else {
-            // Peer lock fresh but unreachable — fail-soft continue.
             crate::hang_watchdog::mark(
                 "tauri-instance.lock present — peer unreachable; continuing fail-soft",
             );
@@ -77,6 +82,10 @@ pub fn claim(shop_url: Option<&str>) -> ClaimResult {
 
 pub fn clear() {
     let _ = fs::remove_file(lock_path());
+    clear_peer_endpoint();
+}
+
+fn clear_peer_endpoint() {
     let _ = fs::remove_file(sock_path());
 }
 
@@ -100,18 +109,26 @@ fn pid_alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(not(target_os = "linux"))]
 fn pid_alive(_pid: u32) -> bool {
-    // Lock mtime is the freshness signal on macOS without a libc kill(2) dep.
+    // Peer handshake (sock/pipe) is the live signal; lock mtime covers staleness.
     true
 }
 
-#[cfg(not(unix))]
-fn pid_alive(_pid: u32) -> bool {
-    true
+fn parse_peer_line(line: &str) -> Option<String> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    if let (UrlKind::Shop, Some(href)) = classify_url(line) {
+        Some(href)
+    } else {
+        None
+    }
 }
 
 fn try_notify_primary(shop_url: Option<&str>) -> bool {
+    let payload = format!("{}\n", shop_url.unwrap_or(""));
     #[cfg(unix)]
     {
         use std::os::unix::net::UnixStream;
@@ -122,20 +139,22 @@ fn try_notify_primary(shop_url: Option<&str>) -> bool {
         };
         let _ = stream.set_read_timeout(Some(Duration::from_millis(HANDSHAKE_MS)));
         let _ = stream.set_write_timeout(Some(Duration::from_millis(HANDSHAKE_MS)));
-        let payload = format!("{}\n", shop_url.unwrap_or(""));
         if stream.write_all(payload.as_bytes()).is_err() {
             return false;
         }
         let mut buf = [0u8; 8];
         match stream.read(&mut buf) {
             Ok(n) if n > 0 && buf[..n.min(2)].starts_with(b"ok") => true,
-            _ => true, // wrote successfully — peer likely got it
+            _ => true,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = shop_url;
-        // No named-pipe peer yet — do not hard-exit on Windows.
+        win_pipe::try_notify(&payload)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = payload;
         false
     }
 }
@@ -173,22 +192,147 @@ where
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
                     let mut buf = String::new();
                     let _ = stream.read_to_string(&mut buf);
-                    let line = buf.lines().next().unwrap_or("").trim();
-                    let url = if line.is_empty() {
-                        None
-                    } else if let (UrlKind::Shop, Some(href)) = classify_url(line) {
-                        Some(href)
-                    } else {
-                        None
-                    };
+                    let url = parse_peer_line(buf.lines().next().unwrap_or(""));
                     on_url(url);
                     let _ = stream.write_all(b"ok\n");
                 }
             });
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let _ = std::thread::Builder::new()
+            .name("bf-single-instance".into())
+            .spawn(move || win_pipe::serve_loop(on_url));
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = &mut on_url;
+    }
+}
+
+#[cfg(windows)]
+mod win_pipe {
+    use super::{parse_peer_line, WIN_PIPE_NAME};
+    use std::time::Duration;
+    use windows::core::{HRESULT, PCWSTR};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE,
+        OPEN_EXISTING,
+    };
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_ACCESS_DUPLEX,
+        PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    };
+
+    // GENERIC_READ | GENERIC_WRITE without pulling SystemServices feature.
+    const GENERIC_READ_WRITE: u32 = 0x80000000 | 0x40000000;
+
+    fn pipe_name_wide() -> Vec<u16> {
+        WIN_PIPE_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub fn try_notify(payload: &str) -> bool {
+        unsafe {
+            let name = pipe_name_wide();
+            let handle = CreateFileW(
+                PCWSTR(name.as_ptr()),
+                GENERIC_READ_WRITE,
+                FILE_SHARE_MODE(0),
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            );
+            let Ok(handle) = handle else {
+                return false;
+            };
+            if handle.is_invalid() || handle == INVALID_HANDLE_VALUE {
+                return false;
+            }
+            let bytes = payload.as_bytes();
+            let mut written = 0u32;
+            let write_ok = WriteFile(handle, Some(bytes), Some(&mut written), None).is_ok();
+            let _ = FlushFileBuffers(handle);
+            let mut buf = [0u8; 8];
+            let mut read = 0u32;
+            let _ = ReadFile(handle, Some(&mut buf), Some(&mut read), None);
+            let _ = CloseHandle(handle);
+            write_ok
+        }
+    }
+
+    pub fn serve_loop<F>(mut on_url: F)
+    where
+        F: FnMut(Option<String>),
+    {
+        loop {
+            let handle = unsafe { create_pipe_instance() };
+            let Some(handle) = handle else {
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            };
+            let connected = unsafe { wait_for_client(handle) };
+            if !connected {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                continue;
+            }
+            let mut buf = [0u8; 2048];
+            let mut read = 0u32;
+            let ok = unsafe { ReadFile(handle, Some(&mut buf), Some(&mut read), None).is_ok() };
+            if ok && read > 0 {
+                let text = String::from_utf8_lossy(&buf[..read as usize]);
+                let url = parse_peer_line(text.lines().next().unwrap_or(""));
+                on_url(url);
+            } else {
+                on_url(None);
+            }
+            let reply = b"ok\n";
+            let mut written = 0u32;
+            unsafe {
+                let _ = WriteFile(handle, Some(reply), Some(&mut written), None);
+                let _ = FlushFileBuffers(handle);
+                let _ = DisconnectNamedPipe(handle);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+
+    unsafe fn create_pipe_instance() -> Option<HANDLE> {
+        let name = pipe_name_wide();
+        let handle = CreateNamedPipeW(
+            PCWSTR(name.as_ptr()),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_UNLIMITED_INSTANCES,
+            4096,
+            4096,
+            0,
+            None,
+        );
+        if handle.is_invalid() || handle == INVALID_HANDLE_VALUE {
+            crate::crash_log::warn("single-instance named pipe create failed");
+            None
+        } else {
+            Some(handle)
+        }
+    }
+
+    unsafe fn wait_for_client(handle: HANDLE) -> bool {
+        match ConnectNamedPipe(handle, None) {
+            Ok(()) => true,
+            Err(err) => {
+                let code = HRESULT::from(ERROR_PIPE_CONNECTED).0;
+                err.code().0 == code || err.code() == ERROR_PIPE_CONNECTED.into()
+            }
+        }
     }
 }
 
@@ -210,5 +354,19 @@ mod tests {
     #[test]
     fn shop_url_from_argv_ignores_external() {
         assert!(shop_url_from_argv(["app", "https://example.com"]).is_none());
+    }
+
+    #[test]
+    fn parse_peer_line_shop_only() {
+        assert!(parse_peer_line("https://shop.blackforestautomotive.com/job?ro=1").is_some());
+        assert!(parse_peer_line("https://example.com").is_none());
+        assert!(parse_peer_line("").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win_pipe_name_is_local() {
+        assert!(WIN_PIPE_NAME.starts_with(r"\\.\pipe\"));
+        assert!(WIN_PIPE_NAME.contains("blackforest-tools-tauri"));
     }
 }

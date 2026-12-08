@@ -4,7 +4,13 @@ use crate::session::SHOP_BASE;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use regex::Regex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// Electron `UPDATE_EVERY_MS` — background Check for site updates.
+pub const UPDATE_EVERY: Duration = Duration::from_secs(3 * 60);
+/// Electron `SNOOZE_MS` — Later on site-update prompt.
+pub const SNOOZE: Duration = Duration::from_secs(2 * 60 * 60);
 
 static ENTRY_ASSET: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"/assets/(?:index|styles)-[A-Za-z0-9_-]+\.(?:js|css)").expect("entry asset regex")
@@ -12,6 +18,9 @@ static ENTRY_ASSET: Lazy<Regex> = Lazy::new(|| {
 
 static LAST_STAMP: Lazy<Mutex<String>> = Lazy::new(|| Mutex::new(String::new()));
 static SNOOZE_UNTIL: Lazy<Mutex<Option<Instant>>> = Lazy::new(|| Mutex::new(None));
+static SNOOZED_STAMP: Lazy<Mutex<String>> = Lazy::new(|| Mutex::new(String::new()));
+static PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
+static CHECKING: AtomicBool = AtomicBool::new(false);
 
 pub fn stamp_from_html(html: &str) -> String {
     if html.is_empty() {
@@ -33,8 +42,22 @@ pub fn known_stamp() -> String {
     LAST_STAMP.lock().clone()
 }
 
-pub fn snooze(hours: u64) {
-    *SNOOZE_UNTIL.lock() = Some(Instant::now() + Duration::from_secs(hours * 3600));
+pub fn snooze_stamp(stamp: &str) {
+    *SNOOZED_STAMP.lock() = stamp.to_string();
+    *SNOOZE_UNTIL.lock() = Some(Instant::now() + SNOOZE);
+}
+
+pub fn clear_snooze() {
+    *SNOOZED_STAMP.lock() = String::new();
+    *SNOOZE_UNTIL.lock() = None;
+}
+
+pub fn snoozed_for(stamp: &str) -> bool {
+    let until = *SNOOZE_UNTIL.lock();
+    match until {
+        Some(until) if Instant::now() < until => *SNOOZED_STAMP.lock() == stamp,
+        _ => false,
+    }
 }
 
 pub fn snoozed() -> bool {
@@ -42,6 +65,22 @@ pub fn snoozed() -> bool {
         Some(until) if Instant::now() < until => true,
         _ => false,
     }
+}
+
+pub fn try_begin_check() -> bool {
+    !CHECKING.swap(true, Ordering::SeqCst)
+}
+
+pub fn end_check() {
+    CHECKING.store(false, Ordering::SeqCst);
+}
+
+pub fn try_begin_prompt() -> bool {
+    !PROMPT_OPEN.swap(true, Ordering::SeqCst)
+}
+
+pub fn end_prompt() {
+    PROMPT_OPEN.store(false, Ordering::SeqCst);
 }
 
 pub async fn fetch_shop_stamp() -> Result<String, String> {
@@ -76,14 +115,6 @@ pub struct SiteCheck {
 }
 
 pub async fn check_for_site_update(force: bool) -> Result<SiteCheck, String> {
-    if !force && snoozed() {
-        return Ok(SiteCheck {
-            changed: false,
-            detail: "Site update check snoozed. Use Reload and pick up site updates anytime."
-                .into(),
-            stamp: known_stamp(),
-        });
-    }
     let stamp = fetch_shop_stamp().await?;
     let known = known_stamp();
     if known.is_empty() {
@@ -101,9 +132,17 @@ pub async fn check_for_site_update(force: bool) -> Result<SiteCheck, String> {
             stamp,
         });
     }
+    if !force && snoozed_for(&stamp) {
+        return Ok(SiteCheck {
+            changed: false,
+            detail: "Site update check snoozed. Use Reload and pick up site updates anytime."
+                .into(),
+            stamp,
+        });
+    }
     Ok(SiteCheck {
         changed: true,
-        detail: "Shop site updated — reload to pick up the new build.".into(),
+        detail: "The shop site has a new version. Reload this window to use it.".into(),
         stamp,
     })
 }
@@ -123,5 +162,15 @@ mod tests {
         assert!(stamp.contains("/assets/index-Xy9.js"));
         assert!(stamp.contains("/assets/styles-Ab12.css"));
         assert!(!stamp.contains("JobPage"));
+    }
+
+    #[test]
+    fn snooze_is_stamp_scoped() {
+        clear_snooze();
+        snooze_stamp("abc");
+        assert!(snoozed_for("abc"));
+        assert!(!snoozed_for("other"));
+        clear_snooze();
+        assert!(!snoozed_for("abc"));
     }
 }
