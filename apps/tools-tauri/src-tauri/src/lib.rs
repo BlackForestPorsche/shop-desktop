@@ -430,46 +430,86 @@ fn prompt_shell_update(app: AppHandle, interactive: bool) {
             let app3 = app2.clone();
             let key2 = key.clone();
             // Never blocking_show from async — GTK/WebKit deadlock risk (logan-a8 freeze).
-            app2.dialog()
+            let mut builder = app2
+                .dialog()
                 .message(detail)
                 .kind(MessageDialogKind::Info)
                 .title("Check for updates")
                 .buttons(MessageDialogButtons::OkCancelCustom(
                     "Update and restart".into(),
                     "Later".into(),
-                ))
-                .show(move |apply| {
-                    updates::end_shell_prompt();
-                    if !apply {
-                        updates::snooze_shell_key(&key2);
-                        hang_watchdog::mark("shell update snoozed (Later)");
-                        return;
-                    }
-                    updates::clear_shell_snooze();
-                    if let Some(root) = root {
-                        match updates::apply_git_update(&root) {
-                            Ok(msg) => {
-                                ui_dialog::info(&app3, "Update applied", msg);
-                                app3.restart();
-                            }
-                            Err(err) => {
-                                ui_dialog::warn(&app3, "Update failed", err);
-                            }
+                ));
+            if let Some(win) = app2.get_webview_window("main") {
+                builder = builder.parent(&win);
+            }
+            builder.show(move |apply| {
+                updates::end_shell_prompt();
+                if !apply {
+                    // Later / dismiss — snooze only; never quit or restart.
+                    updates::snooze_shell_key(&key2);
+                    hang_watchdog::mark("shell update snoozed (Later/dismiss)");
+                    return;
+                }
+                updates::clear_shell_snooze();
+                if let Some(root) = root {
+                    match updates::apply_git_update(&root) {
+                        Ok(msg) => {
+                            ui_dialog::info(&app3, "Update applied", msg);
+                            app3.restart();
+                        }
+                        Err(err) => {
+                            ui_dialog::warn(&app3, "Update failed", err);
                         }
                     }
-                });
-        } else if interactive {
-            updates::end_shell_prompt();
-            // tauri-demo asset present — point at public URL; do not hop-download from here.
-            let detail = format!(
-                "{}\n\nHop policy: reinstall from the public tauri-demo release if needed. This shell does not download hop assets or flip the shop site.",
-                info.detail
-            );
-            ui_dialog::info(&app2, "Check for updates", detail);
+                }
+            });
         } else {
-            updates::end_shell_prompt();
+            // tauri-demo (and other non-git): informational only — never download/hop/restart/quit.
+            // Under Hard mem, skip the modal on background checks (A8 soak: dialog + Hard → process gone).
+            if !interactive {
+                let snap = mem_gate::snapshot();
+                if matches!(snap.pressure, mem_gate::Pressure::Hard) {
+                    updates::end_shell_prompt();
+                    hang_watchdog::mark(format!(
+                        "shell update available mode={} — deferred (mem-gate HARD); {}",
+                        info.mode,
+                        snap.summary()
+                    ));
+                    return;
+                }
+            }
             hang_watchdog::mark(format!("shell update available mode={}", info.mode));
-            ui_dialog::info(&app2, "Check for updates", info.detail);
+            let detail = if interactive {
+                format!(
+                    "{}\n\nHop policy: reinstall from the public tauri-demo release if needed. This shell does not download hop assets or flip the shop site.",
+                    info.detail
+                )
+            } else {
+                info.detail.clone()
+            };
+            let key2 = key.clone();
+            let mut builder = app2
+                .dialog()
+                .message(detail)
+                .kind(MessageDialogKind::Info)
+                .title("Check for updates")
+                .buttons(MessageDialogButtons::OkCancelCustom(
+                    "OK".into(),
+                    "Later".into(),
+                ));
+            if let Some(win) = app2.get_webview_window("main") {
+                builder = builder.parent(&win);
+            }
+            builder.show(move |accepted| {
+                updates::end_shell_prompt();
+                // OK, Later, and dismiss all snooze — acknowledge must not quit the shell.
+                updates::snooze_shell_key(&key2);
+                hang_watchdog::mark(if accepted {
+                    "shell update acknowledged (OK); snoozed"
+                } else {
+                    "shell update snoozed (Later/dismiss)"
+                });
+            });
         }
     });
 }

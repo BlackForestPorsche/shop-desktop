@@ -2,18 +2,20 @@
 
 use crate::labels::resolve_app_root;
 use crate::revision::{package_version, read_git_tip, revision_label};
+use crate::session::session_dir;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const REPO: &str = "BlackForestPorsche/shop-desktop";
 const TAURI_TAG: &str = "tauri-demo";
 const WIN_ASSET: &str = "Black.Forest.Tools-Tauri-Setup.exe";
 const LINUX_ASSET: &str = "Black.Forest.Tools-Tauri.AppImage";
+const SNOOZE_FILE: &str = "shell-update-snooze.json";
 
 /// Electron `SHELL_UPDATE_EVERY_MS`.
 pub const SHELL_UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
@@ -22,8 +24,48 @@ pub const SHELL_SNOOZE: Duration = Duration::from_secs(2 * 60 * 60);
 
 static SNOOZED_KEY: Lazy<Mutex<String>> = Lazy::new(|| Mutex::new(String::new()));
 static SNOOZE_UNTIL: Lazy<Mutex<Option<Instant>>> = Lazy::new(|| Mutex::new(None));
+static SNOOZE_LOADED: AtomicBool = AtomicBool::new(false);
 static SHELL_CHECKING: AtomicBool = AtomicBool::new(false);
 static SHELL_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
+
+fn snooze_path() -> PathBuf {
+    session_dir().join(SNOOZE_FILE)
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn load_snooze_from_disk() {
+    if SNOOZE_LOADED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let Ok(raw) = std::fs::read_to_string(snooze_path()) else {
+        return;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let key = v.get("key").and_then(|x| x.as_str()).unwrap_or("");
+    let until = v.get("until_unix").and_then(|x| x.as_u64()).unwrap_or(0);
+    let now = now_unix();
+    if key.is_empty() || until <= now {
+        let _ = std::fs::remove_file(snooze_path());
+        return;
+    }
+    let remain = Duration::from_secs(until - now);
+    *SNOOZED_KEY.lock() = key.to_string();
+    *SNOOZE_UNTIL.lock() = Some(Instant::now() + remain);
+}
+
+fn persist_snooze(key: &str, until_unix: u64) {
+    let _ = std::fs::create_dir_all(session_dir());
+    let body = json!({ "key": key, "until_unix": until_unix });
+    let _ = std::fs::write(snooze_path(), body.to_string());
+}
 
 pub fn shell_update_key(info: &UpdateInfo) -> String {
     if info.mode == "git" {
@@ -34,16 +76,21 @@ pub fn shell_update_key(info: &UpdateInfo) -> String {
 }
 
 pub fn snooze_shell_key(key: &str) {
+    load_snooze_from_disk();
     *SNOOZED_KEY.lock() = key.to_string();
     *SNOOZE_UNTIL.lock() = Some(Instant::now() + SHELL_SNOOZE);
+    persist_snooze(key, now_unix() + SHELL_SNOOZE.as_secs());
 }
 
 pub fn clear_shell_snooze() {
     *SNOOZED_KEY.lock() = String::new();
     *SNOOZE_UNTIL.lock() = None;
+    SNOOZE_LOADED.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_file(snooze_path());
 }
 
 pub fn shell_snoozed_for(key: &str) -> bool {
+    load_snooze_from_disk();
     match *SNOOZE_UNTIL.lock() {
         Some(until) if Instant::now() < until => *SNOOZED_KEY.lock() == key,
         _ => false,
@@ -275,6 +322,11 @@ mod tests {
 
     #[test]
     fn shell_update_key_shapes() {
+        let _guard = crate::session::test_env_lock();
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        std::env::set_var("BF_TOOLS_SESSION_DIR", tmp.path());
+        SNOOZE_LOADED.store(false, Ordering::SeqCst);
+
         let git = UpdateInfo {
             mode: "git".into(),
             available: true,
@@ -289,7 +341,13 @@ mod tests {
         snooze_shell_key("git:def1234");
         assert!(shell_snoozed_for("git:def1234"));
         assert!(!shell_snoozed_for("git:other"));
+        // Persisted snooze survives in-memory clear + reload (AppImage relaunch).
+        *SNOOZED_KEY.lock() = String::new();
+        *SNOOZE_UNTIL.lock() = None;
+        SNOOZE_LOADED.store(false, Ordering::SeqCst);
+        assert!(shell_snoozed_for("git:def1234"));
         clear_shell_snooze();
+        std::env::remove_var("BF_TOOLS_SESSION_DIR");
     }
 
     #[test]
