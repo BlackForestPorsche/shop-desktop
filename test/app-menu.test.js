@@ -198,3 +198,34 @@ test("Settings menu exposes Pirate idle overlay checkbox when wired (default on)
   const bare = buildAppMenuTemplate(handlers()).find((entry) => entry.label === "Settings");
   assert.ok(!bare.submenu.some((entry) => entry.label === "Pirate idle overlay"));
 });
+
+test("Settings menu exposes Beta Tauri shell checkbox when wired (default off)", () => {
+  let checked = null;
+  const h = handlers();
+  h.preferTauriShellEnabled = false;
+  h.onTogglePreferTauriShell = (menuItem) => {
+    checked = Boolean(menuItem && menuItem.checked);
+  };
+  const settings = buildAppMenuTemplate(h).find((item) => item.label === "Settings");
+  const item = settings.submenu.find((entry) => entry.label === "Beta: Tauri (Rust) Tools shell");
+  assert.ok(item);
+  assert.equal(item.type, "checkbox");
+  assert.equal(item.checked, false);
+  assert.match(item.toolTip || "", /Beta/i);
+  assert.match(item.toolTip || "", /Electron/i);
+  const updates = settings.submenu.find((entry) => entry.label === "Check for updates");
+  const updateIdx = settings.submenu.indexOf(updates);
+  const betaIdx = settings.submenu.indexOf(item);
+  assert.ok(updateIdx >= 0 && betaIdx > updateIdx);
+  item.click({ checked: true });
+  assert.equal(checked, true);
+  const on = buildAppMenuTemplate({
+    ...handlers(),
+    preferTauriShellEnabled: true,
+    onTogglePreferTauriShell() {},
+  }).find((entry) => entry.label === "Settings");
+  const onItem = on.submenu.find((entry) => entry.label === "Beta: Tauri (Rust) Tools shell");
+  assert.equal(onItem.checked, true);
+  const bare = buildAppMenuTemplate(handlers()).find((entry) => entry.label === "Settings");
+  assert.ok(!bare.submenu.some((entry) => entry.label === "Beta: Tauri (Rust) Tools shell"));
+});
