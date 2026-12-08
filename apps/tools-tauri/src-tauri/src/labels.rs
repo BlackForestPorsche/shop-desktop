@@ -152,6 +152,87 @@ async fn wait_until_ready(url: &str) -> bool {
     false
 }
 
+async fn wait_until_down(url: &str) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(8_000);
+    while tokio::time::Instant::now() < deadline {
+        if !probe_labels(url).await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    !probe_labels(url).await
+}
+
+/// Electron `stopUserLabelsService` — Manjaro user unit often owns `:8080`.
+/// Best-effort; missing systemctl / inactive unit is fine.
+pub fn stop_user_labels_service() -> StopLabelsServiceResult {
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = Command::new("systemctl");
+        cmd.args(["--user", "stop", "labels.service"]);
+        match crate::process_timeout::status_with_timeout(&mut cmd, Duration::from_secs(8)) {
+            Ok(status) if status.success() => StopLabelsServiceResult {
+                stopped: true,
+                reason: "systemctl --user stop labels.service".into(),
+            },
+            Ok(status) => StopLabelsServiceResult {
+                stopped: false,
+                reason: format!(
+                    "systemctl --user stop labels.service exited {}",
+                    status.code().unwrap_or(-1)
+                ),
+            },
+            Err(err) => StopLabelsServiceResult {
+                stopped: false,
+                reason: format!("systemctl stop failed/timed out: {err}"),
+            },
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        StopLabelsServiceResult {
+            stopped: false,
+            reason: "not-linux".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StopLabelsServiceResult {
+    pub stopped: bool,
+    pub reason: String,
+}
+
+/// When cutover/prefer-tauri needs Electron `:8080`, displace Node `labels.service`
+/// so Rust Labels (or a fresh Node embed) can bind the same port Desk/shop hardcode.
+pub async fn displace_electron_labels_if_cutover() {
+    if crate::desk_bridge::side_by_side_enabled() {
+        return;
+    }
+    let url = labels_url(ELECTRON_COMPAT_PORT);
+    if !probe_labels(&url).await {
+        return;
+    }
+    crate::hang_watchdog::mark(
+        "cutover: Labels already on :8080 — stopping user labels.service for Electron-port takeover",
+    );
+    let stop = stop_user_labels_service();
+    crate::crash_log::info(format!(
+        "cutover stop labels.service stopped={} ({})",
+        stop.stopped, stop.reason
+    ));
+    if wait_until_down(&url).await {
+        crate::hang_watchdog::mark("cutover: :8080 free after labels.service stop");
+    } else {
+        crate::hang_watchdog::mark(
+            "cutover: :8080 still answering after stop — will adopt or fail bind",
+        );
+        crate::crash_log::warn(
+            "Prefer-Tauri cutover could not free :8080 after stopping labels.service; Desk may still see Node Labels or a bind race",
+        );
+    }
+}
+
 fn ensure_labels_deps(labels_root: &Path) -> Result<(), String> {
     let marker = labels_root.join("node_modules");
     if marker.is_dir() {
@@ -188,6 +269,9 @@ fn write_owner(pid: u32, port: u16, entry: &Path) {
 
 /// Prefer in-process Rust Labels HTTP; else adopt/spawn Node `labels/server.mjs`.
 pub async fn start_labels_server(app_root: &Path) -> LabelsHandle {
+    // Prefer-Tauri / cutover: free Electron `:8080` from labels.service before bind.
+    displace_electron_labels_if_cutover().await;
+
     let port = labels_port();
     let url = labels_url(port);
     let root = labels_root(app_root);
@@ -195,7 +279,7 @@ pub async fn start_labels_server(app_root: &Path) -> LabelsHandle {
 
     if crate::labels_http::prefer_native() {
         if probe_labels(&url).await {
-            // Something already owns the port (often Electron Node Labels).
+            // Something still owns the port after cutover displace (or side-by-side).
             let cors_ok = probe_labels_shop_print_cors(&url).await;
             return LabelsHandle {
                 ok: true,
@@ -221,9 +305,15 @@ pub async fn start_labels_server(app_root: &Path) -> LabelsHandle {
                 std::mem::forget(handle);
                 if wait_until_ready(&url).await {
                     let live = crate::labels_http::live_print_enabled();
+                    let magick = crate::labels_http::imagemagick_available();
                     crate::crash_log::info(format!(
-                        "Rust Labels :{port} livePrintEnabled={live} (BF_LABELS_DRY_RUN forces dry-run)"
+                        "Rust Labels :{port} livePrintEnabled={live} imageMagick={magick} (BF_LABELS_DRY_RUN forces dry-run; PNG Print needs magick/convert)"
                     ));
+                    if !magick {
+                        crate::crash_log::warn(
+                            "ImageMagick (`magick`/`convert`) missing — Labels Create RO PDF still works; product PNG Print (`POST /api/print`) will fail until ImageMagick is installed or BF_LABELS_NATIVE=0",
+                        );
+                    }
                     return LabelsHandle {
                         ok: true,
                         owned: true,
@@ -231,8 +321,9 @@ pub async fn start_labels_server(app_root: &Path) -> LabelsHandle {
                         port,
                         url: url.clone(),
                         reason: format!(
-                            "In-process Rust Labels on :{port} (live paper {} — BF_LABELS_DRY_RUN=1 for soak-only).",
-                            if live { "ON" } else { "forced dry-run" }
+                            "In-process Rust Labels on :{port} (live paper {}; ImageMagick {}).",
+                            if live { "ON" } else { "forced dry-run" },
+                            if magick { "OK" } else { "MISSING — PNG Print needs magick/convert" }
                         ),
                         pid: Some(std::process::id()),
                     };

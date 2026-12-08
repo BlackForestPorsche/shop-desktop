@@ -260,7 +260,14 @@ fn describe_printer() -> Value {
         obj.insert("name".into(), json!(queue_name));
         obj.insert("engine".into(), json!("rust-native"));
         obj.insert("livePrintEnabled".into(), json!(live_print_enabled()));
-        obj.insert("capabilities".into(), json!({ "shopPrintCors": true }));
+        obj.insert("imageMagick".into(), json!(imagemagick_available()));
+        obj.insert(
+            "capabilities".into(),
+            json!({
+                "shopPrintCors": true,
+                "pngPrintNeedsImageMagick": true,
+            }),
+        );
         obj.insert("mediaKeys".into(), json!(PAGE_KEYS));
     }
     body
@@ -369,6 +376,23 @@ fn urlencoding_decode(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Product Labels Print (`POST /api/print` PNG→PDF) needs ImageMagick on PATH.
+/// Create RO PDF path does not. Electron Node Labels uses pdf-lib instead.
+pub fn imagemagick_available() -> bool {
+    for bin in ["magick", "convert"] {
+        let mut cmd = Command::new(bin);
+        cmd.arg("-version");
+        if let Ok(status) =
+            crate::process_timeout::status_with_timeout(&mut cmd, std::time::Duration::from_secs(3))
+        {
+            if status.success() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn png_to_pdf(png_path: &Path, pdf_path: &Path) -> Result<(), String> {
     // Prefer ImageMagick / magick; never touch the default printer. Cap wait so print HTTP can't hang.
     for (bin, args_prefix) in [
@@ -419,6 +443,7 @@ async fn handle(
                 "service": "blackforest-labels-rust",
                 "engine": "rust-native",
                 "livePrintEnabled": live_print_enabled(),
+                "imageMagick": imagemagick_available(),
             }),
         ));
     }
@@ -978,6 +1003,8 @@ mod tests {
         assert!(body.get("usb").is_some());
         assert!(body.get("usbError").is_some());
         assert_eq!(body["capabilities"]["shopPrintCors"], true);
+        assert_eq!(body["capabilities"]["pngPrintNeedsImageMagick"], true);
+        assert!(body.get("imageMagick").is_some());
     }
 
     #[test]

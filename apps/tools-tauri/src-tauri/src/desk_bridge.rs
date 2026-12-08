@@ -50,8 +50,11 @@ pub struct BridgeState {
 /// so Desk Check again / Print work without a second app.
 /// Side-by-side (`:8789`/`:8081`) only while dual-running with Electron, or when forced.
 ///
-/// Order: `BLACKFOREST_TAURI_CUTOVER=1` → cutover; explicit `BF_SIDE_BY_SIDE`;
-/// else auto: if `:8788` or `:8080` already has a listener → side-by-side, else cutover.
+/// Order:
+/// 1. `BLACKFOREST_TAURI_CUTOVER=1` → cutover
+/// 2. Explicit `BF_SIDE_BY_SIDE` on/off
+/// 3. Prefer-Tauri marker / `BF_PREFER_TAURI=1` → cutover (Desk/shop hardcode `:8080`/`:8788`)
+/// 4. Else auto: if `:8788` or `:8080` already has a listener → side-by-side, else cutover
 pub fn side_by_side_enabled() -> bool {
     if env_truthy("BLACKFOREST_TAURI_CUTOVER") {
         return false;
@@ -64,6 +67,11 @@ pub fn side_by_side_enabled() -> bool {
         if t == "1" || t == "true" || t == "yes" || t == "on" {
             return true;
         }
+    }
+    // Prefer-Tauri means Tools cutover — never sit forever on :8081/:8789 while
+    // labels.service still owns Electron :8080 (Cap’n Desk Check / Print miss).
+    if crate::prefer_tauri::is_prefer() {
+        return false;
     }
     electron_ports_busy()
 }
@@ -729,9 +737,15 @@ mod tests {
 
     #[test]
     fn side_by_side_forced_uses_8789_cutover_uses_8788() {
+        let _guard = crate::session::test_env_lock();
         std::env::remove_var("BLACKFOREST_DESK_BRIDGE_PORT");
         std::env::remove_var("BF_DESK_BRIDGE_PORT");
         std::env::remove_var("BLACKFOREST_TAURI_CUTOVER");
+        std::env::remove_var("BF_PREFER_TAURI");
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("BF_TOOLS_SESSION_DIR", dir.path());
+        crate::prefer_tauri::clear();
+
         std::env::set_var("BF_SIDE_BY_SIDE", "1");
         assert_eq!(bridge_port(), SIDE_BY_SIDE_PORT);
         std::env::set_var("BLACKFOREST_TAURI_CUTOVER", "1");
@@ -743,5 +757,24 @@ mod tests {
         std::env::set_var("BF_DESK_BRIDGE_PORT", "8799");
         assert_eq!(bridge_port(), 8799);
         std::env::remove_var("BF_DESK_BRIDGE_PORT");
+        std::env::remove_var("BF_TOOLS_SESSION_DIR");
+    }
+
+    #[test]
+    fn prefer_tauri_forces_cutover_ports() {
+        let _guard = crate::session::test_env_lock();
+        std::env::remove_var("BLACKFOREST_DESK_BRIDGE_PORT");
+        std::env::remove_var("BF_DESK_BRIDGE_PORT");
+        std::env::remove_var("BLACKFOREST_TAURI_CUTOVER");
+        std::env::remove_var("BF_SIDE_BY_SIDE");
+        std::env::remove_var("BF_PREFER_TAURI");
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("BF_TOOLS_SESSION_DIR", dir.path());
+        crate::prefer_tauri::clear();
+        assert!(crate::prefer_tauri::set_prefer(true));
+        assert!(!side_by_side_enabled());
+        assert_eq!(bridge_port(), ELECTRON_COMPAT_PORT);
+        crate::prefer_tauri::clear();
+        std::env::remove_var("BF_TOOLS_SESSION_DIR");
     }
 }

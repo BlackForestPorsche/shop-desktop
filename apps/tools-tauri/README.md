@@ -22,7 +22,7 @@ GitHub Actions: `.github/workflows/build-tauri.yml` (jobs `tauri-linux` + `tauri
 | Piece | Port / path | Status |
 | --- | --- | --- |
 | Desk session bridge | **`:8788`** like Electron (side-by-side `:8789` only while dual-running) | Full Desk API in Rust, auto on launch |
-| Labels print server | **`:8080`** like Electron (side-by-side `:8081` only while dual-running) | In-process Rust HTTP auto on launch; live print like Electron |
+| Labels print server | **`:8080`** like Electron (side-by-side `:8081` only while dual-running) | In-process Rust HTTP auto on launch; live print like Electron. Prefer-Tauri cutover stops user `labels.service` so Desk/shop keep hitting `:8080` |
 | Shop window | live shop URL | Tauri WebView + origin allowlist |
 | Menus / revision / Check for updates | native menu | Present; signing/updater still blocking |
 | Autostart / single-instance / window pos | plugin + lock + state file | Present |
@@ -31,18 +31,20 @@ GitHub Actions: `.github/workflows/build-tauri.yml` (jobs `tauri-linux` + `tauri
 
 Labels/DYMO rules are unchanged: never set the OS default printer (HP9130e stays default).
 
+**ImageMagick (product PNG Print):** Rust `POST /api/print` converts the Labels editor PNG → PDF with `magick` or `convert` before silent CUPS. Create RO (`/api/print-ro`) builds PDF in-process and does **not** need ImageMagick. Install ImageMagick on the desk (`pacman -S imagemagick` / `apt install imagemagick`), or set `BF_LABELS_NATIVE=0` to fall back to Node Labels (pdf-lib). `/health` and `/api/printer` report `imageMagick: true|false`.
+
 **Desk** stays a **browser** extension talking to the in-app bridge (not a Chrome extension loaded inside the WebView).
 
 ## Side-by-side (A8 week)
 
 Install next to Electron without clashing:
 
-| Service | Electron / solo Tauri | Dual-run only (`BF_SIDE_BY_SIDE=1` or Electron already on `:8788`/`:8080`) |
+| Service | Electron / solo / Prefer-Tauri cutover | Dual-run only (`BF_SIDE_BY_SIDE=1`, or auto when Electron owns ports **and** prefer marker is off) |
 | --- | --- | --- |
 | Desk bridge | `:8788` | `:8789` |
-| Labels | `:8080` (in-process, auto-boot) | `:8081` (+ `:8080` compat when free) |
+| Labels | `:8080` (in-process; cutover stops user `labels.service` first) | `:8081` (+ `:8080` compat when free) |
 
-Solo Tauri matches Electron so Desk **Check again** is green. Force dual-run:
+Prefer-Tauri / `BLACKFOREST_TAURI_CUTOVER=1` forces Electron ports so Desk Check again / shop Print hit the same `:8080`/`:8788` as Tauri. Solo Tauri matches Electron. Force dual-run:
 
 ```bash
 BF_SIDE_BY_SIDE=1
