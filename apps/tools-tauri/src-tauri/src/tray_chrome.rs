@@ -9,9 +9,17 @@ use tauri::{
 pub fn install_tray(app: &AppHandle) -> Result<(), String> {
     let show = MenuItem::with_id(app, "tray_show", "Show Tools", true, None::<&str>)
         .map_err(|e| e.to_string())?;
+    let lock = MenuItem::with_id(
+        app,
+        "tray_lock",
+        "Lock shop (widgets + this window)",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
     let quit = MenuItem::with_id(app, "tray_quit", "Quit", true, None::<&str>)
         .map_err(|e| e.to_string())?;
-    let menu = Menu::with_items(app, &[&show, &quit]).map_err(|e| e.to_string())?;
+    let menu = Menu::with_items(app, &[&show, &lock, &quit]).map_err(|e| e.to_string())?;
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
@@ -22,6 +30,9 @@ pub fn install_tray(app: &AppHandle) -> Result<(), String> {
                     let _ = win.show();
                     let _ = win.set_focus();
                 }
+            }
+            "tray_lock" => {
+                crate::do_lock_shop(app, "tray");
             }
             "tray_quit" => {
                 app.exit(0);

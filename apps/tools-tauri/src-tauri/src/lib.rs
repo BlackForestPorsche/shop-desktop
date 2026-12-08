@@ -452,6 +452,48 @@ fn navigate_shop(app: &AppHandle, href: &str) {
     }
 }
 
+/// Electron Help → Open logs folder (crash reports).
+fn open_logs_folder(app: &AppHandle) {
+    let path = crash_log::log_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+        let opened = open_path_best_effort(dir);
+        if !opened {
+            ui_dialog::info(
+                app,
+                "Logs folder",
+                format!("Could not open the folder.\n\n{}", dir.display()),
+            );
+        }
+    }
+}
+
+fn open_path_best_effort(path: &std::path::Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(path).spawn().is_ok()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(path)
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 fn ensure_offline_page() -> std::path::PathBuf {
     let dest = session::session_dir().join("offline.html");
     if !dest.is_file() {
@@ -614,6 +656,13 @@ fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wr
     )?;
 
     let about = MenuItem::with_id(app, "about", "About Black Forest Tools", true, None::<&str>)?;
+    let open_logs = MenuItem::with_id(
+        app,
+        "open_logs",
+        "Open logs folder (crash reports)",
+        true,
+        None::<&str>,
+    )?;
     let open_firefox = MenuItem::with_id(
         app,
         "open_firefox",
@@ -621,12 +670,12 @@ fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wr
         true,
         Some("CmdOrCtrl+Shift+F"),
     )?;
-    let help = Submenu::with_items(app, "Help", true, &[&open_firefox, &about])?;
+    let help = Submenu::with_items(app, "Help", true, &[&open_firefox, &open_logs, &about])?;
 
     Menu::with_items(app, &[&shop, &labels_menu, &settings, &edit, &view, &help])
 }
 
-fn do_lock_shop(app: &AppHandle, source: &str) {
+pub(crate) fn do_lock_shop(app: &AppHandle, source: &str) {
     if let Some(session) = read_session() {
         lock_latch::set_latch(source, &session::session_id(&session));
         let token = session.token.clone();
@@ -787,6 +836,7 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
             let next = !follow_enabled(&state.services.bridge_state);
             set_follow_enabled(&state.services.bridge_state, next);
         }
+        "open_logs" => open_logs_folder(app),
         "about" => {
             let detail = format!(
                 "Black Forest Tools (Tauri)\n{}\n\nElectron remains the shipping default until Cap’n enables the prefer-tauri-shell hop.\nDesk bridge :{} (side-by-side {}) · Labels :{} · pirate deferred.\nCrash log: {}\nHang log: {}",
