@@ -5782,8 +5782,28 @@
         } catch (_) {
         }
       }
+      async function applyPirateImport() {
+        try {
+          const imp = await emit("pirate_save_import_get");
+          if (!imp || !imp.ok) return;
+          const storage = window.localStorage;
+          if (!storage) return;
+          if (imp.save && !storage.getItem("bf-tools-pirate-v1")) {
+            storage.setItem("bf-tools-pirate-v1", JSON.stringify(imp.save));
+            emit("shell_pirate_status", {
+              event: "save-imported",
+              reason: String(imp.source || "electron-localstorage").slice(0, 200)
+            });
+          }
+          if (imp.sound && !storage.getItem("bf-tools-pirate-sound")) {
+            storage.setItem("bf-tools-pirate-sound", String(imp.sound));
+          }
+        } catch (_) {
+        }
+      }
       async function bootPirate() {
         if (window.__bfPirateChrome) return;
+        await applyPirateImport();
         let idleEnabled = true;
         try {
           const pref = await emit("pirate_idle_pref_get");

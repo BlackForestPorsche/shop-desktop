@@ -18,6 +18,10 @@ path = "src/main.rs"
 name = "tools-services"
 path = "src/bin/tools-services.rs"
 
+[[bin]]
+name = "ro-pdf-dump"
+path = "src/bin/ro-pdf-dump.rs"
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

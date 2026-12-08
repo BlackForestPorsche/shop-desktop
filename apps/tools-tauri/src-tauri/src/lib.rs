@@ -9,6 +9,7 @@ pub mod labels_ro;
 pub mod lock_latch;
 pub mod mem_gate;
 pub mod migrate_login;
+pub mod migrate_pirate;
 pub mod pirate_pref;
 pub mod process_timeout;
 pub mod revision;
@@ -346,6 +347,11 @@ fn pirate_idle_pref_get() -> serde_json::Value {
 #[tauri::command]
 fn mem_pressure_get() -> serde_json::Value {
     mem_gate::pirate_payload(&mem_gate::snapshot())
+}
+
+#[tauri::command]
+fn pirate_save_import_get() -> serde_json::Value {
+    migrate_pirate::pirate_import_payload()
 }
 
 #[tauri::command]
@@ -842,6 +848,12 @@ pub fn run() {
                 "login migration had_shared_session={} imported_gate={}",
                 migration.had_shared_session, migration.imported_gate_cookie
             ));
+            let pirate_mig = migrate_pirate::ensure_pirate_migration();
+            crash_log::info(format!(
+                "pirate migration had_save={} had_sound={}",
+                pirate_mig.save.is_some(),
+                pirate_mig.sound.is_some()
+            ));
 
             let handle = app.handle().clone();
             hang_watchdog::mark("setup block_on start_core_services_bounded");
@@ -1097,6 +1109,7 @@ pub fn run() {
             pirate_idle_pref_get,
             pirate_idle_pref_set,
             mem_pressure_get,
+            pirate_save_import_get,
             tools_revision,
             shell_renderer_error,
             shell_pirate_status,
