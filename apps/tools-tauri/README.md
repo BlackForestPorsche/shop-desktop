@@ -88,9 +88,10 @@ npm run dev
 Env overrides:
 
 - `BF_SHOP_URL` / `BLACKFOREST_SHOP_URL` — shop home (default production shop)
-- `BLACKFOREST_DESK_BRIDGE_PORT` / `BF_DESK_BRIDGE_PORT` — bridge port (else side-by-side `8789` or cutover `8788`)
-- `LABELS_PORT` / `BF_LABELS_PORT` — Labels port (else `8081` / cutover `8080`)
+- `BLACKFOREST_DESK_BRIDGE_PORT` / `BF_DESK_BRIDGE_PORT` — bridge port (solo/cutover `8788`; dual-run `8789`)
+- `LABELS_PORT` / `BF_LABELS_PORT` — Labels port (solo/cutover `8080`; dual-run `8081`)
 - `BF_SIDE_BY_SIDE` / `BLACKFOREST_TAURI_CUTOVER` — side-by-side on/off
+- `BF_LABELS_DRY_RUN=1` — no LabelWriter paper (agent soaks / proofs)
 - `BF_TOOLS_ROOT` — repo root containing `labels/`
 - `BF_TOOLS_LOG_DIR` — crash/ops log folder
 - `BF_NATIVE_ORIGIN_ALLOWLIST` — extra comma-separated origins for native invoke
@@ -114,3 +115,14 @@ npm run test:rust
 ```
 
 Bridge route tests do not need a GUI.
+
+### Overnight dry-run pack (no paper)
+
+```bash
+./scripts/overnight-dryrun-checklist.sh
+./scripts/labelwriter-dryrun-proof.sh
+./scripts/create-ro-soak.sh
+./scripts/ro-pdf-dryrun-dump.sh   # 30252 PDF layout dump (Electron turn+90°)
+```
+
+Pirate save import from Electron Local Storage is automatic on Tauri boot (`migrate_pirate`).
