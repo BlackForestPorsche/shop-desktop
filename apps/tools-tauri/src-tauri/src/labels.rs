@@ -91,6 +91,15 @@ pub async fn probe_labels(url: &str) -> bool {
     let Some(client) = client else {
         return false;
     };
+    // Prefer /health (JSON). `/` is the Labels editor HTML after in-process Rust UI serve.
+    let health = {
+        let base = url.trim_end_matches('/');
+        format!("{base}/health")
+    };
+    match client.get(&health).send().await {
+        Ok(res) if res.status().as_u16() == 200 => return true,
+        _ => {}
+    }
     match client.get(url).send().await {
         Ok(res) => res.status().as_u16() == 200,
         Err(_) => false,

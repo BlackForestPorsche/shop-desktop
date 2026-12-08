@@ -67,11 +67,12 @@ npm install
 BF_TOOLS_ROOT="$(cd ../.. && pwd)" npm run services
 ```
 
-Smoke (side-by-side defaults):
+Smoke (solo Electron-port defaults; Desk Check again uses `:8788`):
 
 ```bash
-curl -s http://127.0.0.1:8789/health | jq .
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8081/
+curl -s http://127.0.0.1:8788/health | jq .
+curl -s http://127.0.0.1:8080/health | jq .
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/   # Labels editor HTML
 ```
 
 ### Full window
