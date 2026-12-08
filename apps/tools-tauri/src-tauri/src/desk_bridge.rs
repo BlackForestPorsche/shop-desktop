@@ -13,7 +13,8 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use parking_lot::RwLock;
+use crate::follow_pref::{self, FollowRuntime};
+use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -36,8 +37,10 @@ pub const PATH_FOLLOW: &str = "/v1/follow";
 #[derive(Clone, Default)]
 pub struct BridgeState {
     pub follow_enabled: Arc<RwLock<bool>>,
-    /// Optional callback target for follow posts (job href open). Stored as JSON result builder.
-    pub follow_handler: Arc<RwLock<Option<Arc<dyn Fn(String) -> Value + Send + Sync>>>>,
+    /// Debounce / last RO+tab — Electron `createFollowState` memory.
+    pub follow_runtime: Arc<Mutex<FollowRuntime>>,
+    /// GUI opens shop job href (silent navigate). Headless tools-services leaves this None.
+    pub on_follow_open: Arc<RwLock<Option<Arc<dyn Fn(String) + Send + Sync>>>>,
     pub on_lock: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
     pub on_published: Arc<RwLock<Option<Arc<dyn Fn(WidgetSession) + Send + Sync>>>>,
     pub on_session_miss: Arc<RwLock<Option<Arc<dyn Fn(bool) + Send + Sync>>>>,
@@ -325,40 +328,19 @@ async fn handle(
                 ));
             }
         };
-        if !*state.follow_enabled.read() {
-            return Ok(json_response(
-                StatusCode::OK,
-                json!({"ok": true, "followed": false, "reason": "follow_off"}),
-            ));
-        }
-        let result = if let Some(handler) = state.follow_handler.read().as_ref() {
-            handler(text)
-        } else {
-            // Default: parse RO and report open_job without a window callback.
-            match serde_json::from_str::<Value>(&text) {
-                Ok(v) => {
-                    let ro = v
-                        .get("ro")
-                        .or_else(|| v.get("repairOrder"))
-                        .or_else(|| v.get("roNumber"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    if ro.is_empty() {
-                        json!({"ok": false, "error": "missing_ro", "followed": false})
-                    } else {
-                        let href = format!(
-                            "https://shop.blackforestautomotive.com/job?ro={}",
-                            urlencoding_light(&ro)
-                        );
-                        json!({"ok": true, "followed": true, "reason": "open_job", "href": href})
-                    }
+        let enabled = *state.follow_enabled.read();
+        let result = follow_pref::handle_follow_post(&text, enabled, &state.follow_runtime);
+        if result.get("followed").and_then(|v| v.as_bool()) == Some(true) {
+            if let Some(href) = result.get("href").and_then(|v| v.as_str()) {
+                if let Some(open) = state.on_follow_open.read().as_ref() {
+                    open(href.to_string());
                 }
-                Err(_) => json!({"ok": true, "followed": false, "reason": "follow_error"}),
             }
-        };
-        let status = if result.get("error").and_then(|e| e.as_str()) == Some("missing_ro") {
+        }
+        let status = if result.get("error").and_then(|e| e.as_str()) == Some("missing_ro")
+            || result.get("error").and_then(|e| e.as_str()) == Some("bad_json")
+            || result.get("error").and_then(|e| e.as_str()) == Some("bad_request")
+        {
             StatusCode::BAD_REQUEST
         } else {
             StatusCode::OK
@@ -460,19 +442,6 @@ async fn handle(
             json!({"ok": false, "error": "not_found"}),
         ))
     }
-}
-
-fn urlencoding_light(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
 }
 
 pub struct BridgeHandle {
@@ -697,6 +666,60 @@ mod tests {
 
         let _ = clear_session();
         lock_latch::clear_latch();
+        bridge.stop().await;
+    }
+
+    #[tokio::test]
+    async fn follow_debounce_and_nav_events() {
+        let _guard = test_lock();
+        let bridge = boot_test_bridge().await;
+        let base = format!("http://127.0.0.1:{}", bridge.port);
+        let client = reqwest::Client::new();
+        *bridge.state.follow_enabled.write() = true;
+
+        let off = client
+            .post(format!("{base}/v1/follow"))
+            .json(&json!({"ro": "RO-1", "event": "open"}))
+            .send()
+            .await
+            .unwrap();
+        // enabled true above — first open should follow
+        let body: Value = off.json().await.unwrap();
+        assert_eq!(body["followed"], true);
+        assert_eq!(body["reason"], "open_job");
+        assert!(body["href"].as_str().unwrap().contains("RO-1"));
+
+        let again = client
+            .post(format!("{base}/v1/follow"))
+            .json(&json!({"ro": "RO-1", "event": "open"}))
+            .send()
+            .await
+            .unwrap();
+        let body2: Value = again.json().await.unwrap();
+        assert_eq!(body2["followed"], false);
+        assert_eq!(body2["reason"], "debounced");
+
+        let ignored = client
+            .post(format!("{base}/v1/follow"))
+            .json(&json!({"ro": "RO-9", "event": "estimate"}))
+            .send()
+            .await
+            .unwrap();
+        let body3: Value = ignored.json().await.unwrap();
+        assert_eq!(body3["followed"], false);
+        assert_eq!(body3["reason"], "event_ignored");
+
+        *bridge.state.follow_enabled.write() = false;
+        let disabled = client
+            .post(format!("{base}/v1/follow"))
+            .json(&json!({"ro": "RO-2", "event": "open"}))
+            .send()
+            .await
+            .unwrap();
+        let body4: Value = disabled.json().await.unwrap();
+        assert_eq!(body4["followed"], false);
+        assert_eq!(body4["reason"], "follow_off");
+
         bridge.stop().await;
     }
 

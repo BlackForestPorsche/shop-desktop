@@ -1025,6 +1025,18 @@ pub fn run() {
             hang_watchdog::mark("webview main built");
             let _ = ensure_offline_page();
 
+            // Electron Follow: Desk POST /v1/follow → silent shop /job?ro=… navigate.
+            {
+                let app_follow = handle.clone();
+                if let Some(st) = app.try_state::<AppState>() {
+                    *st.services.bridge_state.on_follow_open.write() =
+                        Some(std::sync::Arc::new(move |href: String| {
+                            navigate_shop(&app_follow, &href);
+                            crash_log::info(format!("follow: open {href}"));
+                        }));
+                }
+            }
+
             // Soft throttle pulse — Cap’n Soft/Hard → pirate FPS/fleet caps (even before inject).
             {
                 let pulse_app = handle.clone();
