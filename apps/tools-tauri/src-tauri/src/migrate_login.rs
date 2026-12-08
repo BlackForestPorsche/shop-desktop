@@ -78,7 +78,8 @@ fn cookie_db_candidates() -> Vec<PathBuf> {
     out
 }
 
-/// Returns plaintext bf_shop_gate if sqlite3 can read it. Never logs the value.
+/// Returns bf_shop_gate if sqlite3 can read plaintext or decrypt Linux OSCrypt.
+/// Never logs the cookie value.
 pub fn try_read_electron_gate_cookie() -> Option<String> {
     let dbs: Vec<PathBuf> = cookie_db_candidates()
         .into_iter()
@@ -93,12 +94,19 @@ pub fn try_read_electron_gate_cookie() -> Option<String> {
                 return Some(value);
             }
         }
+        if let Some(value) = query_encrypted_gate_cookie(&db) {
+            if !value.is_empty() {
+                crate::crash_log::info(
+                    "imported bf_shop_gate from Electron encrypted_value (libsecret/OSCrypt)",
+                );
+                return Some(value);
+            }
+        }
     }
     None
 }
 
-fn query_gate_cookie(db: &Path) -> Option<String> {
-    // Copy aside so Electron can keep the DB locked.
+fn copy_cookie_db(db: &Path) -> Option<PathBuf> {
     let tmp = session_dir().join("electron-cookies-copy.sqlite");
     let _ = fs::create_dir_all(session_dir());
     fs::copy(db, &tmp).ok()?;
@@ -106,13 +114,19 @@ fn query_gate_cookie(db: &Path) -> Option<String> {
         PathBuf::from(format!("{}-journal", db.display())),
         PathBuf::from(format!("{}-journal", tmp.display())),
     );
+    Some(tmp)
+}
+
+fn query_gate_cookie(db: &Path) -> Option<String> {
+    let tmp = copy_cookie_db(db)?;
     let sql = "SELECT value FROM cookies WHERE name='bf_shop_gate' AND host_key LIKE '%blackforestautomotive.com%' AND length(value)>0 LIMIT 1;";
     let out = Command::new("sqlite3")
         .arg(tmp.to_string_lossy().as_ref())
         .arg(sql)
         .output()
-        .ok()?;
+        .ok();
     let _ = fs::remove_file(&tmp);
+    let out = out?;
     if !out.status.success() {
         return None;
     }
@@ -121,6 +135,152 @@ fn query_gate_cookie(db: &Path) -> Option<String> {
         None
     } else {
         Some(value)
+    }
+}
+
+fn query_encrypted_gate_cookie(db: &Path) -> Option<String> {
+    // Linux Chromium/Electron OSCrypt only (v10). Windows DPAPI / macOS Keychain still open.
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let tmp = copy_cookie_db(db)?;
+    let sql = "SELECT hex(encrypted_value) FROM cookies WHERE name='bf_shop_gate' AND host_key LIKE '%blackforestautomotive.com%' AND length(encrypted_value)>3 LIMIT 1;";
+    let out = Command::new("sqlite3")
+        .arg(tmp.to_string_lossy().as_ref())
+        .arg(sql)
+        .output()
+        .ok();
+    let _ = fs::remove_file(&tmp);
+    let out = out?;
+    if !out.status.success() {
+        return None;
+    }
+    let hex = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if hex.len() < 8 {
+        return None;
+    }
+    let bytes = hex::decode(hex).ok()?;
+    decrypt_chromium_cookie(&bytes)
+}
+
+fn secret_tool_passwords() -> Vec<String> {
+    let mut out = Vec::new();
+    // Common Chromium / Electron Safe Storage lookups (no values logged).
+    let lookups = [
+        &["lookup", "application", "chrome"][..],
+        &["lookup", "application", "chromium"][..],
+        &["lookup", "application", "Black Forest Tools"][..],
+        &["lookup", "application", "blackforest-tools"][..],
+        &["lookup", "xdg:schema", "chrome_libsecret_os_crypt_password_v2"][..],
+    ];
+    for args in lookups {
+        if let Ok(o) = Command::new("secret-tool").args(args).output() {
+            if o.status.success() {
+                let p = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                if !p.is_empty() {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    // Legacy Chromium default when keyring empty.
+    out.push("peanuts".into());
+    out
+}
+
+fn decrypt_chromium_cookie(blob: &[u8]) -> Option<String> {
+    // v10 || ciphertext (AES-128-CBC, key=PBKDF2(password,"saltysalt",1,16), IV=16 spaces)
+    if blob.len() < 4 || &blob[0..3] != b"v10" {
+        return None;
+    }
+    let cipher = &blob[3..];
+    let tmp_dir = session_dir().join("oscrypt-tmp");
+    let _ = fs::create_dir_all(&tmp_dir);
+    let cipher_path = tmp_dir.join("gate.bin");
+    fs::write(&cipher_path, cipher).ok()?;
+    let cipher_str = cipher_path.to_str()?;
+    for password in secret_tool_passwords() {
+        let Some(key_hex) = pbkdf2_key_hex(&password) else {
+            continue;
+        };
+        let key_out = Command::new("openssl")
+            .args([
+                "enc",
+                "-aes-128-cbc",
+                "-K",
+                &key_hex,
+                "-iv",
+                "20202020202020202020202020202020",
+                "-d",
+                "-in",
+                cipher_str,
+            ])
+            .output()
+            .ok();
+        let Some(out) = key_out else { continue };
+        if !out.status.success() {
+            continue;
+        }
+        let plain = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        // Chromium may prefix a hash; gate tokens are opaque non-empty strings.
+        if plain.len() >= 8 && !plain.contains('\0') {
+            let _ = fs::remove_file(&cipher_path);
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Some(plain);
+        }
+    }
+    let _ = fs::remove_file(&cipher_path);
+    let _ = fs::remove_dir_all(&tmp_dir);
+    None
+}
+
+fn pbkdf2_key_hex(password: &str) -> Option<String> {
+    // Prefer openssl kdf; fall back to python (hashlib) when openssl is too old.
+    let out = Command::new("openssl")
+        .args([
+            "kdf",
+            "-keylen",
+            "16",
+            "-kdfopt",
+            "digest:SHA1",
+            "-kdfopt",
+            &format!("pass:{password}"),
+            "-kdfopt",
+            "salt:saltysalt",
+            "-kdfopt",
+            "iter:1",
+            "PBKDF2",
+        ])
+        .output()
+        .ok();
+    if let Some(out) = out {
+        if out.status.success() {
+            let hex = String::from_utf8_lossy(&out.stdout)
+                .chars()
+                .filter(|c| c.is_ascii_hexdigit())
+                .collect::<String>()
+                .to_lowercase();
+            if hex.len() == 32 {
+                return Some(hex);
+            }
+        }
+    }
+    let py = Command::new("python3")
+        .args([
+            "-c",
+            "import hashlib,sys; print(hashlib.pbkdf2_hmac('sha1', sys.argv[1].encode(), b'saltysalt', 1, 16).hex())",
+            password,
+        ])
+        .output()
+        .ok()?;
+    if !py.status.success() {
+        return None;
+    }
+    let hex = String::from_utf8_lossy(&py.stdout).trim().to_lowercase();
+    if hex.len() == 32 {
+        Some(hex)
+    } else {
+        None
     }
 }
 
@@ -158,10 +318,10 @@ pub fn ensure_login_migration() -> (MigrationRecord, Option<String>) {
         notes: if had {
             "Shared widget-session.json present — boot exchange covers WebView gate.".into()
         } else if imported {
-            "Imported plaintext bf_shop_gate from Electron Cookies DB (sqlite3).".into()
+            "Imported bf_shop_gate from Electron Cookies DB (plaintext or Linux OSCrypt).".into()
         } else if db_found {
             format!(
-                "Electron cookie DB found but plaintext gate missing (likely encrypted). Unlock once on {SHOP_BASE}/unlock or keep Electron until keychain import ships."
+                "Electron cookie DB found but gate import failed (encrypted blob / no libsecret key). Unlock once on {SHOP_BASE}/unlock or keep Electron; Windows DPAPI / macOS Keychain still open."
             )
         } else {
             "No shared session and no Electron cookie DB — unlock once in Tauri.".into()

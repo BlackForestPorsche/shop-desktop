@@ -66,27 +66,50 @@ PREFER_TAURI="$DATA_HOME/prefer-tauri-shell"
 TAURI_APPIMAGE="$DATA_HOME/tauri-hop/Black.Forest.Tools-Tauri.AppImage"
 TAURI_DEV_BIN="$ROOT/apps/tools-tauri/src-tauri/target/release/blackforest-tools-tauri"
 
+# Memory/swap gate: under hard pressure, prefer Electron (logan-a8 freeze residual).
+# Override: BF_TAURI_IGNORE_MEM_GATE=1
+mem_gate_hard() {
+  [[ "${BF_TAURI_IGNORE_MEM_GATE:-}" == "1" ]] && return 1
+  [[ "$(uname -s)" == "Linux" ]] || return 1
+  [[ -r /proc/meminfo ]] || return 1
+  local avail swap_total swap_free swap_used
+  avail="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
+  swap_total="$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)"
+  swap_free="$(awk '/^SwapFree:/ {print $2}' /proc/meminfo)"
+  swap_used=$(( ${swap_total:-0} - ${swap_free:-0} ))
+  # Hard: SwapUsed >= 4GiB or MemAvailable < 768MiB
+  if (( swap_used >= 4194304 || avail < 786432 )); then
+    echo "mem-gate HARD avail_kib=$avail swap_used_kib=$swap_used — staying on Electron"
+    return 0
+  fi
+  return 1
+}
+
 if [[ "${BF_PREFER_TAURI:-}" == "1" || -f "$PREFER_TAURI" ]]; then
   {
     echo "Prefer Tauri shell (marker or BF_PREFER_TAURI=1)"
-    # Quit any stale claim on :8788 by not starting Electron alongside Tauri.
-    if [[ -x "$TAURI_APPIMAGE" ]]; then
-      echo "Starting Tauri AppImage: $TAURI_APPIMAGE"
-      set +e
-      "$TAURI_APPIMAGE" "$@" >>"$LOG_FILE" 2>&1
-      status=$?
-      set -e
-      exit "$status"
+    if mem_gate_hard; then
+      echo "Prefer-Tauri skipped (memory gate) — Electron default until Cap’n clears pressure"
+    else
+      # Quit any stale claim on :8788 by not starting Electron alongside Tauri.
+      if [[ -x "$TAURI_APPIMAGE" ]]; then
+        echo "Starting Tauri AppImage: $TAURI_APPIMAGE"
+        set +e
+        "$TAURI_APPIMAGE" "$@" >>"$LOG_FILE" 2>&1
+        status=$?
+        set -e
+        exit "$status"
+      fi
+      if [[ -x "$TAURI_DEV_BIN" ]]; then
+        echo "Starting Tauri release binary: $TAURI_DEV_BIN"
+        set +e
+        BF_TOOLS_ROOT="$ROOT" "$TAURI_DEV_BIN" "$@" >>"$LOG_FILE" 2>&1
+        status=$?
+        set -e
+        exit "$status"
+      fi
+      echo "Prefer-Tauri set but no AppImage/binary yet — falling back to Electron"
     fi
-    if [[ -x "$TAURI_DEV_BIN" ]]; then
-      echo "Starting Tauri release binary: $TAURI_DEV_BIN"
-      set +e
-      BF_TOOLS_ROOT="$ROOT" "$TAURI_DEV_BIN" "$@" >>"$LOG_FILE" 2>&1
-      status=$?
-      set -e
-      exit "$status"
-    fi
-    echo "Prefer-Tauri set but no AppImage/binary yet — falling back to Electron"
   } >>"$LOG_FILE"
 fi
 

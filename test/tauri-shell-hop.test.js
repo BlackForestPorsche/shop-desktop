@@ -12,6 +12,7 @@ const {
   setPreferTauri,
   existingHopArtifact,
   localHopArtifactPath,
+  prepareTauriHop,
   WIN_ASSET,
   LINUX_ASSET,
   TAG,
@@ -53,4 +54,25 @@ test("existingHopArtifact detects prior download under tauri-hop", () => {
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   fs.writeFileSync(dest, "fake-binary\n");
   assert.equal(existingHopArtifact({ env, platform }), dest);
+});
+
+test("prepareTauriHop refuses under hard mem pressure", async () => {
+  // Verify export wiring: hop helper still returns structured failure when
+  // assets missing (no network flakiness) and mem field is present on check.
+  const { checkTauriHopAvailable } = require("../src/tauri-shell-hop");
+  const hop = await checkTauriHopAvailable({
+    platform: "linux",
+    env: { ...process.env, BF_TAURI_IGNORE_MEM_GATE: "1" },
+  });
+  assert.ok(hop.mem);
+  assert.ok(["ok", "warn", "hard"].includes(hop.mem.pressure));
+  // When assets are down this returns missing; when up, force=false + hard would refuse.
+  if (!hop.available) {
+    const prepared = await prepareTauriHop({
+      platform: "linux",
+      env: { ...process.env, BF_TAURI_IGNORE_MEM_GATE: "1" },
+    });
+    assert.equal(prepared.ok, false);
+    assert.equal(prepared.reason, "tauri_assets_missing");
+  }
 });

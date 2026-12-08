@@ -477,25 +477,45 @@ async function checkForShellUpdate({ interactive }) {
       if (interactive) {
         const hop = await checkTauriHopAvailable().catch(() => ({ available: false }));
         if (hop.available && !isPreferTauri()) {
+          const mem = hop.mem || {};
+          const hardMem = mem.pressure === "hard";
+          const warnMem = mem.pressure === "warn";
+          const hopButtons = hardMem
+            ? ["Keep Electron"]
+            : ["Switch to Tauri Tools", "Keep Electron"];
           const hopChoice = await dialog.showMessageBox(mainWindow, {
-            type: "info",
-            buttons: ["Switch to Tauri Tools", "Keep Electron"],
-            defaultId: 1,
-            cancelId: 1,
+            type: hardMem ? "warning" : "info",
+            buttons: hopButtons,
+            defaultId: hardMem ? 0 : 1,
+            cancelId: hardMem ? 0 : 1,
             title: "Black Forest Tools",
-            message: "Black Forest Tools is up to date",
+            message: hardMem
+              ? "This desk is low on free memory — stay on Electron"
+              : "Black Forest Tools is up to date",
             detail: [
               upToDateDetail(info.mode, app.getVersion(), process.platform),
               "",
-              "Beta: a Tauri (Rust) shell build is published on tag tauri-demo.",
-              "Switch downloads it, marks this desk to prefer Tauri, and opens the installer/AppImage.",
-              "Or use Settings → Beta: Tauri (Rust) Tools shell. Electron stays the shipping default.",
-              "Turn the beta off (or delete prefer-tauri-shell) to come back to Electron.",
+              hardMem
+                ? "Tauri hop is blocked while swap/RAM pressure is high (WebKit can freeze). Free memory or set BF_TAURI_IGNORE_MEM_GATE=1 only if Cap’n asks."
+                : "Beta: a Tauri (Rust) shell build is published on tag tauri-demo.",
+              hardMem
+                ? ""
+                : "Switch downloads it, marks this desk to prefer Tauri, and opens the installer/AppImage.",
+              hardMem
+                ? ""
+                : "Or use Settings → Beta: Tauri (Rust) Tools shell. Electron stays the shipping default.",
+              hardMem
+                ? ""
+                : "Turn the beta off (or delete prefer-tauri-shell) to come back to Electron.",
+              warnMem && !hardMem ? `\nMemory note: ${mem.summary}` : "",
+              hardMem ? `\n${mem.summary || ""}` : "",
               "",
               hop.url,
-            ].join("\n"),
+            ]
+              .filter(Boolean)
+              .join("\n"),
           });
-          if (hopChoice.response === 0) {
+          if (!hardMem && hopChoice.response === 0) {
             try {
               await hopToTauriShell({ interactive: true });
               return;
@@ -1284,7 +1304,15 @@ async function hopToTauriShell({ interactive = true } = {}) {
             "Electron stays the default. Try again after Cap’n publishes tag tauri-demo,",
             "or keep using Settings → Check for updates.",
           ].join("\n")
-        : prepared.reason || "hop_failed";
+        : prepared.reason === "mem_pressure_hard"
+          ? [
+              "Tauri hop is blocked while swap/RAM pressure is high (WebKit can freeze).",
+              prepared.detail || "",
+              "Free memory, or set BF_TAURI_IGNORE_MEM_GATE=1 only if Cap’n asks.",
+            ]
+              .filter(Boolean)
+              .join("\n")
+          : prepared.detail || prepared.reason || "hop_failed";
     if (interactive && mainWindow && !mainWindow.isDestroyed()) {
       await dialog.showMessageBox(mainWindow, {
         type: "warning",

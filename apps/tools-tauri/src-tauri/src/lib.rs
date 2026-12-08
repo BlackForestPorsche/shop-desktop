@@ -7,6 +7,7 @@ pub mod labels_http;
 pub mod labels_native;
 pub mod labels_ro;
 pub mod lock_latch;
+pub mod mem_gate;
 pub mod migrate_login;
 pub mod pirate_pref;
 pub mod process_timeout;
@@ -790,19 +791,28 @@ pub fn run() {
             Some(vec!["--autostart"]),
         ))
         .setup(|app| {
+            let mem = mem_gate::snapshot();
             hang_watchdog::start(format!(
-                "boot bridge=:{} labels=:{} side_by_side={}",
+                "boot bridge=:{} labels=:{} side_by_side={} {}",
                 desk_bridge::bridge_port(),
                 labels::labels_port(),
-                desk_bridge::side_by_side_enabled()
+                desk_bridge::side_by_side_enabled(),
+                mem.summary()
             ));
             crash_log::mirror_session_dir_note();
             crash_log::info(format!(
-                "boot bridge=:{} labels=:{} side_by_side={}",
+                "boot bridge=:{} labels=:{} side_by_side={} {}",
                 desk_bridge::bridge_port(),
                 labels::labels_port(),
-                desk_bridge::side_by_side_enabled()
+                desk_bridge::side_by_side_enabled(),
+                mem.summary()
             ));
+            if matches!(mem.pressure, mem_gate::Pressure::Hard | mem_gate::Pressure::Warn) {
+                crash_log::warn(format!(
+                    "memory gate {}: Electron remains safer under swap pressure",
+                    mem.summary()
+                ));
+            }
             let (migration, imported_gate) = migrate_login::ensure_login_migration();
             crash_log::info(format!(
                 "login migration had_shared_session={} imported_gate={}",
@@ -921,10 +931,35 @@ pub fn run() {
             let _ = ensure_offline_page();
 
             // Defer pirate bundle until after first paint — always-on init script froze logan-a8.
+            // Skip under hard memory/swap pressure (prefer Electron).
             {
                 let win_pirate = win.clone();
+                let app_mem = handle.clone();
+                let boot_mem = mem_gate::snapshot();
+                if matches!(boot_mem.pressure, mem_gate::Pressure::Hard) {
+                    hang_watchdog::mark(format!(
+                        "mem-gate HARD at boot — pirate skipped; {}",
+                        boot_mem.summary()
+                    ));
+                    ui_dialog::warn(
+                        &app_mem,
+                        "Low memory",
+                        format!(
+                            "This desk is under heavy swap/RAM pressure ({}). Pirate overlay stays off; Electron remains the safer default. Override: BF_TAURI_IGNORE_MEM_GATE=1",
+                            boot_mem.summary()
+                        ),
+                    );
+                }
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    let snap = mem_gate::snapshot();
+                    if mem_gate::should_skip_pirate(&snap) {
+                        hang_watchdog::mark(format!(
+                            "pirate inject skipped (mem-gate); {}",
+                            snap.summary()
+                        ));
+                        return;
+                    }
                     let enabled = read_pirate_idle_enabled() || pirate_force_inject();
                     if !enabled {
                         hang_watchdog::mark("pirate inject skipped (pref off)");

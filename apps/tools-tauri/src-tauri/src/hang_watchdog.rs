@@ -85,10 +85,12 @@ pub fn start(note: impl AsRef<str>) {
             let boot = Instant::now();
             while flag.load(Ordering::Relaxed) {
                 let n = BEAT.fetch_add(1, Ordering::Relaxed) + 1;
+                let mem = crate::mem_gate::snapshot();
                 append_hang(&format!(
-                    "heartbeat n={n} uptime_s={} unix={}",
+                    "heartbeat n={n} uptime_s={} unix={} {}",
                     boot.elapsed().as_secs(),
-                    now_unix()
+                    now_unix(),
+                    mem.summary()
                 ));
                 // Also touch a session-dir breadcrumb for Drive backups that only sync that folder.
                 let crumb = session_dir().join("tauri-heartbeat");
