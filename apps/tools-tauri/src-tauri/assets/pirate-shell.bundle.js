@@ -5381,12 +5381,13 @@
           const w = window.innerWidth;
           const h = window.innerHeight;
           const t = now();
+          const softFx = memPressure === "soft" || memPressure === "hard";
           ctx.clearRect(0, 0, w, h);
           ctx.save();
-          if (fx.shake > 0.2) {
+          if (!softFx && fx.shake > 0.2) {
             ctx.translate((Math.random() - 0.5) * fx.shake, (Math.random() - 0.5) * fx.shake);
           }
-          art.drawWater(ctx, w, h, t, { dense: mode === "play" });
+          art.drawWater(ctx, w, h, t, { dense: mode === "play" && !softFx });
           for (const hz of hazards) {
             if (hz.kind !== "megalodon") art.drawHazard(ctx, hz, t);
           }
@@ -5407,12 +5408,14 @@
             if (ev.kind === "fog") art.drawEvent(ctx, ev, t);
           }
           for (const ball of balls) {
-            if (ball.side === "enemy") art.drawLandingMarker(ctx, ball, t);
+            if (!softFx && ball.side === "enemy") art.drawLandingMarker(ctx, ball, t);
           }
           for (const ball of balls) art.drawBall(ctx, ball);
-          for (const splash of splashes) art.drawSplash(ctx, splash);
-          for (const p of fx.parts) {
-            if (p.kind !== "wake" && p.kind !== "bubble") art.drawParticle(ctx, p);
+          if (!softFx) {
+            for (const splash of splashes) art.drawSplash(ctx, splash);
+            for (const p of fx.parts) {
+              if (p.kind !== "wake" && p.kind !== "bubble") art.drawParticle(ctx, p);
+            }
           }
           for (const tx of fx.texts) art.drawFloatText(ctx, tx);
           if (mode === "ambient" && hoverId) {

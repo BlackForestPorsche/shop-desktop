@@ -56,6 +56,7 @@ test("Soft mem pressure throttles ambient FPS and fleet cap", () => {
   assert.match(source, /memPressure === "soft"/);
   assert.match(source, /1000 \/ 15/);
   assert.match(source, /raw === "soft" \|\| raw === "warn"/);
+  assert.match(source, /const softFx = memPressure === "soft" \|\| memPressure === "hard"/);
 });
 
 test("preload wires BF_IDLE_MS into mountShellChrome", () => {

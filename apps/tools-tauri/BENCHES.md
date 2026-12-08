@@ -39,9 +39,16 @@ echo $(( $(date +%s%3N) - start ))
 
 | Desk | Build SHA | Tauri startup ms (avg) | Tauri RSS KiB | Electron startup ms | Electron RSS KiB | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
-| logan-a8 | | | | | | pirate Soft / idle |
+| cloud VM (`tools-services` headless) | `6ff84d6`+ | ~23 | ~5.1k | n/a | n/a | Desk+Labels only; no WebView/pirate |
+| logan-a8 full AppImage | | | | | | pirate Soft / idle — Cap’n morning |
 
-Hold cutover if Tauri Hard-freezes or RSS is wildly worse under Soft load with pirate on.
+### Cloud overnight sample (`tools-services`, solo `:8788`/`:8080`, dry-run)
+
+```json
+{"startupMs":[33,21,16],"rssKb":[5028,5176,5100],"sideBySide":0}
+```
+
+Full GUI RSS must still be pasted from A8 (WebView + pirate dominate). Hold cutover if Tauri Hard-freezes or RSS is wildly worse under Soft load with pirate on.
 
 ## Related soaks
 

@@ -244,5 +244,24 @@ mod tests {
         let pdf = render_ro_label_pdf(&fields).unwrap();
         assert!(pdf.starts_with(b"%PDF"));
         assert!(pdf.len() > 100);
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("Whatcott"));
+        assert!(text.contains("911"));
+        assert!(text.contains("Out Mileage"));
+        // Never print RO# / VIN on the label (Electron parity).
+        assert!(!text.contains("RO-"));
+    }
+
+    #[test]
+    fn label_lines_match_electron_shape() {
+        let fields = RoFields {
+            last_name: "Whatcott".into(),
+            model: "911 Carrera".into(),
+            ro_number: "RO-123".into(),
+            dry_run: true,
+        };
+        let lines = ro_label_lines(&fields);
+        assert_eq!(lines[0], "Whatcott - 911 Carrera");
+        assert_eq!(lines[1], "Out Mileage _____________");
     }
 }

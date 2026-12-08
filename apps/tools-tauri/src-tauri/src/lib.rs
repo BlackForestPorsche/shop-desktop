@@ -553,6 +553,8 @@ fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wr
         MenuItem::with_id(app, "pirate_board", "Pirate leaderboard", true, None::<&str>)?;
     let enable_autostart =
         MenuItem::with_id(app, "enable_autostart", "Start at login (enable)", true, None::<&str>)?;
+    let disable_autostart =
+        MenuItem::with_id(app, "disable_autostart", "Start at login (disable)", true, None::<&str>)?;
     let settings = Submenu::with_items(
         app,
         "Settings",
@@ -567,6 +569,7 @@ fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wr
             &pirate_board,
             &PredefinedMenuItem::separator(app)?,
             &enable_autostart,
+            &disable_autostart,
             &PredefinedMenuItem::separator(app)?,
             &labels_status,
             &labels_restart,
@@ -682,6 +685,21 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
                     app,
                     "Autostart",
                     format!("Could not enable autostart: {err}"),
+                ),
+            };
+        }
+        "disable_autostart" => {
+            use tauri_plugin_autostart::ManagerExt;
+            match app.autolaunch().disable() {
+                Ok(()) => ui_dialog::info(
+                    app,
+                    "Autostart",
+                    "Start at login disabled for Black Forest Tools (Tauri).",
+                ),
+                Err(err) => ui_dialog::warn(
+                    app,
+                    "Autostart",
+                    format!("Could not disable autostart: {err}"),
                 ),
             };
         }

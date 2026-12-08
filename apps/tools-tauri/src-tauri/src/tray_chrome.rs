@@ -74,7 +74,20 @@ pub fn notify_best_effort(title: &str, body: &str) {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = (title, body);
-        // PowerShell balloon reserved for later; avoid noisy popups until cutover soak.
+        // Best-effort balloon via PowerShell — no extra plugin; fail-soft if blocked.
+        let title = title.replace('\'', "''");
+        let body = body.replace('\'', "''");
+        let script = format!(
+            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
+             $template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
+             $text = $template.GetElementsByTagName('text'); \
+             $text.Item(0).AppendChild($template.CreateTextNode('{title}')) | Out-Null; \
+             $text.Item(1).AppendChild($template.CreateTextNode('{body}')) | Out-Null; \
+             $toast = [Windows.UI.Notifications.ToastNotification]::new($template); \
+             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Black Forest Tools').Show($toast)"
+        );
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .spawn();
     }
 }

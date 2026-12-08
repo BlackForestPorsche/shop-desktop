@@ -9,8 +9,8 @@
 //!   when the plaintext `value` column is present (never logs cookie values).
 //! - Encrypted `encrypted_value`:
 //!   - Linux: libsecret / OSCrypt v10 (AES-128-CBC)
+//!   - macOS: Keychain Safe Storage password + OSCrypt v10 (AES-128-CBC)
 //!   - Windows: Local State DPAPI key + OSCrypt v10 (AES-256-GCM)
-//!   - macOS Keychain: still open (unlock once / keep Electron)
 
 use crate::session::{read_session, session_dir, SHOP_BASE};
 use std::fs;
@@ -160,14 +160,18 @@ fn query_encrypted_gate_cookie(db: &Path) -> Option<String> {
     let bytes = hex::decode(hex).ok()?;
     #[cfg(target_os = "linux")]
     {
-        return decrypt_chromium_cookie_linux(&bytes);
+        return decrypt_chromium_cookie_cbc(&bytes, &secret_tool_passwords());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return decrypt_chromium_cookie_cbc(&bytes, &keychain_passwords());
     }
     #[cfg(windows)]
     {
         let local_state = find_local_state_near_cookies(db)?;
         return decrypt_chromium_cookie_windows(&bytes, &local_state);
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = bytes;
         None
@@ -220,8 +224,37 @@ fn secret_tool_passwords() -> Vec<String> {
     out
 }
 
-#[cfg(target_os = "linux")]
-fn decrypt_chromium_cookie_linux(blob: &[u8]) -> Option<String> {
+#[cfg(target_os = "macos")]
+fn keychain_passwords() -> Vec<String> {
+    let mut out = Vec::new();
+    // Chromium / Electron Safe Storage (no values logged).
+    let lookups = [
+        ("Chrome Safe Storage", "Chrome"),
+        ("Chromium Safe Storage", "Chromium"),
+        ("Electron Safe Storage", "Electron"),
+        ("Black Forest Tools Safe Storage", "Black Forest Tools"),
+        ("Black Forest Tools Safe Storage", "blackforest-tools"),
+        ("Chromium Safe Storage", "Black Forest Tools"),
+    ];
+    for (service, account) in lookups {
+        if let Ok(o) = Command::new("security")
+            .args(["find-generic-password", "-w", "-s", service, "-a", account])
+            .output()
+        {
+            if o.status.success() {
+                let p = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                if !p.is_empty() {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out.push("peanuts".into());
+    out
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn decrypt_chromium_cookie_cbc(blob: &[u8], passwords: &[String]) -> Option<String> {
     // v10 || ciphertext (AES-128-CBC, key=PBKDF2(password,"saltysalt",1,16), IV=16 spaces)
     if blob.len() < 4 || &blob[0..3] != b"v10" {
         return None;
@@ -232,8 +265,8 @@ fn decrypt_chromium_cookie_linux(blob: &[u8]) -> Option<String> {
     let cipher_path = tmp_dir.join("gate.bin");
     fs::write(&cipher_path, cipher).ok()?;
     let cipher_str = cipher_path.to_str()?;
-    for password in secret_tool_passwords() {
-        let Some(key_hex) = pbkdf2_key_hex(&password) else {
+    for password in passwords {
+        let Some(key_hex) = pbkdf2_key_hex(password) else {
             continue;
         };
         let key_out = Command::new("openssl")
@@ -342,7 +375,7 @@ fn decrypt_chromium_cookie_windows(blob: &[u8], local_state: &Path) -> Option<St
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn pbkdf2_key_hex(password: &str) -> Option<String> {
     // Prefer openssl kdf; fall back to python (hashlib) when openssl is too old.
     let out = Command::new("openssl")
@@ -427,10 +460,10 @@ pub fn ensure_login_migration() -> (MigrationRecord, Option<String>) {
         notes: if had {
             "Shared widget-session.json present — boot exchange covers WebView gate.".into()
         } else if imported {
-            "Imported bf_shop_gate from Electron Cookies DB (plaintext, Linux OSCrypt, or Windows DPAPI).".into()
+            "Imported bf_shop_gate from Electron Cookies DB (plaintext / Linux OSCrypt / macOS Keychain / Windows DPAPI).".into()
         } else if db_found {
             format!(
-                "Electron cookie DB found but gate import failed (encrypted blob / keyring). Unlock once on {SHOP_BASE}/unlock or keep Electron; macOS Keychain still open."
+                "Electron cookie DB found but gate import failed (encrypted blob / keyring). Unlock once on {SHOP_BASE}/unlock or keep Electron."
             )
         } else {
             "No shared session and no Electron cookie DB — unlock once in Tauri.".into()
