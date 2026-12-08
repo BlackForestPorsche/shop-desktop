@@ -97,22 +97,50 @@ pub fn error(message: impl AsRef<str>) {
     write_log("error", message.as_ref());
 }
 
+fn backup_dir() -> PathBuf {
+    session_dir().join("logs-backup")
+}
+
+/// Copy redacted ops + hang logs into the shared session dir so nightly Drive
+/// backups (which already watch blackforest-tools/) pick them up without
+/// digging through XDG state.
+pub fn backup_into_session_dir() {
+    let dest = backup_dir();
+    let _ = fs::create_dir_all(&dest);
+    let ops = log_path();
+    if ops.is_file() {
+        let _ = fs::copy(&ops, dest.join(LOG_NAME));
+    }
+    let hang = log_dir().join("tools-tauri-hang.log");
+    if hang.is_file() {
+        let _ = fs::copy(&hang, dest.join("tools-tauri-hang.log"));
+    }
+    // Rotated sibling if present.
+    let rotated = log_dir().join(format!("{LOG_NAME}.1"));
+    if rotated.is_file() {
+        let _ = fs::copy(&rotated, dest.join(format!("{LOG_NAME}.1")));
+    }
+}
+
 /// Pointer file next to shared session dir so nightly desk backups find the logs.
 pub fn mirror_session_dir_note() {
+    backup_into_session_dir();
     let hang = log_dir().join("tools-tauri-hang.log");
     let note = session_dir().join("README-logs.txt");
     let _ = fs::write(
         note,
         format!(
             "Tools Tauri logs (redacted) for nightly Drive backup:\n\
-             - ops/crash: {}\n\
-             - hang/heartbeat: {}\n\
+             - ops/crash (live): {}\n\
+             - hang/heartbeat (live): {}\n\
+             - session mirror: {}/\n\
              - heartbeat crumb: {}/tauri-heartbeat\n\n\
              If the window freezes and is force-killed, the hang log's last heartbeat\n\
              is the last known live moment. Prefer Electron until Cap’n cutover.\n\
              Never paste Bearer/PIN into chat.\n",
             log_path().display(),
             hang.display(),
+            backup_dir().display(),
             session_dir().display()
         ),
     );
@@ -128,5 +156,20 @@ mod tests {
         assert!(s.contains("[redacted]"));
         assert!(!s.contains("abc.def.ghi"));
         assert!(!s.contains("sekrit"));
+    }
+
+    #[test]
+    fn backup_into_session_dir_creates_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("BF_TOOLS_SESSION_DIR", dir.path());
+        std::env::set_var("BF_TOOLS_LOG_DIR", dir.path().join("state"));
+        info("backup probe line");
+        backup_into_session_dir();
+        let mirrored = dir.path().join("logs-backup").join(LOG_NAME);
+        assert!(mirrored.is_file(), "expected {}", mirrored.display());
+        let text = fs::read_to_string(mirrored).unwrap();
+        assert!(text.contains("backup probe line"));
+        std::env::remove_var("BF_TOOLS_SESSION_DIR");
+        std::env::remove_var("BF_TOOLS_LOG_DIR");
     }
 }

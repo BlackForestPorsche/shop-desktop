@@ -532,6 +532,13 @@ fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wr
         Some("CmdOrCtrl+Shift+R"),
     )?;
     let check_site = MenuItem::with_id(app, "check_site", "Check for site updates", true, None::<&str>)?;
+    let open_firefox = MenuItem::with_id(
+        app,
+        "open_firefox",
+        "Open in Firefox signed in",
+        true,
+        Some("CmdOrCtrl+Shift+F"),
+    )?;
     let lock_shop = MenuItem::with_id(
         app,
         "lock_shop",
@@ -556,6 +563,8 @@ fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wr
             &shop_home,
             &back,
             &forward,
+            &PredefinedMenuItem::separator(app)?,
+            &open_firefox,
             &PredefinedMenuItem::separator(app)?,
             &reload,
             &hard_reload,
@@ -666,14 +675,14 @@ fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wr
         true,
         None::<&str>,
     )?;
-    let open_firefox = MenuItem::with_id(
+    let open_firefox_help = MenuItem::with_id(
         app,
-        "open_firefox",
+        "open_firefox_help",
         "Open this page in Firefox signed in",
         true,
-        Some("CmdOrCtrl+Shift+F"),
+        None::<&str>,
     )?;
-    let help = Submenu::with_items(app, "Help", true, &[&open_firefox, &open_logs, &about])?;
+    let help = Submenu::with_items(app, "Help", true, &[&open_firefox_help, &open_logs, &about])?;
 
     Menu::with_items(app, &[&shop, &labels_menu, &settings, &edit, &view, &help])
 }
@@ -892,7 +901,7 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
             );
             ui_dialog::info(app, "About Black Forest Tools", detail);
         }
-        "open_firefox" => {
+        "open_firefox" | "open_firefox_help" => {
             let app2 = app.clone();
             tauri::async_runtime::spawn(async move {
                 if let Some(session) = read_session() {

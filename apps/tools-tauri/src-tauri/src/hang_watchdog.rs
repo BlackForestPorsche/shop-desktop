@@ -98,6 +98,10 @@ pub fn start(note: impl AsRef<str>) {
                     crumb,
                     format!("{}\n{}\n", now_unix(), hang_log_path().display()),
                 );
+                // Every ~60s mirror redacted logs into session_dir/logs-backup/.
+                if n % 12 == 0 {
+                    crash_log::backup_into_session_dir();
+                }
                 thread::sleep(Duration::from_secs(HEARTBEAT_SECS));
             }
         })
