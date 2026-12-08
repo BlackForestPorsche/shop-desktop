@@ -533,14 +533,11 @@ pub async fn start_desk_session_bridge(state: Arc<BridgeState>) -> anyhow::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{ensure_session_dir, write_session};
-    use parking_lot::Mutex;
-    use std::sync::OnceLock;
+    use crate::session::{ensure_session_dir, test_env_lock, write_session};
 
     /// Serialize bridge HTTP tests — they share on-disk session/latch via env override.
     fn test_lock() -> parking_lot::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(())).lock()
+        test_env_lock()
     }
 
     async fn boot_test_bridge() -> BridgeHandle {

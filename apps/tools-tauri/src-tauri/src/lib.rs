@@ -8,8 +8,10 @@ pub mod follow_pref;
 pub mod hang_watchdog;
 pub mod prefer_tauri;
 pub mod session_watch;
+pub mod single_instance;
 pub mod site_update;
 pub mod labels;
+pub mod labels_detect;
 pub mod labels_http;
 pub mod labels_native;
 pub mod labels_ro;
@@ -1127,31 +1129,29 @@ pub fn run() {
                 crash_log::warn(format!("tray unavailable: {err}"));
             }
 
-            let shop = shop_home_from_env();
-            // Soft single-instance latch — never blocks boot. Stale locks clear after 30m
-            // (was 2h); a second copy still opens so Electron fallback stays usable.
-            let instance_lock = session::session_dir().join("tauri-instance.lock");
-            let _ = std::fs::create_dir_all(session::session_dir());
-            if instance_lock.exists() {
-                if let Ok(meta) = std::fs::metadata(&instance_lock) {
-                    if let Ok(modified) = meta.modified() {
-                        if modified.elapsed().map(|d| d.as_secs() > 1800).unwrap_or(true) {
-                            let _ = std::fs::remove_file(&instance_lock);
-                        } else {
-                            hang_watchdog::mark(
-                                "tauri-instance.lock present — another copy may be running; continuing fail-soft",
-                            );
-                            crash_log::warn(
-                                "tauri-instance.lock present — continuing (fail-soft; Electron remains fallback)",
-                            );
+            // Electron requestSingleInstanceLock + second-instance deep-link.
+            let argv_shop = single_instance::shop_url_from_argv(std::env::args());
+            match single_instance::claim(argv_shop.as_deref()) {
+                single_instance::ClaimResult::Secondary => {
+                    crash_log::info(
+                        "another Tools Tauri copy owns the window — exiting (Electron second-instance parity)",
+                    );
+                    std::process::exit(0);
+                }
+                single_instance::ClaimResult::Primary => {
+                    let app_si = handle.clone();
+                    single_instance::spawn_listener(move |url| {
+                        if let Some(href) = &url {
+                            navigate_shop(&app_si, href);
                         }
-                    }
+                        if let Some(win) = app_si.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    });
                 }
             }
-            let _ = std::fs::write(
-                &instance_lock,
-                format!("{}\n", std::process::id()),
-            );
+            let shop = argv_shop.unwrap_or_else(shop_home_from_env);
 
             let _ = ensure_offline_page();
             let downloads_dir = session::session_dir().join("downloads");
@@ -1423,7 +1423,7 @@ pub fn run() {
                     }
                 }
                 if let tauri::WindowEvent::Destroyed = event {
-                    let _ = std::fs::remove_file(session::session_dir().join("tauri-instance.lock"));
+                    single_instance::clear();
                     crash_log::info("window destroyed — cleared tauri-instance.lock");
                 }
             });

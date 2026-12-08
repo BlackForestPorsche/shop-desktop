@@ -3,6 +3,7 @@
 //! Never changes the OS default printer.
 //! Cap’n Print UI: Electron `/api/printer` shape + Labels editor HTML on `/` (health on `/health`).
 
+use crate::labels_detect;
 use crate::labels_native::{cups_queue_name, send_pdf_silent};
 use crate::labels_ro;
 use bytes::Bytes;
@@ -50,27 +51,6 @@ const PAGE_KEYS: &[&str] = &[
     "w144h252",
     "w167h539",
     "w102h252.1",
-];
-
-/// FALLBACK_MEDIA from labels/shared/media.mjs — Print UI needs `sizes[]` with sku/dims.
-const FALLBACK_MEDIA: &[(&str, &str, &str, f64, f64, [f64; 4])] = &[
-    ("w79h252", "30252", "30252 Address", 79.0, 252.0, [4.32, 4.32, 76.08, 235.44]),
-    ("w79h252.1", "30320", "30320 Address", 79.0, 252.0, [4.32, 4.32, 76.08, 235.44]),
-    ("w54h144.1", "30330", "30330 Return Address", 54.0, 144.0, [4.08, 4.32, 51.12, 127.68]),
-    ("w102h252", "30321", "30321 Large Address", 102.0, 251.0, [4.32, 3.84, 98.4, 234.48]),
-    ("w154h286", "30323", "30323 Shipping", 154.0, 286.0, [4.32, 4.32, 150.24, 270.48]),
-    ("w167h288", "30256", "30256 Large Shipping", 167.0, 288.0, [4.08, 4.32, 163.68, 271.2]),
-    ("w57h248", "30327", "30327 File Folder", 57.0, 248.0, [0.0, 4.32, 53.52, 231.6]),
-    ("w72h72.1", "30332", "30332 1 in x 1 in", 72.0, 72.0, [4.08, 4.32, 69.12, 64.8]),
-    ("w162h90.1", "30334", "30334 2-1/4 in x 1-1/4 in", 162.0, 90.0, [2.88, 4.32, 159.12, 85.68]),
-    ("w72h154.1", "30336", "30336 1 in x 2-1/8 in", 72.0, 154.0, [4.08, 4.32, 69.12, 146.64]),
-    ("w154h198.1", "30324", "30324 Large", 154.0, 198.0, [2.88, 4.32, 150.24, 182.16]),
-    ("w167h288.2", "30857", "30857 Badge Label", 167.0, 288.0, [4.08, 4.32, 163.68, 271.2]),
-    ("w176h292", "30856", "30856 Badge Card", 176.0, 292.0, [0.0, 4.32, 161.28, 264.72]),
-    ("w71h144", "30373", "30373 Price Tag", 71.0, 144.0, [0.0, 85.44, 67.44, 139.68]),
-    ("w144h252", "30374", "30374 Appointment Card", 144.0, 252.0, [8.64, 4.32, 141.12, 225.12]),
-    ("w167h539", "99019", "99019 Large Lever Arch", 167.0, 539.0, [4.08, 4.32, 163.68, 522.72]),
-    ("w102h252.1", "99012", "99012 Large Address", 102.0, 252.0, [4.32, 4.32, 98.4, 234.96]),
 ];
 
 #[derive(Clone)]
@@ -218,26 +198,9 @@ fn bytes_response(
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::from(""))))
 }
 
-fn media_sizes() -> Vec<Value> {
-    FALLBACK_MEDIA
-        .iter()
-        .map(|(key, sku, name, width, height, imageable)| {
-            json!({
-                "key": key,
-                "sku": sku,
-                "name": name,
-                "widthPt": width,
-                "heightPt": height,
-                "imageable": imageable,
-            })
-        })
-        .collect()
-}
-
 /// Electron-parity printer JSON so Labels Print UI (`queue` / `sizes` / `queuePresent`) works.
 fn describe_printer() -> Value {
-    let sizes = media_sizes();
-    match cups_queue_name() {
+    let (queue_name, present, state, uri, queue_message) = match cups_queue_name() {
         Some(name) => {
             let listed = Command::new("lpstat")
                 .args(["-p", &name, "-l"])
@@ -268,61 +231,51 @@ fn describe_printer() -> Value {
                 "idle"
             };
             let message = if state == "idle" {
-                format!("{name} is ready. · Pick the loaded label size below — Print does not need a roll read.")
+                format!("{name} is ready.")
             } else if uri.is_empty() {
                 format!("{name} · {state}")
             } else {
                 format!("{name} · {uri}")
             };
-            json!({
-                // Electron Labels keys (labels/shared/detect.mjs) — Print button depends on these.
-                "queue": name,
-                "queuePresent": true,
-                "ppd": "",
-                "state": state,
-                "uri": uri,
-                "message": message,
-                "roll": Value::Null,
-                "rollProbe": "manual",
-                "usb": "",
-                "usbError": "",
-                "sizes": sizes,
-                // Early rust-native aliases (kept for soak/health scripts).
-                "present": true,
-                "name": name,
-                "engine": "rust-native",
-                "livePrintEnabled": live_print_enabled(),
-                "capabilities": { "shopPrintCors": true },
-                "mediaKeys": PAGE_KEYS,
-            })
+            (name, true, state.to_string(), uri, message)
         }
-        None => json!({
-            "queue": "LabelWriter550",
-            "queuePresent": false,
-            "ppd": "",
-            "state": "missing",
-            "uri": "",
-            "message": "No LabelWriter/DYMO CUPS queue is installed on this computer.",
-            "roll": Value::Null,
-            "rollProbe": "manual",
-            "usb": "",
-            "usbError": "",
-            "sizes": sizes,
-            "present": false,
-            "name": "LabelWriter550",
-            "engine": "rust-native",
-            "livePrintEnabled": live_print_enabled(),
-            "capabilities": { "shopPrintCors": true },
-            "mediaKeys": PAGE_KEYS,
-        }),
+        None => (
+            "LabelWriter550".to_string(),
+            false,
+            "missing".to_string(),
+            String::new(),
+            "No LabelWriter/DYMO CUPS queue is installed on this computer.".to_string(),
+        ),
+    };
+
+    let mut body = labels_detect::describe_media_and_roll(
+        &queue_name,
+        present,
+        &state,
+        &uri,
+        &queue_message,
+    );
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("present".into(), json!(present));
+        obj.insert("name".into(), json!(queue_name));
+        obj.insert("engine".into(), json!("rust-native"));
+        obj.insert("livePrintEnabled".into(), json!(live_print_enabled()));
+        obj.insert("capabilities".into(), json!({ "shopPrintCors": true }));
+        obj.insert("mediaKeys".into(), json!(PAGE_KEYS));
     }
+    body
 }
 
 fn labels_data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("LABELS_DATA_DIR") {
-        return PathBuf::from(dir);
+        let t = dir.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t);
+        }
     }
-    crate::session::session_dir().join("labels-data")
+    // Electron Windows: %LOCALAPPDATA%\blackforest-tools\labels
+    // Linux/mac: hop-safe shared dir under the same session root (not labels-data).
+    crate::session::session_dir().join("labels")
 }
 
 fn read_labels_docs() -> Value {
@@ -1001,8 +954,9 @@ mod tests {
 
     #[test]
     fn printer_sizes_match_electron_fallback_media() {
-        let sizes = media_sizes();
-        assert_eq!(sizes.len(), FALLBACK_MEDIA.len());
+        let (media, _) = labels_detect::load_media();
+        let sizes: Vec<_> = media.iter().map(|m| m.to_json()).collect();
+        assert_eq!(sizes.len(), labels_detect::FALLBACK_MEDIA.len());
         assert_eq!(sizes[0]["key"], "w79h252");
         assert_eq!(sizes[0]["sku"], "30252");
         assert!(sizes[0]["widthPt"].as_f64().unwrap() > 0.0);
@@ -1020,7 +974,23 @@ mod tests {
             .map(|a| !a.is_empty())
             .unwrap_or(false));
         assert!(body.get("rollProbe").is_some());
+        assert!(body.get("ppd").is_some());
+        assert!(body.get("usb").is_some());
+        assert!(body.get("usbError").is_some());
         assert_eq!(body["capabilities"]["shopPrintCors"], true);
+    }
+
+    #[test]
+    fn labels_data_dir_prefers_env_else_session_labels() {
+        let _guard = crate::session::test_env_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let custom = tmp.path().join("custom-labels");
+        std::env::set_var("LABELS_DATA_DIR", &custom);
+        assert_eq!(labels_data_dir(), custom);
+        std::env::remove_var("LABELS_DATA_DIR");
+        std::env::set_var("BF_TOOLS_SESSION_DIR", tmp.path());
+        assert_eq!(labels_data_dir(), tmp.path().join("labels"));
+        std::env::remove_var("BF_TOOLS_SESSION_DIR");
     }
 
     #[test]

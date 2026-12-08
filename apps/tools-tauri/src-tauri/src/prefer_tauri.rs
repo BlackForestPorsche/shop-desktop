@@ -62,6 +62,7 @@ mod tests {
 
     #[test]
     fn round_trip_marker() {
+        let _guard = crate::session::test_env_lock();
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("BF_TOOLS_SESSION_DIR", dir.path());
         std::env::remove_var("BF_PREFER_TAURI");

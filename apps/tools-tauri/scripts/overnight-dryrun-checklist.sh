@@ -57,7 +57,7 @@ if [ "${BF_SKIP_CARGO_TEST:-0}" = "1" ]; then
   echo "== cargo test --lib SKIPPED (BF_SKIP_CARGO_TEST=1) ==" >&2
 else
   echo "== cargo test --lib ==" >&2
-  (cd "$ROOT/apps/tools-tauri/src-tauri" && cargo test --lib) | tee "$OUT/cargo-test.out"
+  (cd "$ROOT/apps/tools-tauri/src-tauri" && cargo test --lib -- --test-threads=1) | tee "$OUT/cargo-test.out"
 fi
 
 cat >"$OUT/summary.json" <<EOF

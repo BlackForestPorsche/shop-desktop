@@ -160,6 +160,7 @@ mod tests {
 
     #[test]
     fn backup_into_session_dir_creates_mirror() {
+        let _guard = crate::session::test_env_lock();
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         let _ = fs::create_dir_all(&state);

@@ -149,6 +149,15 @@ pub fn shop_home_from_env() -> String {
         .unwrap_or_else(|_| format!("{SHOP_BASE}/"))
 }
 
+/// Serialize tests that mutate `BF_TOOLS_SESSION_DIR` / shared session paths.
+#[cfg(test)]
+pub fn test_env_lock() -> parking_lot::MutexGuard<'static, ()> {
+    use parking_lot::Mutex;
+    use std::sync::OnceLock;
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(())).lock()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -38,11 +38,21 @@
     return "";
   }
 
-  function looksLikeLock(url, method, body) {
+  // Electron src/lock-detect.js — must not match unlockShop / mint / exchange.
+  function looksLikeLockRequest(url, method, body) {
     if (String(method || "GET").toUpperCase() !== "POST") return false;
-    const u = String(url || "");
-    const b = String(body || "");
-    return /lockShop|\/api\/.*lock/i.test(u) || /"lock"|lockShop/i.test(b);
+    const hay = `${url || ""}\n${body == null ? "" : String(body)}`;
+    if (/unlockShop|widgetToken|widgetExpiresAt/i.test(hay)) return false;
+    if (/widget\/logout/i.test(hay)) return true;
+    if (/\/api\/widget\/session/i.test(hay)) return false;
+    if (
+      /\/_serverFn\/462df016712e9460dba3b3206037fe5482e55863b0e6af87f8c2b89dff89fc9a\b/i.test(
+        String(url || ""),
+      )
+    ) {
+      return true;
+    }
+    return /lockShop|clearGateSession/i.test(hay);
   }
 
   function nativeOriginOk() {
@@ -70,7 +80,7 @@
 
   function maybeUnlockCreds(url, method, body) {
     if (!isShopUrl(url)) return;
-    if (looksLikeLock(url, method, bodyText(body))) {
+    if (looksLikeLockRequest(url, method, bodyText(body))) {
       emit("shop_lock", {});
       return;
     }
@@ -87,11 +97,32 @@
       text.indexOf('"token"') !== -1 &&
       text.indexOf("expiresAt") !== -1 &&
       (text.indexOf("person") !== -1 || text.indexOf("role") !== -1);
+    // Electron preload: unlock-ok needs until/kind/mustChange (not bare ok+person).
     const hasUnlockOk =
       (text.indexOf('"ok":true') !== -1 || text.indexOf('"ok": true') !== -1) &&
-      text.indexOf("person") !== -1;
+      text.indexOf("person") !== -1 &&
+      (text.indexOf("until") !== -1 ||
+        text.indexOf("kind") !== -1 ||
+        text.indexOf("mustChange") !== -1);
     if (!hasWidget && !hasToken && !hasUnlockOk) return;
     emit("shop_unlock_json", { body: text.slice(0, 8192) });
+  }
+
+  function maybeReportLockResponse(url, method, text) {
+    if (String(method || "GET").toUpperCase() !== "POST" || !isShopUrl(url)) return;
+    if (looksLikeLockRequest(url, method, "")) {
+      emit("shop_lock", {});
+      return;
+    }
+    const bareOk =
+      typeof text === "string" &&
+      (/^\s*\{\s*"ok"\s*:\s*true\s*\}\s*$/.test(text) ||
+        /^\s*\{\s*"ok"\s*:\s*true\s*,\s*"result"\s*:\s*\{\s*"ok"\s*:\s*true\s*\}\s*\}\s*$/.test(
+          text,
+        ));
+    if (bareOk && /lockShop/i.test(String(url || ""))) {
+      emit("shop_lock", {});
+    }
   }
 
   const originalFetch = window.fetch.bind(window);
@@ -122,7 +153,7 @@
           .text()
           .then((text) => {
             try {
-              if (looksLikeLock(url, method, "")) emit("shop_lock", {});
+              maybeReportLockResponse(url, method, text);
             } catch (_) {}
             maybeUnlockJson(text);
           })
@@ -146,7 +177,7 @@
     } catch (_) {}
     this.addEventListener("load", function () {
       try {
-        if (looksLikeLock(this.__bfUrl, this.__bfMethod, "")) emit("shop_lock", {});
+        maybeReportLockResponse(this.__bfUrl, this.__bfMethod, this.responseText);
       } catch (_) {}
       try {
         maybeUnlockJson(this.responseText);
