@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Create RO **dry-run only** soak against Labels (:8081 default).
+# Create RO **dry-run only** soak against Labels (Electron-identical :8080 default).
 # NEVER sends paper. Forces BF_LABELS_DRY_RUN semantics via ?dryRun=1 + body dryRun.
-# Cap’n: product live print stays on; only agent soaks use this helper.
+# Cap’n: product live print stays on; only agent soaks use this helper. Dual-run: BF_LABELS_PORT=8081.
 set -euo pipefail
 
 PORT="${BF_LABELS_PORT:-8080}"

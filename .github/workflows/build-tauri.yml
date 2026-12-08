@@ -136,6 +136,32 @@ jobs:
           Copy-Item $nsis[0].FullName "dist-publish\Black.Forest.Tools-Tauri-Setup.exe"
           Get-ChildItem dist-publish
 
+      # Cap’n must-pass #6 — Authenticode when org secrets exist; otherwise unsigned demo (Electron posture).
+      - name: Authenticode sign Setup.exe (org cert)
+        working-directory: apps/tools-tauri
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE)) {
+            Write-Host "WINDOWS_CERTIFICATE secret absent — publishing unsigned demo (see SIGNING.md)."
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP "bf-tauri-codesign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          $exe = Resolve-Path "dist-publish\Black.Forest.Tools-Tauri-Setup.exe"
+          $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\signtool.exe$' } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) { throw "signtool.exe not found under Windows Kits" }
+          & $signtool sign /f $pfx /p $env:WINDOWS_CERTIFICATE_PASSWORD /tr http://timestamp.digicert.com /td sha256 /fd sha256 /d "Black Forest Tools (Tauri)" $exe
+          if ($LASTEXITCODE -ne 0) { throw "signtool failed ($LASTEXITCODE)" }
+          & $signtool verify /pa $exe
+          if ($LASTEXITCODE -ne 0) { throw "signtool verify failed ($LASTEXITCODE)" }
+          Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          Write-Host "Authenticode OK: $exe"
+
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:

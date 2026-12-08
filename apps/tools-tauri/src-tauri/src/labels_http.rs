@@ -649,9 +649,13 @@ async fn handle(
                 json!({ "error": err.to_string() }),
             ));
         }
-        if force_dry_run() {
+        if dry_run || force_dry_run() {
             let _ = std::fs::remove_file(&png_path);
-            crate::hang_watchdog::mark("api/print DRY_RUN forced by BF_LABELS_DRY_RUN");
+            crate::hang_watchdog::mark(if force_dry_run() {
+                "api/print DRY_RUN forced by BF_LABELS_DRY_RUN"
+            } else {
+                "api/print DRY_RUN via ?dryRun=1"
+            });
             return Ok(json_response(
                 StatusCode::OK,
                 &origin,
@@ -661,7 +665,7 @@ async fn handle(
                     "dryRun": true,
                     "engine": "rust-native",
                     "pageKey": page_key,
-                    "message": "Dry run only (BF_LABELS_DRY_RUN=1) — no label was sent to the printer."
+                    "message": "Dry run only — no label was sent to the printer."
                 }),
             ));
         }

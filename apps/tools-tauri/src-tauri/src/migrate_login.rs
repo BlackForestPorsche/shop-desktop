@@ -7,8 +7,10 @@
 //! Cookie import (this module):
 //! - Best-effort read of Electron `persist:shop` Chromium Cookies DB via `sqlite3`
 //!   when the plaintext `value` column is present (never logs cookie values).
-//! - Encrypted `encrypted_value` blobs (OS keychain) still **blocking** — require
-//!   unlock once or a signed helper; documented in parity.
+//! - Encrypted `encrypted_value`:
+//!   - Linux: libsecret / OSCrypt v10 (AES-128-CBC)
+//!   - Windows: Local State DPAPI key + OSCrypt v10 (AES-256-GCM)
+//!   - macOS Keychain: still open (unlock once / keep Electron)
 
 use crate::session::{read_session, session_dir, SHOP_BASE};
 use std::fs;
@@ -139,10 +141,6 @@ fn query_gate_cookie(db: &Path) -> Option<String> {
 }
 
 fn query_encrypted_gate_cookie(db: &Path) -> Option<String> {
-    // Linux Chromium/Electron OSCrypt only (v10). Windows DPAPI / macOS Keychain still open.
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
     let tmp = copy_cookie_db(db)?;
     let sql = "SELECT hex(encrypted_value) FROM cookies WHERE name='bf_shop_gate' AND host_key LIKE '%blackforestautomotive.com%' AND length(encrypted_value)>3 LIMIT 1;";
     let out = Command::new("sqlite3")
@@ -160,9 +158,43 @@ fn query_encrypted_gate_cookie(db: &Path) -> Option<String> {
         return None;
     }
     let bytes = hex::decode(hex).ok()?;
-    decrypt_chromium_cookie(&bytes)
+    #[cfg(target_os = "linux")]
+    {
+        return decrypt_chromium_cookie_linux(&bytes);
+    }
+    #[cfg(windows)]
+    {
+        let local_state = find_local_state_near_cookies(db)?;
+        return decrypt_chromium_cookie_windows(&bytes, &local_state);
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = bytes;
+        None
+    }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn find_local_state_near_cookies(cookie_db: &Path) -> Option<PathBuf> {
+    // Partitions/shop/Network/Cookies → climb to userData Local State
+    let mut cur = cookie_db.parent()?;
+    for _ in 0..6 {
+        let candidate = cur.join("Local State");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        cur = cur.parent()?;
+    }
+    for root in electron_userdata_candidates() {
+        let candidate = root.join("Local State");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
 fn secret_tool_passwords() -> Vec<String> {
     let mut out = Vec::new();
     // Common Chromium / Electron Safe Storage lookups (no values logged).
@@ -188,7 +220,8 @@ fn secret_tool_passwords() -> Vec<String> {
     out
 }
 
-fn decrypt_chromium_cookie(blob: &[u8]) -> Option<String> {
+#[cfg(target_os = "linux")]
+fn decrypt_chromium_cookie_linux(blob: &[u8]) -> Option<String> {
     // v10 || ciphertext (AES-128-CBC, key=PBKDF2(password,"saltysalt",1,16), IV=16 spaces)
     if blob.len() < 4 || &blob[0..3] != b"v10" {
         return None;
@@ -234,6 +267,82 @@ fn decrypt_chromium_cookie(blob: &[u8]) -> Option<String> {
     None
 }
 
+#[cfg(windows)]
+fn read_windows_os_crypt_key(local_state: &Path) -> Option<Vec<u8>> {
+    let text = fs::read_to_string(local_state).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let b64 = json
+        .pointer("/os_crypt/encrypted_key")
+        .and_then(|v| v.as_str())?;
+    let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).ok()?;
+    // Prefixed with ASCII "DPAPI"
+    if raw.len() < 6 || &raw[0..5] != b"DPAPI" {
+        return None;
+    }
+    let enc = &raw[5..];
+    unsafe {
+        use windows::Win32::Foundation::LocalFree;
+        use windows::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
+        let mut in_blob = CRYPT_INTEGER_BLOB {
+            cbData: enc.len() as u32,
+            pbData: enc.as_ptr() as *mut u8,
+        };
+        let mut out_blob = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
+        let ok = CryptUnprotectData(
+            &mut in_blob,
+            None,
+            None,
+            None,
+            None,
+            0,
+            &mut out_blob,
+        )
+        .is_ok();
+        if !ok || out_blob.pbData.is_null() || out_blob.cbData == 0 {
+            return None;
+        }
+        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let key = slice.to_vec();
+        let _ = LocalFree(windows::Win32::Foundation::HLOCAL(out_blob.pbData as _));
+        Some(key)
+    }
+}
+
+#[cfg(windows)]
+fn decrypt_chromium_cookie_windows(blob: &[u8], local_state: &Path) -> Option<String> {
+    // v10 || nonce(12) || ciphertext || tag(16) — AES-256-GCM with DPAPI-unwrapped key
+    if blob.len() < 3 + 12 + 16 + 1 || &blob[0..3] != b"v10" {
+        return None;
+    }
+    let key = read_windows_os_crypt_key(local_state)?;
+    if key.len() != 32 {
+        return None;
+    }
+    use aes_gcm::{
+        aead::{Aead, KeyInit},
+        Aes256Gcm, Nonce,
+    };
+    let nonce = Nonce::from_slice(&blob[3..15]);
+    let cipher_and_tag = &blob[15..];
+    let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
+    let plain = cipher.decrypt(nonce, cipher_and_tag).ok()?;
+    // Chromium may prefix 32-byte SHA256 hash before the cookie value.
+    let value = if plain.len() > 32 {
+        String::from_utf8_lossy(&plain[32..]).trim().to_string()
+    } else {
+        String::from_utf8_lossy(&plain).trim().to_string()
+    };
+    if value.len() >= 8 && !value.contains('\0') {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn pbkdf2_key_hex(password: &str) -> Option<String> {
     // Prefer openssl kdf; fall back to python (hashlib) when openssl is too old.
     let out = Command::new("openssl")
@@ -318,10 +427,10 @@ pub fn ensure_login_migration() -> (MigrationRecord, Option<String>) {
         notes: if had {
             "Shared widget-session.json present — boot exchange covers WebView gate.".into()
         } else if imported {
-            "Imported bf_shop_gate from Electron Cookies DB (plaintext or Linux OSCrypt).".into()
+            "Imported bf_shop_gate from Electron Cookies DB (plaintext, Linux OSCrypt, or Windows DPAPI).".into()
         } else if db_found {
             format!(
-                "Electron cookie DB found but gate import failed (encrypted blob / no libsecret key). Unlock once on {SHOP_BASE}/unlock or keep Electron; Windows DPAPI / macOS Keychain still open."
+                "Electron cookie DB found but gate import failed (encrypted blob / keyring). Unlock once on {SHOP_BASE}/unlock or keep Electron; macOS Keychain still open."
             )
         } else {
             "No shared session and no Electron cookie DB — unlock once in Tauri.".into()
@@ -346,5 +455,14 @@ mod tests {
     fn candidates_non_empty() {
         assert!(!electron_userdata_candidates().is_empty());
         assert!(!cookie_db_candidates().is_empty());
+    }
+
+    #[test]
+    fn local_state_climb_from_partition_cookies() {
+        let fake = PathBuf::from(
+            "/tmp/blackforest-tools/Partitions/shop/Network/Cookies",
+        );
+        // No real file — climb helper still returns None without panic.
+        assert!(find_local_state_near_cookies(&fake).is_none());
     }
 }

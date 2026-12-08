@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Prove-the-win harness: RSS + cold-ish startup for Tauri tools-services vs Electron bridge path.
+# Default = Electron-identical solo ports (:8788 / :8080). Dual-run: BF_SIDE_BY_SIDE=1.
 # Run on a desk (A8). Does not print secrets. Writes JSON under /tmp or $BF_BENCH_OUT.
+# Paste results into BENCHES.md / Cap’n parity before cutover.
 
 set -euo pipefail
 
@@ -33,7 +35,7 @@ bench_one() {
   pid=$!
   # Wait until health answers or 15s
   for _ in $(seq 1 75); do
-    if curl -fsS "http://127.0.0.1:${BF_DESK_BRIDGE_PORT:-8789}/health" >/dev/null 2>&1; then
+    if curl -fsS "http://127.0.0.1:${BF_DESK_BRIDGE_PORT}/health" >/dev/null 2>&1; then
       break
     fi
     sleep 0.2
@@ -48,12 +50,20 @@ bench_one() {
 echo "Building release tools-services (if needed)…" >&2
 (cd "$ROOT/apps/tools-tauri" && cargo build --release --bin tools-services --manifest-path src-tauri/Cargo.toml) >&2
 
-export BLACKFOREST_TAURI_CUTOVER=0
-export BF_SIDE_BY_SIDE=1
-export BF_DESK_BRIDGE_PORT="${BF_DESK_BRIDGE_PORT:-8789}"
-export BF_LABELS_PORT="${BF_LABELS_PORT:-8081}"
+# Solo / cutover = Electron ports unless dual-run forced.
+if [[ "${BF_SIDE_BY_SIDE:-0}" == "1" ]]; then
+  export BLACKFOREST_TAURI_CUTOVER="${BLACKFOREST_TAURI_CUTOVER:-0}"
+  export BF_DESK_BRIDGE_PORT="${BF_DESK_BRIDGE_PORT:-8789}"
+  export BF_LABELS_PORT="${BF_LABELS_PORT:-8081}"
+else
+  export BLACKFOREST_TAURI_CUTOVER="${BLACKFOREST_TAURI_CUTOVER:-1}"
+  export BF_SIDE_BY_SIDE=0
+  export BF_DESK_BRIDGE_PORT="${BF_DESK_BRIDGE_PORT:-8788}"
+  export BF_LABELS_PORT="${BF_LABELS_PORT:-8080}"
+fi
 export BF_TOOLS_ROOT="$ROOT"
 export BF_LABELS_NATIVE="${BF_LABELS_NATIVE:-1}"
+export BF_LABELS_DRY_RUN="${BF_LABELS_DRY_RUN:-1}"
 
 results="["
 first=1
@@ -72,7 +82,9 @@ cat >"$OUT" <<EOF
   "at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "host": "$(hostname)",
   "bridgePort": ${BF_DESK_BRIDGE_PORT},
-  "note": "Compare Electron separately with npm start + rss of Main; paste both into parity doc before cutover.",
+  "labelsPort": ${BF_LABELS_PORT},
+  "sideBySide": ${BF_SIDE_BY_SIDE:-0},
+  "note": "Compare Electron separately (Main VmRSS + cold /health). Paste into apps/tools-tauri/BENCHES.md before cutover.",
   "samples": $results
 }
 EOF

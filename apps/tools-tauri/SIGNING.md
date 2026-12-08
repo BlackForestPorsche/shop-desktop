@@ -11,14 +11,25 @@ Cap’n must-pass #6. **Do not claim cutover-ready until shop PCs get signed bui
 | Linux asset | `Black.Forest.Tools-Tauri.AppImage` |
 | Hop today | Electron Settings downloads those URLs when public (no Tauri updater plugin required for hop) |
 
-## Windows code-sign
+## Windows Authenticode path (wired)
 
-1. Obtain Authenticode cert (org EV preferred for fewer SmartScreen blocks).
-2. CI secrets (names only — never paste values in chat):
-   - `WINDOWS_CERTIFICATE` (base64 PFX) or Azure Trusted Signing creds
-   - `WINDOWS_CERTIFICATE_PASSWORD`
-3. Wire `tauri.conf.json` → `bundle.windows.certificateThumbprint` / CI `signtool` after NSIS build.
-4. Smoke: fresh shop PC install must not show unknown-publisher scare.
+CI: `.github/workflows/build-tauri.yml` → job `tauri-windows` step **Authenticode sign Setup.exe (org cert)**.
+
+| Condition | Behavior |
+| --- | --- |
+| `WINDOWS_CERTIFICATE` secret **absent** | Skip sign; publish **unsigned** demo (same posture as Electron CI today). Log says secret absent. |
+| Secret **present** | Decode base64 PFX → `signtool sign` + DigiCert timestamp → `signtool verify /pa` on staged Setup.exe before upload. |
+
+Org secrets (names only — never paste values in chat):
+
+- `WINDOWS_CERTIFICATE` — base64 PFX (EV preferred for fewer SmartScreen blocks)
+- `WINDOWS_CERTIFICATE_PASSWORD`
+
+Optional later: Azure Trusted Signing instead of PFX; keep the same staged filename.
+
+Smoke after first signed publish: fresh shop PC install must not show unknown-publisher scare.
+
+`tauri.conf.json` `bundle.windows.certificateThumbprint` is optional when CI signs post-build with `signtool` (preferred here so unsigned demo still builds without the cert).
 
 ## Tauri updater plugin (next)
 
@@ -36,7 +47,7 @@ Scaffold when secrets exist:
 ```
 
 - Generate keypair offline; store private key in CI secret `TAURI_SIGNING_PRIVATE_KEY`.
-- Publish `tauri-update.json` beside `tauri-demo` assets each Build Tauri run.
+- Publish `tauri-update.json` beside `tauri-demo` assets each Build Tauri run (already staged unsigned).
 - Rollback: keep previous asset on tag; prefer marker delete returns desks to Electron.
 
 ## Linux
@@ -47,8 +58,9 @@ AppImage is unsigned-by-default; optional GPG detach-sig for desks that verify. 
 
 | Piece | Status |
 | --- | --- |
-| Public `tauri-demo` URLs | blocking on CI publish |
+| Public `tauri-demo` URLs | CI publish on branch push |
 | Electron → Tauri hop download | done (code) |
-| Authenticode | **blocking** (needs org cert in CI) |
-| Tauri updater plugin + pubkey | **plan** (scaffold here; enable after keys) |
+| Authenticode CI path | **done** (skips until org cert secrets) |
+| Org EV/OV cert in GitHub secrets | **blocking** (Cap’n / ops) |
+| Tauri updater plugin + pubkey | **plan** (scaffold; enable after keys) |
 | Rollback via prefer-marker | done |
