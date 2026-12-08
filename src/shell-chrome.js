@@ -856,7 +856,10 @@ function mountShellChrome(options = {}) {
     if (!appActive && !overlay.classList.contains("on")) return;
     if (mode !== "ambient") return;
     const idleMs = now() - lastActivity;
-    const target = shipsForIdleMs(idleMs, { intervalMs: idleIntervalMs, maxShips });
+    const target = shipsForIdleMs(idleMs, {
+      intervalMs: idleIntervalMs,
+      maxShips: effectiveMaxShips(),
+    });
     if (target <= fleet.length) return;
 
     // Same recovery path as Settings → Launch pirate: a prior draw fault must not
@@ -901,7 +904,42 @@ function mountShellChrome(options = {}) {
 
   // Ambient screensaver does not need 60fps; capping cuts GPU/compositor load on
   // Windows (large translucent canvas over the shop page) and reduces flicker.
-  const AMBIENT_FRAME_MS = 1000 / 30;
+  // Soft/Hard mem pressure (Tauri mem-gate / Cap’n Soft) drops further so the
+  // shop stays playable under swap without killing Launch pirate.
+  let memPressure = "ok"; // ok | soft | hard
+
+  function ambientFrameMs() {
+    if (memPressure === "hard") return 1000 / 8;
+    if (memPressure === "soft") return 1000 / 15;
+    return 1000 / 30;
+  }
+
+  function playFrameMs() {
+    // Soft/Hard: cap combat so WebKit/GTK keep pace; Ok stays uncapped (~display).
+    if (memPressure === "hard") return 1000 / 24;
+    if (memPressure === "soft") return 1000 / 30;
+    return 0;
+  }
+
+  function effectiveMaxShips() {
+    if (memPressure === "hard") return Math.min(maxShips, 2);
+    if (memPressure === "soft") return Math.min(maxShips, 4);
+    return maxShips;
+  }
+
+  function setMemPressure(level) {
+    const raw = String(level || "ok").toLowerCase();
+    const next =
+      raw === "hard" ? "hard" : raw === "soft" || raw === "warn" ? "soft" : "ok";
+    if (next === memPressure) return memPressure;
+    memPressure = next;
+    reportStatus("mem-pressure", memPressure);
+    // Soft/Hard: trim ambient fleet toward the new cap (combat fleet untouched).
+    if (mode === "ambient" && fleet.length > effectiveMaxShips()) {
+      fleet = fleet.slice(0, effectiveMaxShips());
+    }
+    return memPressure;
+  }
 
   function startLoop() {
     if (raf || disposed || !fleet.length || failed) return;
@@ -918,7 +956,8 @@ function mountShellChrome(options = {}) {
         return;
       }
       const t = typeof ts === "number" ? ts : now();
-      if (mode === "ambient" && lastFrame && t - lastFrame < AMBIENT_FRAME_MS) {
+      const budget = mode === "ambient" ? ambientFrameMs() : playFrameMs();
+      if (budget && lastFrame && t - lastFrame < budget) {
         raf = requestAnimationFrame(frame);
         return;
       }
@@ -3009,6 +3048,7 @@ function mountShellChrome(options = {}) {
   return {
     launchGame,
     setIdleEnabled,
+    setMemPressure,
     isOverlayVisible,
     refreshLayout,
     /** Clear a clipped/invisible overlay so a shell-level fallback can take over. */
@@ -3073,6 +3113,10 @@ function mountShellChrome(options = {}) {
       takeCommand,
       launchGame,
       setIdleEnabled,
+      setMemPressure,
+      get memPressure() {
+        return memPressure;
+      },
       get idleEnabled() {
         return idleEnabled;
       },

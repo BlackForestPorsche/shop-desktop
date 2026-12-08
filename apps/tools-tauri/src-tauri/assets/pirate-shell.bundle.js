@@ -3978,7 +3978,10 @@
           if (!appActive && !overlay.classList.contains("on")) return;
           if (mode !== "ambient") return;
           const idleMs = now() - lastActivity;
-          const target = shipsForIdleMs(idleMs, { intervalMs: idleIntervalMs, maxShips });
+          const target = shipsForIdleMs(idleMs, {
+            intervalMs: idleIntervalMs,
+            maxShips: effectiveMaxShips()
+          });
           if (target <= fleet.length) return;
           if (failed) {
             ctx = null;
@@ -4014,7 +4017,33 @@
           }
           lastFrame = 0;
         }
-        const AMBIENT_FRAME_MS = 1e3 / 30;
+        let memPressure = "ok";
+        function ambientFrameMs() {
+          if (memPressure === "hard") return 1e3 / 8;
+          if (memPressure === "soft") return 1e3 / 15;
+          return 1e3 / 30;
+        }
+        function playFrameMs() {
+          if (memPressure === "hard") return 1e3 / 24;
+          if (memPressure === "soft") return 1e3 / 30;
+          return 0;
+        }
+        function effectiveMaxShips() {
+          if (memPressure === "hard") return Math.min(maxShips, 2);
+          if (memPressure === "soft") return Math.min(maxShips, 4);
+          return maxShips;
+        }
+        function setMemPressure(level) {
+          const raw = String(level || "ok").toLowerCase();
+          const next = raw === "hard" ? "hard" : raw === "soft" || raw === "warn" ? "soft" : "ok";
+          if (next === memPressure) return memPressure;
+          memPressure = next;
+          reportStatus("mem-pressure", memPressure);
+          if (mode === "ambient" && fleet.length > effectiveMaxShips()) {
+            fleet = fleet.slice(0, effectiveMaxShips());
+          }
+          return memPressure;
+        }
         function startLoop() {
           if (raf || disposed || !fleet.length || failed) return;
           if (!ensureCtx()) return;
@@ -4029,7 +4058,8 @@
               return;
             }
             const t = typeof ts === "number" ? ts : now();
-            if (mode === "ambient" && lastFrame && t - lastFrame < AMBIENT_FRAME_MS) {
+            const budget = mode === "ambient" ? ambientFrameMs() : playFrameMs();
+            if (budget && lastFrame && t - lastFrame < budget) {
               raf = requestAnimationFrame(frame);
               return;
             }
@@ -5627,6 +5657,7 @@
         return {
           launchGame,
           setIdleEnabled,
+          setMemPressure,
           isOverlayVisible,
           refreshLayout,
           /** Clear a clipped/invisible overlay so a shell-level fallback can take over. */
@@ -5691,6 +5722,10 @@
             takeCommand,
             launchGame,
             setIdleEnabled,
+            setMemPressure,
+            get memPressure() {
+              return memPressure;
+            },
             get idleEnabled() {
               return idleEnabled;
             },
@@ -5798,6 +5833,22 @@
           } catch (_) {
           }
         });
+        listen("shell://mem-pressure", (payload) => {
+          try {
+            if (chrome && typeof chrome.setMemPressure === "function") {
+              chrome.setMemPressure(payload && payload.level);
+            }
+          } catch (_) {
+          }
+        });
+        try {
+          emit("mem_pressure_get").then((snap) => {
+            if (chrome && typeof chrome.setMemPressure === "function" && snap && snap.level) {
+              chrome.setMemPressure(snap.level);
+            }
+          });
+        } catch (_) {
+        }
       }
       if (document.readyState === "loading") {
         document.addEventListener("DOMContentLoaded", () => {

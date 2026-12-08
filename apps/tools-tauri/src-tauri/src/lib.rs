@@ -344,6 +344,11 @@ fn pirate_idle_pref_get() -> serde_json::Value {
 }
 
 #[tauri::command]
+fn mem_pressure_get() -> serde_json::Value {
+    mem_gate::pirate_payload(&mem_gate::snapshot())
+}
+
+#[tauri::command]
 fn pirate_idle_pref_set(app: AppHandle, enabled: bool) {
     write_pirate_idle_enabled(enabled);
     let _ = app.emit("shell://pirate-idle-pref", serde_json::json!({ "enabled": enabled }));
@@ -938,6 +943,26 @@ pub fn run() {
             hang_watchdog::mark("webview main built");
             let _ = ensure_offline_page();
 
+            // Soft throttle pulse — Cap’n Soft/Hard → pirate FPS/fleet caps (even before inject).
+            {
+                let pulse_app = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        let snap = mem_gate::snapshot();
+                        let _ = pulse_app.emit("shell://mem-pressure", mem_gate::pirate_payload(&snap));
+                        if matches!(snap.pressure, mem_gate::Pressure::Hard | mem_gate::Pressure::Warn)
+                        {
+                            hang_watchdog::mark(format!(
+                                "mem-pressure pulse level={} {}",
+                                mem_gate::pirate_level(snap.pressure),
+                                snap.summary()
+                            ));
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    }
+                });
+            }
+
             // Defer pirate bundle until after first paint — always-on init script froze logan-a8.
             // Skip under hard memory/swap pressure (prefer Electron).
             {
@@ -1053,6 +1078,7 @@ pub fn run() {
             labels_status,
             pirate_idle_pref_get,
             pirate_idle_pref_set,
+            mem_pressure_get,
             tools_revision,
             shell_renderer_error,
             shell_pirate_status,

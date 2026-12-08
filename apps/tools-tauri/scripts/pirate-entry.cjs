@@ -81,6 +81,23 @@ async function bootPirate() {
       }
     } catch (_) {}
   });
+
+  // Cap’n Soft / Hard mem pressure → FPS + ambient fleet throttle (same chrome as Electron).
+  listen("shell://mem-pressure", (payload) => {
+    try {
+      if (chrome && typeof chrome.setMemPressure === "function") {
+        chrome.setMemPressure(payload && payload.level);
+      }
+    } catch (_) {}
+  });
+
+  try {
+    emit("mem_pressure_get").then((snap) => {
+      if (chrome && typeof chrome.setMemPressure === "function" && snap && snap.level) {
+        chrome.setMemPressure(snap.level);
+      }
+    });
+  } catch (_) {}
 }
 
 if (document.readyState === "loading") {

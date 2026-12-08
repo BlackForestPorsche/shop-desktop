@@ -110,6 +110,27 @@ pub fn should_skip_pirate(snap: &MemSnapshot) -> bool {
     matches!(snap.pressure, Pressure::Hard) && !ignore_gate()
 }
 
+/// Cap’n Soft language for pirate throttle events (`warn` gate → `soft`).
+pub fn pirate_level(pressure: Pressure) -> &'static str {
+    match pressure {
+        Pressure::Ok => "ok",
+        Pressure::Warn => "soft",
+        Pressure::Hard => "hard",
+    }
+}
+
+pub fn pirate_payload(snap: &MemSnapshot) -> serde_json::Value {
+    serde_json::json!({
+        "level": pirate_level(snap.pressure),
+        "pressure": match snap.pressure {
+            Pressure::Ok => "ok",
+            Pressure::Warn => "warn",
+            Pressure::Hard => "hard",
+        },
+        "summary": snap.summary(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,5 +151,12 @@ mod tests {
         assert_eq!(t, 14_400_000);
         assert_eq!(st, 23_000_000);
         assert_eq!(sf, 12_000_000);
+    }
+
+    #[test]
+    fn pirate_level_maps_warn_to_soft() {
+        assert_eq!(pirate_level(Pressure::Ok), "ok");
+        assert_eq!(pirate_level(Pressure::Warn), "soft");
+        assert_eq!(pirate_level(Pressure::Hard), "hard");
     }
 }

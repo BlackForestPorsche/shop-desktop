@@ -47,6 +47,17 @@ test("idle overlay sails, sinks, and respawns toward the idle target", () => {
   assert.match(source, /syncFleet\(\)/);
 });
 
+test("Soft mem pressure throttles ambient FPS and fleet cap", () => {
+  const source = fs.readFileSync(path.join(__dirname, "..", "src", "shell-chrome.js"), "utf8");
+  assert.match(source, /function setMemPressure/);
+  assert.match(source, /function ambientFrameMs/);
+  assert.match(source, /function playFrameMs/);
+  assert.match(source, /function effectiveMaxShips/);
+  assert.match(source, /memPressure === "soft"/);
+  assert.match(source, /1000 \/ 15/);
+  assert.match(source, /raw === "soft" \|\| raw === "warn"/);
+});
+
 test("preload wires BF_IDLE_MS into mountShellChrome", () => {
   const source = fs.readFileSync(path.join(__dirname, "..", "src", "preload.js"), "utf8");
   assert.match(source, /resolveIdleIntervalMs/);
@@ -82,8 +93,10 @@ function HINT_FROM(source, name) {
 
 test("idle overlay caps ambient FPS and promotes its compositor layer", () => {
   const source = fs.readFileSync(path.join(__dirname, "..", "src", "shell-chrome.js"), "utf8");
-  assert.match(source, /AMBIENT_FRAME_MS = 1000 \/ 30/);
-  assert.match(source, /mode === "ambient" && lastFrame && t - lastFrame < AMBIENT_FRAME_MS/);
+  assert.match(source, /function ambientFrameMs\(\)/);
+  assert.match(source, /return 1000 \/ 30/);
+  assert.match(source, /const budget = mode === "ambient" \? ambientFrameMs\(\) : playFrameMs\(\)/);
+  assert.match(source, /budget && lastFrame && t - lastFrame < budget/);
   assert.match(source, /transform: translateZ\(0\)/);
   assert.match(source, /backface-visibility: hidden/);
 });
