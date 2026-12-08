@@ -61,6 +61,20 @@ desk_ext="$(curl -fsS "${BASE}/api/desk-extension" -H "Host: 127.0.0.1:${PORT}" 
 echo "$desk_ext" | grep -q '"ok"[[:space:]]*:[[:space:]]*true' || fail "desk-extension not ok: $desk_ext"
 echo "$desk_ext" | grep -q 'updateEndpoint' || fail "desk-extension missing updateEndpoint: $desk_ext"
 
+# Real QR matrix (not all-zero stub).
+qr="$(curl -fsS "${BASE}/api/qr?text=BF" -H "Origin: https://shop.blackforestautomotive.com" || true)"
+echo "$qr" | grep -q '"size"' || fail "qr missing size: $qr"
+echo "$qr" | grep -q '"cells"' || fail "qr missing cells: $qr"
+# At least one dark module (JSON array of 0/1 — not the stub all-zeros).
+python3 - <<'PY' "$qr" || fail "qr cells look empty: $qr"
+import json, sys
+raw = sys.argv[1]
+data = json.loads(raw)
+cells = data.get("cells") or []
+assert any(int(c) == 1 for c in cells), cells[:20]
+assert int(data.get("size") or 0) >= 21
+PY
+
 cat >"$OUT" <<EOF
 {
   "at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
@@ -68,7 +82,7 @@ cat >"$OUT" <<EOF
   "base": "$BASE",
   "livePrint": false,
   "proof": "pass",
-  "checks": ["health", "printer-electron-keys", "print-ro-dryRun", "print-ro-doc", "print-dryRun", "editor-html", "desk-extension"],
+  "checks": ["health", "printer-electron-keys", "print-ro-dryRun", "print-ro-doc", "print-dryRun", "editor-html", "desk-extension", "qr"],
   "note": "No paper. Cap’n live print remains default when BF_LABELS_DRY_RUN unset."
 }
 EOF

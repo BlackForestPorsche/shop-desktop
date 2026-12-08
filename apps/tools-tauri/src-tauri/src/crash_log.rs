@@ -161,9 +161,13 @@ mod tests {
     #[test]
     fn backup_into_session_dir_creates_mirror() {
         let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let _ = fs::create_dir_all(&state);
         std::env::set_var("BF_TOOLS_SESSION_DIR", dir.path());
-        std::env::set_var("BF_TOOLS_LOG_DIR", dir.path().join("state"));
-        info("backup probe line");
+        std::env::set_var("BF_TOOLS_LOG_DIR", &state);
+        // Write the live log directly so concurrent env races cannot skip create.
+        let live = state.join(LOG_NAME);
+        fs::write(&live, "backup probe line\n").unwrap();
         backup_into_session_dir();
         let mirrored = dir.path().join("logs-backup").join(LOG_NAME);
         assert!(mirrored.is_file(), "expected {}", mirrored.display());

@@ -1,10 +1,20 @@
 //! Pages that may call native print/file/session IPC from the live shop WebView.
 //! Desk browser extensions talk to loopback HTTP (:8788 / Labels) — not these invokes.
+//! Navigation classify matches Electron `policy.js`.
 
 use crate::session::SHOP_BASE;
 use url::Url;
 
 const EXTRA_ENV: &str = "BF_NATIVE_ORIGIN_ALLOWLIST";
+const SHOP_HOST: &str = "shop.blackforestautomotive.com";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UrlKind {
+    Shop,
+    Auth,
+    External,
+    Ignore,
+}
 
 /// Origins allowed to invoke sensitive Tauri commands (lock/unlock/print/file).
 pub fn allowed_origins() -> Vec<String> {
@@ -53,27 +63,72 @@ pub fn shop_origin_allowed(page_url: &str) -> bool {
     })
 }
 
-/// Navigation targets the shell will load in the main WebView (shop + offline + about).
-pub fn navigation_allowed(page_url: &str) -> bool {
-    if page_url.is_empty() {
-        return false;
-    }
-    if page_url.starts_with("about:") || page_url.starts_with("data:text/html") {
+fn is_auth_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    if host == "accounts.youtube.com" {
         return true;
     }
-    // Bundled offline page (file://…/offline.html or tauri asset).
-    if page_url.contains("offline.html")
-        && (page_url.starts_with("file:")
-            || page_url.starts_with("tauri:")
-            || page_url.starts_with("asset:")
-            || page_url.starts_with("http://tauri.localhost")
-            || page_url.starts_with("https://tauri.localhost"))
+    if host == "google.com" || host.ends_with(".google.com") {
+        return true;
+    }
+    if host == "googleapis.com" || host.ends_with(".googleapis.com") {
+        return true;
+    }
+    if host == "gstatic.com" || host.ends_with(".gstatic.com") {
+        return true;
+    }
+    if host == "googleusercontent.com" || host.ends_with(".googleusercontent.com") {
+        return true;
+    }
+    false
+}
+
+/// Electron `classifyUrl` — shop stays in WebView; auth allowed; external opens OS.
+pub fn classify_url(raw: &str) -> (UrlKind, Option<String>) {
+    if raw.is_empty() || raw == "about:blank" {
+        return (UrlKind::Ignore, None);
+    }
+    if raw.starts_with("about:") || raw.starts_with("data:text/html") {
+        return (UrlKind::Ignore, None);
+    }
+    if raw.contains("offline.html")
+        && (raw.starts_with("file:")
+            || raw.starts_with("tauri:")
+            || raw.starts_with("asset:")
+            || raw.starts_with("http://tauri.localhost")
+            || raw.starts_with("https://tauri.localhost"))
     {
-        return true;
+        return (UrlKind::Shop, Some(raw.to_string()));
     }
-    shop_origin_allowed(page_url)
-        || page_url.starts_with("https://shop.blackforestautomotive.com/")
-        || page_url == "https://shop.blackforestautomotive.com"
+    let Ok(mut url) = Url::parse(raw) else {
+        return (UrlKind::Ignore, None);
+    };
+    let scheme = url.scheme();
+    if scheme == "mailto" || scheme == "tel" {
+        return (UrlKind::External, Some(url.to_string()));
+    }
+    if scheme != "http" && scheme != "https" {
+        return (UrlKind::Ignore, None);
+    }
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    if host == SHOP_HOST {
+        if scheme == "http" {
+            let _ = url.set_scheme("https");
+        }
+        return (UrlKind::Shop, Some(url.to_string()));
+    }
+    if is_auth_host(&host) {
+        return (UrlKind::Auth, Some(url.to_string()));
+    }
+    (UrlKind::External, Some(url.to_string()))
+}
+
+/// Navigation targets the shell will load in the main WebView (shop + auth + offline).
+pub fn navigation_allowed(page_url: &str) -> bool {
+    match classify_url(page_url).0 {
+        UrlKind::Shop | UrlKind::Auth | UrlKind::Ignore => true,
+        UrlKind::External => false,
+    }
 }
 
 #[cfg(test)]
@@ -90,5 +145,21 @@ mod tests {
         ));
         assert!(!shop_origin_allowed("https://evil.example/phish"));
         assert!(!navigation_allowed("https://evil.example/phish"));
+    }
+
+    #[test]
+    fn classify_matrix() {
+        assert_eq!(
+            classify_url("https://shop.blackforestautomotive.com/job").0,
+            UrlKind::Shop
+        );
+        assert_eq!(
+            classify_url("https://accounts.google.com/o/oauth").0,
+            UrlKind::Auth
+        );
+        assert_eq!(classify_url("mailto:parts@example.com").0, UrlKind::External);
+        assert_eq!(classify_url("https://example.com/x").0, UrlKind::External);
+        assert!(navigation_allowed("https://accounts.google.com/"));
+        assert!(!navigation_allowed("https://example.com/x"));
     }
 }

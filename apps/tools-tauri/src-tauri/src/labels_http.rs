@@ -348,7 +348,72 @@ fn write_labels_docs(body: &Value) -> Result<(), String> {
         .unwrap_or("")
         .to_string();
     let out = json!({ "docs": docs, "activeId": active });
-    std::fs::write(dir.join("labels.json"), out.to_string()).map_err(|e| e.to_string())
+    let final_path = dir.join("labels.json");
+    let tmp = dir.join(format!(
+        "labels.{}.tmp",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, format!("{out}\n")).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &final_path).map_err(|e| e.to_string())
+}
+
+fn qr_matrix(text: &str) -> Value {
+    use qrcode::{Color, EcLevel, QrCode};
+    let raw = text.chars().take(80).collect::<String>();
+    let payload = if raw.trim().is_empty() {
+        " ".to_string()
+    } else {
+        raw
+    };
+    match QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::M) {
+        Ok(code) => {
+            let width = code.width();
+            let mut cells = Vec::with_capacity(width * width);
+            for y in 0..width {
+                for x in 0..width {
+                    cells.push(if code[(x, y)] == Color::Dark { 1 } else { 0 });
+                }
+            }
+            json!({ "size": width, "cells": cells })
+        }
+        Err(_) => json!({ "size": 21, "cells": vec![0; 21 * 21], "error": "qr_encode_failed" }),
+    }
+}
+
+fn urlencoding_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let h = |c: u8| -> Option<u8> {
+                    match c {
+                        b'0'..=b'9' => Some(c - b'0'),
+                        b'a'..=b'f' => Some(c - b'a' + 10),
+                        b'A'..=b'F' => Some(c - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                if let (Some(a), Some(b)) = (h(bytes[i + 1]), h(bytes[i + 2])) {
+                    out.push((a << 4) | b);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn png_to_pdf(png_path: &Path, pdf_path: &Path) -> Result<(), String> {
@@ -518,13 +583,21 @@ async fn handle(
         return Ok(json_response(status, &origin, result));
     }
 
-    // Minimal QR stub — text/barcode Print does not need this; QR blocks no-op gracefully.
     if method == Method::GET && path == "/api/qr" {
-        return Ok(json_response(
-            StatusCode::OK,
-            &origin,
-            json!({ "size": 21, "cells": vec![0; 21 * 21] }),
-        ));
+        let text = query
+            .split('&')
+            .find_map(|pair| {
+                let mut it = pair.splitn(2, '=');
+                let k = it.next().unwrap_or("");
+                let v = it.next().unwrap_or("");
+                if k == "text" {
+                    Some(urlencoding_decode(v))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| " ".into());
+        return Ok(json_response(StatusCode::OK, &origin, qr_matrix(&text)));
     }
 
     if method == Method::GET && path == "/api/labels" {
@@ -904,6 +977,14 @@ mod tests {
     fn page_key_whitelist() {
         assert_eq!(safe_page_key("w79h252").as_deref(), Some("w79h252"));
         assert!(safe_page_key("Letter").is_none());
+    }
+
+    #[test]
+    fn qr_matrix_has_dark_modules() {
+        let v = qr_matrix("BF");
+        assert!(v["size"].as_u64().unwrap() >= 21);
+        let cells = v["cells"].as_array().unwrap();
+        assert!(cells.iter().any(|c| c.as_u64() == Some(1)));
     }
 
     #[test]

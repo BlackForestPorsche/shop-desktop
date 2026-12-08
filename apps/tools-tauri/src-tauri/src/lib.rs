@@ -6,6 +6,9 @@ pub mod desk_ext;
 pub mod download_pref;
 pub mod follow_pref;
 pub mod hang_watchdog;
+pub mod prefer_tauri;
+pub mod session_watch;
+pub mod site_update;
 pub mod labels;
 pub mod labels_http;
 pub mod labels_native;
@@ -43,6 +46,12 @@ use tauri::{
     AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+fn webview_url_safe(app: &AppHandle) -> String {
+    app.get_webview_window("main")
+        .map(|w| webview_url(&w))
+        .unwrap_or_default()
+}
 
 fn webview_url(win: &WebviewWindow) -> String {
     win.url()
@@ -205,6 +214,14 @@ async fn inject_gate_cookie(app: &AppHandle, gate_token: &str) -> Result<(), Str
         window.eval(&script).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+fn clear_shop_gate_cookies(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.eval(
+            r#"(function(){try{document.cookie="bf_shop_gate=; path=/; Max-Age=0; Secure; SameSite=None";}catch(e){}})();"#,
+        );
+    }
 }
 
 async fn exchange_and_inject(app: AppHandle, token: String) {
@@ -616,6 +633,21 @@ fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wr
         MenuItem::with_id(app, "enable_autostart", "Start at login (enable)", true, None::<&str>)?;
     let disable_autostart =
         MenuItem::with_id(app, "disable_autostart", "Start at login (disable)", true, None::<&str>)?;
+    let prefer_tauri_item = CheckMenuItem::with_id(
+        app,
+        "prefer_tauri",
+        "Prefer Tauri shell (next launch)",
+        true,
+        prefer_tauri::is_prefer(),
+        None::<&str>,
+    )?;
+    let clear_prefer = MenuItem::with_id(
+        app,
+        "clear_prefer_tauri",
+        "Clear prefer → Electron default",
+        true,
+        None::<&str>,
+    )?;
     let settings = Submenu::with_items(
         app,
         "Settings",
@@ -628,6 +660,9 @@ fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wr
             &pirate_idle,
             &pirate_launch,
             &pirate_board,
+            &PredefinedMenuItem::separator(app)?,
+            &prefer_tauri_item,
+            &clear_prefer,
             &PredefinedMenuItem::separator(app)?,
             &enable_autostart,
             &disable_autostart,
@@ -770,10 +805,34 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
                 let _ = win.eval("history.forward()");
             }
         }
-        "reload" | "hard_reload" | "check_site" => {
+        "reload" | "hard_reload" => {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.eval("location.reload(true)");
             }
+        }
+        "check_site" => {
+            let app2 = app.clone();
+            tauri::async_runtime::spawn(async move {
+                match site_update::check_for_site_update(false).await {
+                    Ok(check) if check.changed => {
+                        site_update::remember_stamp(&check.stamp);
+                        ui_dialog::info(
+                            &app2,
+                            "Shop site updated",
+                            format!("{}\n\nReloading the shop window now.", check.detail),
+                        );
+                        if let Some(win) = app2.get_webview_window("main") {
+                            let _ = win.eval("location.reload(true)");
+                        }
+                    }
+                    Ok(check) => {
+                        ui_dialog::info(&app2, "Check for site updates", check.detail);
+                    }
+                    Err(err) => {
+                        ui_dialog::warn(&app2, "Check for site updates", err);
+                    }
+                }
+            });
         }
         "lock_shop" => do_lock_shop(app, "menu"),
         "check_updates" => check_for_updates(app.clone(), app.state::<AppState>()),
@@ -833,6 +892,27 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
                 ),
             };
         }
+        "prefer_tauri" => {
+            let next = !prefer_tauri::is_prefer();
+            prefer_tauri::set_prefer(next);
+            ui_dialog::info(
+                app,
+                "Prefer Tauri shell",
+                if next {
+                    "Marker set. Next Tools launch (via shop-desktop launcher) prefers Tauri when Cap’n cutover is ready. Electron remains default until then."
+                } else {
+                    "Prefer marker cleared — launcher stays on Electron."
+                },
+            );
+        }
+        "clear_prefer_tauri" => {
+            prefer_tauri::clear();
+            ui_dialog::info(
+                app,
+                "Prefer Tauri shell",
+                "Prefer marker cleared — Electron remains the shipping default.",
+            );
+        }
         "labels_status" => {
             let detail = {
                 let labels = state.labels.read();
@@ -887,8 +967,9 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
         "open_logs" => open_logs_folder(app),
         "about" => {
             let detail = format!(
-                "Black Forest Tools (Tauri)\n{}\n\nElectron remains the shipping default until Cap’n enables the prefer-tauri-shell hop.\nDesk bridge :{} (side-by-side {}) · Labels :{} · pirate deferred.\nCrash log: {}\nHang log: {}",
+                "Black Forest Tools (Tauri)\n{}\n\nElectron remains the shipping default until Cap’n enables the prefer-tauri-shell hop.\nPrefer marker: {}\nDesk bridge :{} (side-by-side {}) · Labels :{} · pirate deferred.\nCrash log: {}\nHang log: {}",
                 revision_label(&state.services.app_root),
+                if prefer_tauri::is_prefer() { "ON" } else { "off" },
                 desk_bridge::bridge_port(),
                 if desk_bridge::side_by_side_enabled() {
                     "on"
@@ -1093,11 +1174,20 @@ pub fn run() {
             .initialization_script(&labels_port_js)
             .initialization_script(INJECT_JS)
             .on_navigation(|url| {
-                let allowed = allowlist::navigation_allowed(url.as_str());
-                if !allowed {
-                    crash_log::warn(format!("blocked navigation to {url}"));
+                let raw = url.as_str();
+                match allowlist::classify_url(raw) {
+                    (allowlist::UrlKind::Shop, _) | (allowlist::UrlKind::Auth, _) => true,
+                    (allowlist::UrlKind::Ignore, _) => true,
+                    (allowlist::UrlKind::External, Some(href)) => {
+                        crash_log::info(format!("external open {href}"));
+                        let _ = open::that(&href);
+                        false
+                    }
+                    (allowlist::UrlKind::External, None) => {
+                        crash_log::warn(format!("blocked navigation to {raw}"));
+                        false
+                    }
                 }
-                allowed
             })
             .on_download(|_webview, event| {
                 use tauri::webview::DownloadEvent;
@@ -1165,6 +1255,79 @@ pub fn run() {
                             crash_log::info(format!("follow: open {href}"));
                         }));
                 }
+            }
+
+            // Desk publish / lock / session-miss → WebView (Electron desk bridge parity).
+            {
+                let app_pub = handle.clone();
+                let app_lock = handle.clone();
+                let app_miss = handle.clone();
+                if let Some(st) = app.try_state::<AppState>() {
+                    *st.services.bridge_state.on_published.write() =
+                        Some(std::sync::Arc::new(move |session: WidgetSession| {
+                            lock_latch::clear_latch();
+                            let app = app_pub.clone();
+                            tauri::async_runtime::spawn(async move {
+                                exchange_and_inject(app, session.token).await;
+                            });
+                        }));
+                    *st.services.bridge_state.on_lock.write() =
+                        Some(std::sync::Arc::new(move || {
+                            clear_shop_gate_cookies(&app_lock);
+                            navigate_shop(&app_lock, &format!("{SHOP_BASE}/unlock"));
+                            hang_watchdog::mark("desk bridge on_lock → /unlock");
+                        }));
+                    *st.services.bridge_state.on_session_miss.write() =
+                        Some(std::sync::Arc::new(move |_expired: bool| {
+                            let url = webview_url_safe(&app_miss);
+                            if url.contains("/unlock") {
+                                return;
+                            }
+                            let app = app_miss.clone();
+                            tauri::async_runtime::spawn(async move {
+                                if let Some(session) = read_session() {
+                                    exchange_and_inject(app, session.token).await;
+                                } else if let Some(gate) = migrate_login::try_read_electron_gate_cookie()
+                                {
+                                    let _ = inject_gate_cookie(&app, &gate).await;
+                                }
+                            });
+                        }));
+                }
+            }
+
+            // Shared widget-session.json watcher (Plasma / other writers).
+            {
+                let app_w = handle.clone();
+                let app_v = handle.clone();
+                session_watch::start(
+                    move |session| {
+                        hang_watchdog::mark("session_watch publish");
+                        let app = app_w.clone();
+                        tauri::async_runtime::spawn(async move {
+                            exchange_and_inject(app, session.token).await;
+                        });
+                    },
+                    move || {
+                        hang_watchdog::mark("session_watch vanish");
+                        clear_shop_gate_cookies(&app_v);
+                        navigate_shop(&app_v, &format!("{SHOP_BASE}/unlock"));
+                    },
+                );
+            }
+
+            // Capture shop stamp after first paint for Check for site updates.
+            {
+                let app_stamp = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                    if let Ok(stamp) = site_update::fetch_shop_stamp().await {
+                        site_update::remember_stamp(&stamp);
+                        hang_watchdog::mark("site stamp captured");
+                    } else {
+                        let _ = app_stamp;
+                    }
+                });
             }
 
             // Soft throttle pulse — Cap’n Soft/Hard → pirate FPS/fleet caps (even before inject).
