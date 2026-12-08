@@ -613,11 +613,49 @@ fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wr
     )?;
 
     let about = MenuItem::with_id(app, "about", "About Black Forest Tools", true, None::<&str>)?;
-    let open_firefox =
-        MenuItem::with_id(app, "open_firefox", "Open this page in Firefox signed in", true, None::<&str>)?;
+    let open_firefox = MenuItem::with_id(
+        app,
+        "open_firefox",
+        "Open this page in Firefox signed in",
+        true,
+        Some("CmdOrCtrl+Shift+F"),
+    )?;
     let help = Submenu::with_items(app, "Help", true, &[&open_firefox, &about])?;
 
     Menu::with_items(app, &[&shop, &labels_menu, &settings, &edit, &view, &help])
+}
+
+fn do_lock_shop(app: &AppHandle, source: &str) {
+    if let Some(session) = read_session() {
+        lock_latch::set_latch(source, &session::session_id(&session));
+        let token = session.token.clone();
+        tauri::async_runtime::spawn(async move {
+            shop_api::revoke_widget_session(&token).await;
+        });
+    } else {
+        lock_latch::set_latch(source, "");
+        let _ = clear_session();
+    }
+    navigate_shop(app, &format!("{SHOP_BASE}/unlock"));
+    hang_watchdog::mark(format!("lock_shop via {source}"));
+}
+
+fn want_global_shortcut() -> bool {
+    if std::env::var("BF_SKIP_GLOBAL_SHORTCUT")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return std::env::var_os("DISPLAY").is_some()
+            || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
 }
 
 fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
@@ -645,19 +683,7 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
                 let _ = win.eval("location.reload(true)");
             }
         }
-        "lock_shop" => {
-            if let Some(session) = read_session() {
-                lock_latch::set_latch("menu", &session::session_id(&session));
-                let token = session.token.clone();
-                tauri::async_runtime::spawn(async move {
-                    shop_api::revoke_widget_session(&token).await;
-                });
-            } else {
-                lock_latch::set_latch("menu", "");
-                let _ = clear_session();
-            }
-            navigate_shop(app, &format!("{SHOP_BASE}/unlock"));
-        }
+        "lock_shop" => do_lock_shop(app, "menu"),
         "check_updates" => check_for_updates(app.clone(), app.state::<AppState>()),
         "pirate_idle" => {
             let next = !read_pirate_idle_enabled();
@@ -813,13 +839,18 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Single-instance-ish: try binding bridge early; second copy fails loudly.
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--autostart"]),
-        ))
+        ));
+    if want_global_shortcut() {
+        // Fail-soft later if register fails; skip entirely without a display (CI).
+        builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
+    }
+    builder
         .setup(|app| {
             let mem = mem_gate::snapshot();
             hang_watchdog::start(format!(
@@ -854,6 +885,26 @@ pub fn run() {
                 pirate_mig.save.is_some(),
                 pirate_mig.sound.is_some()
             ));
+
+            if want_global_shortcut() {
+                use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+                // Electron parity: lock even when Tools is unfocused (second monitor).
+                match app.global_shortcut().on_shortcut(
+                    "CmdOrCtrl+Shift+L",
+                    |app, _shortcut, event| {
+                        if event.state == ShortcutState::Pressed {
+                            do_lock_shop(app, "global-shortcut");
+                        }
+                    },
+                ) {
+                    Ok(()) => hang_watchdog::mark("global shortcut CmdOrCtrl+Shift+L registered"),
+                    Err(err) => {
+                        crash_log::warn(format!(
+                            "global shortcut register failed (menu accelerator still works): {err}"
+                        ));
+                    }
+                }
+            }
 
             let handle = app.handle().clone();
             hang_watchdog::mark("setup block_on start_core_services_bounded");

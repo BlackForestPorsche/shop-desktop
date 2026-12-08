@@ -92,6 +92,7 @@ Env overrides:
 - `LABELS_PORT` / `BF_LABELS_PORT` — Labels port (solo/cutover `8080`; dual-run `8081`)
 - `BF_SIDE_BY_SIDE` / `BLACKFOREST_TAURI_CUTOVER` — side-by-side on/off
 - `BF_LABELS_DRY_RUN=1` — no LabelWriter paper (agent soaks / proofs)
+- `BF_SKIP_GLOBAL_SHORTCUT=1` — skip global lock hotkey (headless / CI)
 - `BF_TOOLS_ROOT` — repo root containing `labels/`
 - `BF_TOOLS_LOG_DIR` — crash/ops log folder
 - `BF_NATIVE_ORIGIN_ALLOWLIST` — extra comma-separated origins for native invoke
