@@ -26,7 +26,7 @@ pub struct RuntimeServices {
 pub async fn start_core_services() -> anyhow::Result<RuntimeServices> {
     hang_watchdog::mark("start_core_services begin");
     let app_root = labels::resolve_app_root();
-    let bridge_state = Arc::new(BridgeState::default());
+    let bridge_state = bridge_state_with_follow_pref();
 
     {
         let on_lock = Arc::new(|| {
@@ -135,7 +135,7 @@ pub async fn start_core_services_bounded() -> anyhow::Result<RuntimeServices> {
                 CORE_SERVICES_TIMEOUT.as_secs()
             ));
             let app_root = labels::resolve_app_root();
-            let bridge_state = Arc::new(BridgeState::default());
+            let bridge_state = bridge_state_with_follow_pref();
             Ok(RuntimeServices {
                 bridge: None,
                 labels: LabelsHandle {
@@ -159,8 +159,15 @@ pub async fn start_core_services_bounded() -> anyhow::Result<RuntimeServices> {
 
 pub fn set_follow_enabled(state: &BridgeState, enabled: bool) {
     *state.follow_enabled.write() = enabled;
+    crate::follow_pref::write_follow_enabled(enabled);
 }
 
 pub fn follow_enabled(state: &BridgeState) -> bool {
     *state.follow_enabled.read()
+}
+
+fn bridge_state_with_follow_pref() -> Arc<BridgeState> {
+    let state = Arc::new(BridgeState::default());
+    *state.follow_enabled.write() = crate::follow_pref::read_follow_enabled();
+    state
 }

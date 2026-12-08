@@ -3,7 +3,7 @@
 //! `Out Mileage _____________`, turned layout + 90° glyph rotation into PPD
 //! ImageableArea. Never prints VIN/RO# on the label. Never sets OS default printer.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 const OUT_MILEAGE_LINE: &str = "Out Mileage _____________";
 /// 30252 Address — DYMO LW5xx PPD PageSize w79h252 (points).
@@ -152,6 +152,68 @@ pub fn ro_label_lines(fields: &RoFields) -> [String; 2] {
 
 pub fn page_key() -> &'static str {
     PAGE_KEY
+}
+
+/// Electron `buildRoLabelDoc` parity — editor-shaped preview JSON for print-ro.
+pub fn build_ro_label_doc(fields: &RoFields) -> Value {
+    let safe = view_safe_rect();
+    let view_w = PAGE_H; // turned: widthPt ↔ heightPt swap
+    let view_h = PAGE_W;
+    let box_r = if safe.w > 8.0 && safe.h > 6.0 {
+        safe
+    } else {
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            w: view_w,
+            h: view_h,
+        }
+    };
+    let pad = RO_LABEL_SAFE_INSET_PT.max(box_r.w.min(box_r.h) * 0.1);
+    let x0 = box_r.x + pad;
+    let y0 = box_r.y + pad;
+    let inner_w = (box_r.w - pad * 2.0).max(8.0);
+    let inner_h = (box_r.h - pad * 2.0).max(6.0);
+    let lines = ro_label_lines(fields);
+    let row_h = inner_h / lines.len() as f64;
+    let blocks: Vec<Value> = lines
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            json!({
+                "id": format!("line{index}"),
+                "kind": "text",
+                "x": x0,
+                "y": y0 + row_h * index as f64,
+                "w": inner_w,
+                "h": (row_h * 0.92).max(10.0),
+                "text": text,
+                "size": if index == 0 { 16 } else { 12 },
+                "bold": index == 0,
+                "align": "center",
+                "fit": true,
+                "src": "",
+            })
+        })
+        .collect();
+    let id = if fields.ro_number.is_empty() {
+        "ro-draft".to_string()
+    } else {
+        format!("ro-{}", fields.ro_number)
+    };
+    let name = if fields.ro_number.is_empty() {
+        "RO label".to_string()
+    } else {
+        format!("RO {}", fields.ro_number)
+    };
+    json!({
+        "id": id,
+        "name": name,
+        "mediaKey": PAGE_KEY,
+        "turned": true,
+        "copies": 1,
+        "blocks": blocks,
+    })
 }
 
 fn page_safe_rect() -> Rect {
@@ -445,6 +507,27 @@ mod tests {
         let lines = ro_label_lines(&fields);
         assert_eq!(lines[0], "Whatcott - 911 Carrera");
         assert_eq!(lines[1], "Out Mileage _____________");
+    }
+
+    #[test]
+    fn doc_matches_electron_shape() {
+        let fields = RoFields {
+            last_name: "Whatcott".into(),
+            model: "911 Carrera".into(),
+            ro_number: "RO-123".into(),
+            dry_run: true,
+        };
+        let doc = build_ro_label_doc(&fields);
+        assert_eq!(doc["id"], "ro-RO-123");
+        assert_eq!(doc["mediaKey"], PAGE_KEY);
+        assert_eq!(doc["turned"], true);
+        assert_eq!(doc["copies"], 1);
+        let blocks = doc["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["text"], "Whatcott - 911 Carrera");
+        assert_eq!(blocks[0]["bold"], true);
+        assert_eq!(blocks[1]["text"], OUT_MILEAGE_LINE);
+        assert_eq!(blocks[1]["bold"], false);
     }
 
     #[test]

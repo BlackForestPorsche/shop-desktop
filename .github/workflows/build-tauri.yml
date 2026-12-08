@@ -59,6 +59,23 @@ jobs:
         working-directory: apps/tools-tauri
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
+      # Must-pass overnight pack — never sends LabelWriter paper.
+      - name: Overnight dry-run checklist (no paper)
+        working-directory: apps/tools-tauri
+        env:
+          BF_SKIP_CARGO_TEST: "1"
+          BF_RO_SOAK_ROUNDS: "3"
+          BF_OVERNIGHT_OUT: ${{ runner.temp }}/bf-overnight-dryrun
+        run: ./scripts/overnight-dryrun-checklist.sh
+
+      - name: Upload overnight dry-run evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: blackforest-tools-tauri-overnight-dryrun
+          path: ${{ runner.temp }}/bf-overnight-dryrun
+          if-no-files-found: ignore
+
       - name: Build AppImage (+ deb)
         working-directory: apps/tools-tauri
         run: npx tauri build --bundles appimage,deb

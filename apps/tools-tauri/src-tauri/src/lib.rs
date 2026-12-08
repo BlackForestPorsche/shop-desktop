@@ -1,6 +1,7 @@
 pub mod allowlist;
 pub mod crash_log;
 pub mod desk_bridge;
+pub mod follow_pref;
 pub mod hang_watchdog;
 pub mod labels;
 pub mod labels_http;

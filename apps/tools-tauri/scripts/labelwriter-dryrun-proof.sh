@@ -29,6 +29,10 @@ ro="$(curl -fsS -X POST "${BASE}/api/print-ro?dryRun=1" \
 echo "$ro" | grep -qi '"printed"[[:space:]]*:[[:space:]]*true' && fail "print-ro claimed printed=true: $ro"
 echo "$ro" | grep -q '"ok"[[:space:]]*:[[:space:]]*true' || fail "print-ro not ok: $ro"
 echo "$ro" | grep -qi '"dryRun"[[:space:]]*:[[:space:]]*true' || fail "print-ro missing dryRun:true: $ro"
+echo "$ro" | grep -q '"lines"' || fail "print-ro missing lines: $ro"
+echo "$ro" | grep -q '"doc"' || fail "print-ro missing Electron doc: $ro"
+echo "$ro" | grep -q '"mediaKey"' || fail "print-ro doc missing mediaKey: $ro"
+echo "$ro" | grep -q '"blocks"' || fail "print-ro doc missing blocks: $ro"
 
 # Minimal PNG (1x1) — dry-run must accept and never spool.
 png_file="$(mktemp /tmp/bf-label-proof-XXXXXX.png)"
@@ -59,7 +63,7 @@ cat >"$OUT" <<EOF
   "base": "$BASE",
   "livePrint": false,
   "proof": "pass",
-  "checks": ["health", "printer-electron-keys", "print-ro-dryRun", "print-dryRun", "editor-html"],
+  "checks": ["health", "printer-electron-keys", "print-ro-dryRun", "print-ro-doc", "print-dryRun", "editor-html"],
   "note": "No paper. Cap’n live print remains default when BF_LABELS_DRY_RUN unset."
 }
 EOF

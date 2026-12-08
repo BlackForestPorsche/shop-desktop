@@ -500,6 +500,7 @@ async fn handle(
         };
         let dry = dry_run || fields.dry_run || force_dry_run();
         let lines = labels_ro::ro_label_lines(&fields);
+        let doc = labels_ro::build_ro_label_doc(&fields);
         if dry {
             if force_dry_run() && !dry_run && !fields.dry_run {
                 crate::hang_watchdog::mark("print-ro DRY_RUN forced by BF_LABELS_DRY_RUN");
@@ -510,6 +511,7 @@ async fn handle(
                 json!({
                     "ok": true,
                     "printed": false,
+                    "skipped": false,
                     "dryRun": true,
                     "engine": "rust-native",
                     "livePrintEnabled": live_print_enabled(),
@@ -519,6 +521,7 @@ async fn handle(
                         "roNumber": fields.ro_number,
                     },
                     "lines": lines,
+                    "doc": doc,
                     "message": "Dry run only — no label was sent to the printer."
                 }),
             ));
@@ -548,6 +551,7 @@ async fn handle(
                         "roNumber": fields.ro_number,
                     },
                     "lines": lines,
+                    "doc": doc,
                 }),
             ));
         }
@@ -590,6 +594,7 @@ async fn handle(
                     json!({
                         "ok": true,
                         "printed": true,
+                        "skipped": false,
                         "dryRun": false,
                         "engine": "rust-native",
                         "job": job,
@@ -599,6 +604,7 @@ async fn handle(
                             "roNumber": fields.ro_number,
                         },
                         "lines": lines,
+                        "doc": doc,
                         "message": "Label sent to the LabelWriter."
                     }),
                 ))

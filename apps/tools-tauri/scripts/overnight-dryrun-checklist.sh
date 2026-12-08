@@ -37,8 +37,12 @@ BF_RO_SOAK_ROUNDS="${BF_RO_SOAK_ROUNDS:-5}" BF_RO_SOAK_OUT="$OUT/create-ro-soak.
 echo "== ro pdf dump ==" >&2
 BF_RO_PDF_OUT="$OUT/ro-pdf" "$ROOT/apps/tools-tauri/scripts/ro-pdf-dryrun-dump.sh" | tee "$OUT/ro-pdf.out"
 
-echo "== cargo test --lib ==" >&2
-(cd "$ROOT/apps/tools-tauri/src-tauri" && cargo test --lib) | tee "$OUT/cargo-test.out"
+if [ "${BF_SKIP_CARGO_TEST:-0}" = "1" ]; then
+  echo "== cargo test --lib SKIPPED (BF_SKIP_CARGO_TEST=1) ==" >&2
+else
+  echo "== cargo test --lib ==" >&2
+  (cd "$ROOT/apps/tools-tauri/src-tauri" && cargo test --lib) | tee "$OUT/cargo-test.out"
+fi
 
 cat >"$OUT/summary.json" <<EOF
 {
