@@ -56,6 +56,11 @@ echo "$print_resp" | grep -qi '"dryRun"[[:space:]]*:[[:space:]]*true' || fail "p
 html="$(curl -fsS "${BASE}/" | head -c 400)"
 echo "$html" | grep -qi '<html\|script\|label' || fail "Labels editor HTML missing on /"
 
+# Desk extension status (Electron parity; may report missing label-connect — still ok:true).
+desk_ext="$(curl -fsS "${BASE}/api/desk-extension" -H "Host: 127.0.0.1:${PORT}" || true)"
+echo "$desk_ext" | grep -q '"ok"[[:space:]]*:[[:space:]]*true' || fail "desk-extension not ok: $desk_ext"
+echo "$desk_ext" | grep -q 'updateEndpoint' || fail "desk-extension missing updateEndpoint: $desk_ext"
+
 cat >"$OUT" <<EOF
 {
   "at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
@@ -63,7 +68,7 @@ cat >"$OUT" <<EOF
   "base": "$BASE",
   "livePrint": false,
   "proof": "pass",
-  "checks": ["health", "printer-electron-keys", "print-ro-dryRun", "print-ro-doc", "print-dryRun", "editor-html"],
+  "checks": ["health", "printer-electron-keys", "print-ro-dryRun", "print-ro-doc", "print-dryRun", "editor-html", "desk-extension"],
   "note": "No paper. Cap’n live print remains default when BF_LABELS_DRY_RUN unset."
 }
 EOF

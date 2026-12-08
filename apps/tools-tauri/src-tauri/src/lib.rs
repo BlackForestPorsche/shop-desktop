@@ -2,6 +2,7 @@ pub mod allowlist;
 pub mod crash_log;
 pub mod autostart_pref;
 pub mod desk_bridge;
+pub mod desk_ext;
 pub mod download_pref;
 pub mod follow_pref;
 pub mod hang_watchdog;

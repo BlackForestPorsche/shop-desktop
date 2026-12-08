@@ -134,12 +134,26 @@ fn is_desk_extension_origin(origin: &str) -> bool {
     o.starts_with("chrome-extension://") || o.starts_with("moz-extension://")
 }
 
+fn is_loopback_origin(origin: &str) -> bool {
+    let o = origin.to_ascii_lowercase();
+    o.starts_with("http://127.0.0.1")
+        || o.starts_with("http://localhost")
+        || o.starts_with("http://[::1]")
+}
+
 fn cors_allowed(origin: &str, method: &Method, pathname: &str, dry_run: bool) -> bool {
     let read = *method == Method::GET || *method == Method::OPTIONS;
     let write = *method == Method::POST || *method == Method::PUT || *method == Method::OPTIONS;
 
     if is_desk_extension_origin(origin) {
         return pathname == "/api/print-ro" && write;
+    }
+    // Labels editor on loopback may update Desk — Electron serves these on :8080.
+    if is_loopback_origin(origin)
+        && (pathname == "/api/desk-extension" || pathname == "/api/update-desk-extension")
+    {
+        return (pathname == "/api/desk-extension" && read)
+            || (pathname == "/api/update-desk-extension" && write);
     }
     if !shop_origins().iter().any(|o| o == origin) {
         return false;
@@ -149,6 +163,8 @@ fn cors_allowed(origin: &str, method: &Method, pathname: &str, dry_run: bool) ->
         "/api/labels" => read || *method == Method::PUT || *method == Method::OPTIONS,
         "/api/print" => write,
         "/api/print-ro" => dry_run && (*method == Method::POST || *method == Method::OPTIONS),
+        "/api/desk-extension" => read,
+        "/api/update-desk-extension" => write,
         _ => false,
     }
 }
@@ -443,6 +459,63 @@ async fn handle(
 
     if method == Method::GET && path == "/api/printer" {
         return Ok(json_response(StatusCode::OK, &origin, describe_printer()));
+    }
+
+    // Desk extension (localhost Labels UI) — Electron desk-update.mjs parity.
+    if method == Method::GET && path == "/api/desk-extension" {
+        let host = req
+            .headers()
+            .get("host")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !crate::desk_ext::is_loopback_host_header(host) && !host.is_empty() {
+            return Ok(json_response(
+                StatusCode::FORBIDDEN,
+                &origin,
+                json!({
+                    "error": "localhost_only",
+                    "message": "Desk updates are only available from this machine."
+                }),
+            ));
+        }
+        let app_root = crate::labels::resolve_app_root();
+        return Ok(json_response(
+            StatusCode::OK,
+            &origin,
+            crate::desk_ext::desk_extension_status(&app_root),
+        ));
+    }
+    if method == Method::POST && path == "/api/update-desk-extension" {
+        let host = req
+            .headers()
+            .get("host")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !crate::desk_ext::is_loopback_host_header(host) && !host.is_empty() {
+            return Ok(json_response(
+                StatusCode::FORBIDDEN,
+                &origin,
+                json!({
+                    "error": "localhost_only",
+                    "message": "Desk updates are only available from this machine."
+                }),
+            ));
+        }
+        let app_root = crate::labels::resolve_app_root();
+        let result = crate::desk_ext::apply_desk_extension_update(&app_root);
+        // Electron: ok / hub_upload / signed_staged / hub_signed_kept → 200; else 500.
+        let status = if result.get("ok").and_then(|v| v.as_bool()) == Some(true)
+            || matches!(
+                result.get("mode").and_then(|v| v.as_str()),
+                Some("hub_upload") | Some("signed_staged")
+            )
+            || result.get("error").and_then(|v| v.as_str()) == Some("hub_signed_kept")
+        {
+            StatusCode::OK
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        return Ok(json_response(status, &origin, result));
     }
 
     // Minimal QR stub — text/barcode Print does not need this; QR blocks no-op gracefully.
