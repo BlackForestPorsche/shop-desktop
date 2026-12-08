@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Create RO **dry-run only** soak against Labels (:8081 default).
-# NEVER sends paper. Refuses to run if dryRun is stripped or LIVE_PRINT is forced here.
+# NEVER sends paper. Forces BF_LABELS_DRY_RUN semantics via ?dryRun=1 + body dryRun.
+# Cap’n: product live print stays on; only agent soaks use this helper.
 set -euo pipefail
 
 PORT="${BF_LABELS_PORT:-8081}"
@@ -8,11 +9,7 @@ BASE="http://127.0.0.1:${PORT}"
 ROUNDS="${BF_RO_SOAK_ROUNDS:-5}"
 OUT="${BF_RO_SOAK_OUT:-/tmp/bf-create-ro-soak-$(date +%Y%m%d-%H%M%S).json}"
 
-# Hard safety: this script must never live-print.
-if [[ "${BF_LABELS_LIVE_PRINT:-}" == "1" ]]; then
-  echo "Refusing: unset BF_LABELS_LIVE_PRINT before running this dry-run soak." >&2
-  exit 2
-fi
+export BF_LABELS_DRY_RUN=1
 
 if ! curl -fsS "${BASE}/health" >/dev/null; then
   echo "Labels not healthy on ${BASE}/health — start Tauri or Node Labels first." >&2

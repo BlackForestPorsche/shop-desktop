@@ -71,17 +71,22 @@ pub fn prefer_native() -> bool {
     }
 }
 
-/// Live LabelWriter output is **off by default** for Tauri demo.
-/// Cap’n 2026-12-07: Rust Labels was printing junk without a click — Desk/Create RO
-/// posts must not send paper until A8 soak explicitly opts in.
-/// Opt in: `BF_LABELS_LIVE_PRINT=1`. Dry-run always allowed.
-pub fn live_print_enabled() -> bool {
-    std::env::var("BF_LABELS_LIVE_PRINT")
+/// Force dry-run (no paper) for agent soaks / CI. Product default is **live** —
+/// Desk Create RO and shop Print must print when told (Electron parity).
+/// Cap’n correction: do not default-off live print.
+/// Opt out of paper: `BF_LABELS_DRY_RUN=1` (or request `?dryRun=1` / body dryRun).
+pub fn force_dry_run() -> bool {
+    std::env::var("BF_LABELS_DRY_RUN")
         .map(|v| {
             let t = v.trim().to_ascii_lowercase();
             t == "1" || t == "true" || t == "yes" || t == "on"
         })
         .unwrap_or(false)
+}
+
+/// Live paper is allowed unless BF_LABELS_DRY_RUN forces dry-run.
+pub fn live_print_enabled() -> bool {
+    !force_dry_run()
 }
 
 fn shop_origins() -> Vec<String> {
@@ -379,14 +384,11 @@ async fn handle(
                 ));
             }
         };
-        let dry = dry_run || fields.dry_run || !live_print_enabled();
+        let dry = dry_run || fields.dry_run || force_dry_run();
         let lines = labels_ro::ro_label_lines(&fields);
         if dry {
-            if !dry_run && !fields.dry_run && !live_print_enabled() {
-                crate::crash_log::warn(
-                    "print-ro live blocked — BF_LABELS_LIVE_PRINT not set (no paper)",
-                );
-                crate::hang_watchdog::mark("print-ro LIVE_BLOCKED no BF_LABELS_LIVE_PRINT");
+            if force_dry_run() && !dry_run && !fields.dry_run {
+                crate::hang_watchdog::mark("print-ro DRY_RUN forced by BF_LABELS_DRY_RUN");
             }
             return Ok(json_response(
                 StatusCode::OK,
@@ -403,15 +405,39 @@ async fn handle(
                         "roNumber": fields.ro_number,
                     },
                     "lines": lines,
-                    "message": if live_print_enabled() {
-                        "Dry run only — no label was sent to the printer.".to_string()
-                    } else {
-                        "Live LabelWriter print is OFF in Tauri (BF_LABELS_LIVE_PRINT unset). No paper sent.".to_string()
-                    }
+                    "message": "Dry run only — no label was sent to the printer."
                 }),
             ));
         }
-        // Live Create RO — only when Cap’n opts in with BF_LABELS_LIVE_PRINT=1.
+        // Idempotency by concrete RO id (Node parity) — empty RO# always prints.
+        if !fields.ro_number.is_empty() && crate::ro_idempotency::has(&fields.ro_number) {
+            crate::hang_watchdog::mark(format!(
+                "print-ro SKIP already printed RO {}",
+                fields.ro_number
+            ));
+            return Ok(json_response(
+                StatusCode::OK,
+                &origin,
+                json!({
+                    "ok": true,
+                    "skipped": true,
+                    "printed": false,
+                    "dryRun": false,
+                    "engine": "rust-native",
+                    "message": format!(
+                        "Already printed RO {} within 24h.",
+                        fields.ro_number
+                    ),
+                    "fields": {
+                        "lastName": fields.last_name,
+                        "model": fields.model,
+                        "roNumber": fields.ro_number,
+                    },
+                    "lines": lines,
+                }),
+            ));
+        }
+        // Live Create RO (Desk) — same as Electron: print when told.
         crate::hang_watchdog::mark("print-ro LIVE begin");
         let pdf = match labels_ro::render_ro_label_pdf(&fields) {
             Ok(b) => b,
@@ -438,6 +464,11 @@ async fn handle(
         let _ = std::fs::remove_file(&pdf_path);
         return match result {
             Ok(job) => {
+                crate::ro_idempotency::mark(
+                    &fields.ro_number,
+                    &fields.last_name,
+                    &fields.model,
+                );
                 crate::hang_watchdog::mark(format!("print-ro LIVE ok job={job}"));
                 Ok(json_response(
                     StatusCode::OK,
@@ -504,10 +535,9 @@ async fn handle(
                 json!({ "error": err.to_string() }),
             ));
         }
-        if !live_print_enabled() {
+        if force_dry_run() {
             let _ = std::fs::remove_file(&png_path);
-            crate::crash_log::warn("api/print live blocked — BF_LABELS_LIVE_PRINT not set");
-            crate::hang_watchdog::mark("api/print LIVE_BLOCKED");
+            crate::hang_watchdog::mark("api/print DRY_RUN forced by BF_LABELS_DRY_RUN");
             return Ok(json_response(
                 StatusCode::OK,
                 &origin,
@@ -517,7 +547,7 @@ async fn handle(
                     "dryRun": true,
                     "engine": "rust-native",
                     "pageKey": page_key,
-                    "message": "Live LabelWriter print is OFF in Tauri (BF_LABELS_LIVE_PRINT unset). No paper sent."
+                    "message": "Dry run only (BF_LABELS_DRY_RUN=1) — no label was sent to the printer."
                 }),
             ));
         }
@@ -557,32 +587,69 @@ async fn handle(
     ))
 }
 
+fn spawn_labels_listener(listener: TcpListener, data_root: PathBuf) {
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                continue;
+            };
+            let io = TokioIo::new(stream);
+            let data_root = data_root.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |req| handle(req, data_root.clone()));
+                let _ = http1::Builder::new().serve_connection(io, service).await;
+            });
+        }
+    });
+}
+
 pub async fn start_labels_http(port: u16) -> anyhow::Result<LabelsHttpHandle> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = TcpListener::bind(addr).await?;
-    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    // Process-lifetime server (GUI); keep receiver so stop_tx remains meaningful if used later.
+    std::mem::forget(stop_rx);
     let data_root = labels_data_dir();
     let _ = std::fs::create_dir_all(&data_root);
 
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = &mut stop_rx => break,
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { continue };
-                    let io = TokioIo::new(stream);
-                    let data_root = data_root.clone();
-                    tokio::spawn(async move {
-                        let service = service_fn(move |req| handle(req, data_root.clone()));
-                        let _ = http1::Builder::new().serve_connection(io, service).await;
-                    });
-                }
+    spawn_labels_listener(listener, data_root.clone());
+
+    // Desk Create RO still posts http://127.0.0.1:8080 — when side-by-side primary is
+    // :8081 and Electron Labels is not on :8080, also serve the same handler there.
+    let compat = crate::labels::ELECTRON_COMPAT_PORT;
+    if port != compat {
+        match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], compat))).await {
+            Ok(extra) => {
+                crate::crash_log::info(format!(
+                    "Labels Desk-compat also listening on :{compat} (same handler as :{port})"
+                ));
+                crate::hang_watchdog::mark(format!("labels compat bind :{compat}"));
+                spawn_labels_listener(extra, data_root.clone());
+                // Advertise active Labels port for Desk/helpers that look it up.
+                let tip = crate::session::session_dir().join("labels-port.json");
+                let _ = std::fs::write(
+                    tip,
+                    format!(
+                        "{{\n  \"port\": {port},\n  \"compatPort\": {compat},\n  \"url\": \"http://127.0.0.1:{port}/\",\n  \"engine\": \"rust-native\"\n}}\n"
+                    ),
+                );
+            }
+            Err(err) => {
+                crate::crash_log::warn(format!(
+                    "Labels compat :{compat} busy ({err}) — Desk Create RO may hit Electron Labels; shop Print rewritten to :{port} in WebView"
+                ));
+                let tip = crate::session::session_dir().join("labels-port.json");
+                let _ = std::fs::write(
+                    tip,
+                    format!(
+                        "{{\n  \"port\": {port},\n  \"compatPort\": null,\n  \"url\": \"http://127.0.0.1:{port}/\",\n  \"engine\": \"rust-native\"\n}}\n"
+                    ),
+                );
             }
         }
-    });
+    }
 
-    // Optional ::1 — skip by default to avoid dual-stack bind noise / rare WebView localhost hangs.
-    // Opt in: BF_LABELS_IPV6=1
+    // Optional ::1 — opt in: BF_LABELS_IPV6=1
     let want_v6 = std::env::var("BF_LABELS_IPV6")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
@@ -590,20 +657,7 @@ pub async fn start_labels_http(port: u16) -> anyhow::Result<LabelsHttpHandle> {
         if let Ok(listener6) =
             TcpListener::bind(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port))).await
         {
-            let data_root = labels_data_dir();
-            tokio::spawn(async move {
-                loop {
-                    let Ok((stream, _)) = listener6.accept().await else {
-                        break;
-                    };
-                    let io = TokioIo::new(stream);
-                    let data_root = data_root.clone();
-                    tokio::spawn(async move {
-                        let service = service_fn(move |req| handle(req, data_root.clone()));
-                        let _ = http1::Builder::new().serve_connection(io, service).await;
-                    });
-                }
-            });
+            spawn_labels_listener(listener6, data_root);
         }
     }
 
@@ -653,9 +707,14 @@ mod tests {
     }
 
     #[test]
-    fn live_print_defaults_off() {
-        // Unset in test process — default must be false (no surprise paper).
+    fn live_print_defaults_on_unless_dry_run_env() {
+        std::env::remove_var("BF_LABELS_DRY_RUN");
         std::env::remove_var("BF_LABELS_LIVE_PRINT");
+        assert!(live_print_enabled());
+        assert!(!force_dry_run());
+        std::env::set_var("BF_LABELS_DRY_RUN", "1");
+        assert!(force_dry_run());
         assert!(!live_print_enabled());
+        std::env::remove_var("BF_LABELS_DRY_RUN");
     }
 }

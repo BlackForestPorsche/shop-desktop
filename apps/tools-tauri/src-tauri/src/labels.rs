@@ -212,7 +212,7 @@ pub async fn start_labels_server(app_root: &Path) -> LabelsHandle {
                 if wait_until_ready(&url).await {
                     let live = crate::labels_http::live_print_enabled();
                     crate::crash_log::info(format!(
-                        "Rust Labels :{port} livePrintEnabled={live} (paper requires BF_LABELS_LIVE_PRINT=1)"
+                        "Rust Labels :{port} livePrintEnabled={live} (BF_LABELS_DRY_RUN forces dry-run)"
                     ));
                     return LabelsHandle {
                         ok: true,
@@ -221,8 +221,8 @@ pub async fn start_labels_server(app_root: &Path) -> LabelsHandle {
                         port,
                         url: url.clone(),
                         reason: format!(
-                            "In-process Rust Labels on :{port} (live paper {} — set BF_LABELS_LIVE_PRINT=1 to enable).",
-                            if live { "ON" } else { "OFF" }
+                            "In-process Rust Labels on :{port} (live paper {} — BF_LABELS_DRY_RUN=1 for soak-only).",
+                            if live { "ON" } else { "forced dry-run" }
                         ),
                         pid: Some(std::process::id()),
                     };

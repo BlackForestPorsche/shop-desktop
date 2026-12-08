@@ -2,11 +2,24 @@
   if (window.__bfToolsTauriInjected) return;
   window.__bfToolsTauriInjected = true;
 
+  // Shop Print / Labels UI hardcodes :8080; Tauri side-by-side owns :8081.
+  const LABELS_PORT = Number(window.__BF_LABELS_PORT__) || 8081;
+
+  function rewriteLabelsUrl(url) {
+    const s = String(url || "");
+    if (!/127\.0\.0\.1:8080|localhost:8080|\[::1\]:8080/i.test(s)) return s;
+    if (LABELS_PORT === 8080) return s;
+    return s
+      .replace(/127\.0\.0\.1:8080/gi, `127.0.0.1:${LABELS_PORT}`)
+      .replace(/localhost:8080/gi, `localhost:${LABELS_PORT}`)
+      .replace(/\[::1\]:8080/gi, `[::1]:${LABELS_PORT}`);
+  }
+
   function requestUrl(input) {
-    if (typeof input === "string") return input;
-    if (input && typeof input.url === "string") return input.url;
+    if (typeof input === "string") return rewriteLabelsUrl(input);
+    if (input && typeof input.url === "string") return rewriteLabelsUrl(input.url);
     try {
-      return String(input);
+      return rewriteLabelsUrl(String(input));
     } catch {
       return "";
     }
@@ -83,9 +96,19 @@
 
   const originalFetch = window.fetch.bind(window);
   window.fetch = async (...args) => {
-    const input = args[0];
+    let input = args[0];
     const init = args[1] || {};
-    const url = requestUrl(input);
+    const rewritten = requestUrl(input);
+    if (typeof input === "string") {
+      input = rewritten;
+      args[0] = rewritten;
+    } else if (input && typeof input.url === "string" && rewritten !== input.url) {
+      try {
+        args[0] = rewritten;
+        input = rewritten;
+      } catch (_) {}
+    }
+    const url = rewritten;
     const method = init.method || (input && input.method) || "GET";
     try {
       maybeUnlockCreds(url, method, init.body);
@@ -112,9 +135,10 @@
   const xhrOpen = XMLHttpRequest.prototype.open;
   const xhrSend = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+    const rewritten = rewriteLabelsUrl(url);
     this.__bfMethod = method;
-    this.__bfUrl = url;
-    return xhrOpen.call(this, method, url, ...rest);
+    this.__bfUrl = rewritten;
+    return xhrOpen.call(this, method, rewritten, ...rest);
   };
   XMLHttpRequest.prototype.send = function (...args) {
     try {

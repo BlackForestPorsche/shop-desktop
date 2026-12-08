@@ -12,6 +12,7 @@ pub mod migrate_login;
 pub mod pirate_pref;
 pub mod process_timeout;
 pub mod revision;
+pub mod ro_idempotency;
 pub mod services;
 pub mod session;
 pub mod shop_api;
@@ -875,6 +876,12 @@ pub fn run() {
             let downloads_dir = session::session_dir().join("downloads");
             let _ = std::fs::create_dir_all(&downloads_dir);
 
+            // Shop Labels Print hardcodes :8080 — point WebView at Tauri Labels port.
+            let labels_port = labels::labels_port();
+            let labels_port_js = format!(
+                "window.__BF_LABELS_PORT__={labels_port};window.__BF_LABELS_URL__='http://127.0.0.1:{labels_port}/';"
+            );
+
             let mut builder = WebviewWindowBuilder::new(
                 app,
                 "main",
@@ -883,6 +890,7 @@ pub fn run() {
             .title("Black Forest Tools")
             .min_inner_size(window_state::MIN_WIDTH, window_state::MIN_HEIGHT)
             .initialization_script(PIRATE_STUB)
+            .initialization_script(&labels_port_js)
             .initialization_script(INJECT_JS)
             .on_navigation(|url| {
                 let allowed = allowlist::navigation_allowed(url.as_str());
