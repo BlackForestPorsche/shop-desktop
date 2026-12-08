@@ -1,6 +1,8 @@
 pub mod allowlist;
 pub mod crash_log;
+pub mod autostart_pref;
 pub mod desk_bridge;
+pub mod download_pref;
 pub mod follow_pref;
 pub mod hang_watchdog;
 pub mod labels;
@@ -712,11 +714,41 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
     match id {
         "shop_home" => navigate_shop(app, &shop_home_from_env()),
         "save_download" => {
-            ui_dialog::info(
-                app,
-                "Downloads",
-                "When the shop starts a file download, Tools prompts for a save folder (see Downloads). Cmd/Ctrl+S opens that reminder; Electron parity for silent download paths is still landing.",
-            );
+            if let Some(last) = download_pref::last() {
+                let path = std::path::PathBuf::from(&last.path);
+                let folder = path.parent().map(|p| p.to_path_buf()).unwrap_or_else(download_pref::downloads_dir);
+                if path.is_file() {
+                    let _ = open_path_best_effort(&folder);
+                    tray_chrome::notify_best_effort(
+                        "Downloads",
+                        &format!("Last file: {}", path.file_name().and_then(|s| s.to_str()).unwrap_or("download")),
+                    );
+                } else if open_path_best_effort(&folder) {
+                    tray_chrome::notify_best_effort("Downloads", &folder.display().to_string());
+                } else {
+                    ui_dialog::info(
+                        app,
+                        "Downloads",
+                        format!(
+                            "Last download was recorded but the file is gone.\n\nFolder:\n{}",
+                            folder.display()
+                        ),
+                    );
+                }
+            } else {
+                let folder = download_pref::downloads_dir();
+                let _ = std::fs::create_dir_all(&folder);
+                if !open_path_best_effort(&folder) {
+                    ui_dialog::info(
+                        app,
+                        "Downloads",
+                        format!(
+                            "Shop file downloads save to:\n\n{}\n\nCmd/Ctrl+S opens this folder after the first download.",
+                            folder.display()
+                        ),
+                    );
+                }
+            }
         }
         "back" => {
             if let Some(win) = app.get_webview_window("main") {
@@ -758,11 +790,14 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
         "enable_autostart" => {
             use tauri_plugin_autostart::ManagerExt;
             match app.autolaunch().enable() {
-                Ok(()) => ui_dialog::info(
-                    app,
-                    "Autostart",
-                    "Start at login enabled for Black Forest Tools (Tauri).",
-                ),
+                Ok(()) => {
+                    autostart_pref::write_user_enabled(true);
+                    ui_dialog::info(
+                        app,
+                        "Autostart",
+                        "Start at login enabled for Black Forest Tools (Tauri).",
+                    );
+                }
                 Err(err) => ui_dialog::warn(
                     app,
                     "Autostart",
@@ -773,11 +808,14 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
         "disable_autostart" => {
             use tauri_plugin_autostart::ManagerExt;
             match app.autolaunch().disable() {
-                Ok(()) => ui_dialog::info(
-                    app,
-                    "Autostart",
-                    "Start at login disabled for Black Forest Tools (Tauri).",
-                ),
+                Ok(()) => {
+                    autostart_pref::write_user_enabled(false);
+                    ui_dialog::info(
+                        app,
+                        "Autostart",
+                        "Start at login disabled for Black Forest Tools (Tauri).",
+                    );
+                }
                 Err(err) => ui_dialog::warn(
                     app,
                     "Autostart",
@@ -958,6 +996,21 @@ pub fn run() {
             }
 
             let handle = app.handle().clone();
+            // Cap’n: demo/cutover must not steal login. Keep OS autostart off unless
+            // Settings → enable wrote userEnabled (or BF_TAURI_KEEP_AUTOSTART=1).
+            {
+                use tauri_plugin_autostart::ManagerExt;
+                let keep = std::env::var("BF_TAURI_KEEP_AUTOSTART")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+                if keep || autostart_pref::read_user_enabled() {
+                    hang_watchdog::mark("autostart policy: leave enabled (user/env)");
+                } else if let Err(err) = app.autolaunch().disable() {
+                    crash_log::warn(format!("autostart disable on boot failed (fail-soft): {err}"));
+                } else {
+                    hang_watchdog::mark("autostart policy: disabled (Electron default posture)");
+                }
+            }
             hang_watchdog::mark("setup block_on start_core_services_bounded");
             let services = tauri::async_runtime::block_on(start_core_services_bounded())?;
             hang_watchdog::mark("setup services returned");
@@ -1045,8 +1098,12 @@ pub fn run() {
                             .and_then(|s| s.last())
                             .unwrap_or("download")
                             .to_string();
-                        let dest = session::session_dir().join("downloads").join(suggested);
-                        crash_log::info(format!("download requested {} → {}", url, dest.display()));
+                        let dest = download_pref::unique_destination(&suggested);
+                        crash_log::info(format!(
+                            "download requested {} → {}",
+                            url,
+                            dest.display()
+                        ));
                         *destination = dest;
                         true
                     }
@@ -1054,6 +1111,19 @@ pub fn run() {
                         crash_log::info(format!(
                             "download finished ok={success} url={url} path={path:?}"
                         ));
+                        if success {
+                            if let Some(p) = path {
+                                download_pref::remember(&p, &url.to_string());
+                                let name = p
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("download");
+                                tray_chrome::notify_best_effort(
+                                    "Download complete",
+                                    &format!("{name} → {}", download_pref::downloads_dir().display()),
+                                );
+                            }
+                        }
                         true
                     }
                     _ => true,
