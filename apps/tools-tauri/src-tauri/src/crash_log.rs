@@ -97,14 +97,23 @@ pub fn error(message: impl AsRef<str>) {
     write_log("error", message.as_ref());
 }
 
-/// Pointer file next to shared session dir so nightly desk backups find the log.
+/// Pointer file next to shared session dir so nightly desk backups find the logs.
 pub fn mirror_session_dir_note() {
+    let hang = log_dir().join("tools-tauri-hang.log");
     let note = session_dir().join("README-logs.txt");
     let _ = fs::write(
         note,
         format!(
-            "Tools Tauri ops/crash log (redacted):\n{}\n\nNightly backup: copy this file. Never paste Bearer/PIN into chat.\n",
-            log_path().display()
+            "Tools Tauri logs (redacted) for nightly Drive backup:\n\
+             - ops/crash: {}\n\
+             - hang/heartbeat: {}\n\
+             - heartbeat crumb: {}/tauri-heartbeat\n\n\
+             If the window freezes and is force-killed, the hang log's last heartbeat\n\
+             is the last known live moment. Prefer Electron until Cap’n cutover.\n\
+             Never paste Bearer/PIN into chat.\n",
+            log_path().display(),
+            hang.display(),
+            session_dir().display()
         ),
     );
 }

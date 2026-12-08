@@ -237,7 +237,7 @@ fn write_labels_docs(body: &Value) -> Result<(), String> {
 }
 
 fn png_to_pdf(png_path: &Path, pdf_path: &Path) -> Result<(), String> {
-    // Prefer ImageMagick / magick; never touch the default printer.
+    // Prefer ImageMagick / magick; never touch the default printer. Cap wait so print HTTP can't hang.
     for (bin, args_prefix) in [
         ("magick", vec![png_path.to_string_lossy().to_string()]),
         ("convert", vec![png_path.to_string_lossy().to_string()]),
@@ -247,9 +247,14 @@ fn png_to_pdf(png_path: &Path, pdf_path: &Path) -> Result<(), String> {
             cmd.arg(a);
         }
         cmd.arg(pdf_path);
-        if let Ok(status) = cmd.status() {
-            if status.success() && pdf_path.is_file() {
-                return Ok(());
+        match crate::process_timeout::status_with_timeout(
+            &mut cmd,
+            std::time::Duration::from_secs(20),
+        ) {
+            Ok(status) if status.success() && pdf_path.is_file() => return Ok(()),
+            Ok(_) => {}
+            Err(err) => {
+                crate::crash_log::warn(format!("{bin} png→pdf timeout/fail: {err}"));
             }
         }
     }
@@ -524,23 +529,30 @@ pub async fn start_labels_http(port: u16) -> anyhow::Result<LabelsHttpHandle> {
         }
     });
 
-    // also bind ::1 best-effort
-    if let Ok(listener6) = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port))).await
-    {
-        let data_root = labels_data_dir();
-        tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener6.accept().await else {
-                    break;
-                };
-                let io = TokioIo::new(stream);
-                let data_root = data_root.clone();
-                tokio::spawn(async move {
-                    let service = service_fn(move |req| handle(req, data_root.clone()));
-                    let _ = http1::Builder::new().serve_connection(io, service).await;
-                });
-            }
-        });
+    // Optional ::1 — skip by default to avoid dual-stack bind noise / rare WebView localhost hangs.
+    // Opt in: BF_LABELS_IPV6=1
+    let want_v6 = std::env::var("BF_LABELS_IPV6")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if want_v6 {
+        if let Ok(listener6) =
+            TcpListener::bind(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port))).await
+        {
+            let data_root = labels_data_dir();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener6.accept().await else {
+                        break;
+                    };
+                    let io = TokioIo::new(stream);
+                    let data_root = data_root.clone();
+                    tokio::spawn(async move {
+                        let service = service_fn(move |req| handle(req, data_root.clone()));
+                        let _ = http1::Builder::new().serve_connection(io, service).await;
+                    });
+                }
+            });
+        }
     }
 
     Ok(LabelsHttpHandle {

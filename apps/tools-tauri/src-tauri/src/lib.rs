@@ -1,6 +1,7 @@
 pub mod allowlist;
 pub mod crash_log;
 pub mod desk_bridge;
+pub mod hang_watchdog;
 pub mod labels;
 pub mod labels_http;
 pub mod labels_native;
@@ -8,11 +9,13 @@ pub mod labels_ro;
 pub mod lock_latch;
 pub mod migrate_login;
 pub mod pirate_pref;
+pub mod process_timeout;
 pub mod revision;
 pub mod services;
 pub mod session;
 pub mod shop_api;
 pub mod tray_chrome;
+pub mod ui_dialog;
 pub mod updates;
 pub mod window_state;
 
@@ -21,7 +24,9 @@ use lock_latch::accepts_publish;
 use pirate_pref::{read_pirate_idle_enabled, write_pirate_idle_enabled};
 use revision::{package_version, revision_label};
 use serde::Deserialize;
-use services::{follow_enabled, set_follow_enabled, start_core_services, RuntimeServices};
+use services::{
+    follow_enabled, set_follow_enabled, start_core_services_bounded, RuntimeServices,
+};
 use session::{
     clear_session, read_session, shop_home_from_env, write_session, WidgetSession, SHOP_BASE,
 };
@@ -54,7 +59,21 @@ pub struct AppState {
 }
 
 const PIRATE_BUNDLE: &str = include_str!("../assets/pirate-shell.bundle.js");
+/// Tiny stub only at WebView init — full pirate loads deferred so first paint can't freeze.
+const PIRATE_STUB: &str = r#"
+(function(){
+  try {
+    window.__BF_PIRATE_SHELL__ = window.__BF_PIRATE_SHELL__ || { ready:false, deferred:true };
+  } catch (e) {}
+})();
+"#;
 const INJECT_JS: &str = include_str!("inject.js");
+
+fn pirate_force_inject() -> bool {
+    std::env::var("BF_PIRATE_INJECT")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
 
 fn parse_unlock_session(body: &str) -> Option<WidgetSession> {
     let data: serde_json::Value = serde_json::from_str(body).ok()?;
@@ -271,45 +290,39 @@ fn shop_unlock_json(
 fn check_for_updates(app: AppHandle, _state: State<AppState>) {
     let app2 = app.clone();
     tauri::async_runtime::spawn(async move {
+        hang_watchdog::mark("check_for_updates");
         let info = updates::check_shell_update().await;
         if info.available && info.mode == "git" {
-            let apply = app2
-                .dialog()
-                .message(&info.detail)
+            let detail = info.detail.clone();
+            let root = info.root.clone();
+            let app3 = app2.clone();
+            // Never blocking_show from async — GTK/WebKit deadlock risk (logan-a8 freeze).
+            app2.dialog()
+                .message(detail)
                 .kind(MessageDialogKind::Info)
                 .title("Check for updates")
                 .buttons(MessageDialogButtons::OkCancelCustom(
                     "Update and restart".into(),
                     "Later".into(),
                 ))
-                .blocking_show();
-            if apply {
-                if let Some(root) = info.root {
-                    match updates::apply_git_update(&root) {
-                        Ok(msg) => {
-                            app2.dialog()
-                                .message(msg)
-                                .kind(MessageDialogKind::Info)
-                                .title("Update applied")
-                                .blocking_show();
-                            app2.restart();
-                        }
-                        Err(err) => {
-                            app2.dialog()
-                                .message(err)
-                                .kind(MessageDialogKind::Warning)
-                                .title("Update failed")
-                                .blocking_show();
+                .show(move |apply| {
+                    if !apply {
+                        return;
+                    }
+                    if let Some(root) = root {
+                        match updates::apply_git_update(&root) {
+                            Ok(msg) => {
+                                ui_dialog::info(&app3, "Update applied", msg);
+                                app3.restart();
+                            }
+                            Err(err) => {
+                                ui_dialog::warn(&app3, "Update failed", err);
+                            }
                         }
                     }
-                }
-            }
+                });
         } else {
-            app2.dialog()
-                .message(&info.detail)
-                .kind(MessageDialogKind::Info)
-                .title("Check for updates")
-                .blocking_show();
+            ui_dialog::info(&app2, "Check for updates", info.detail);
         }
     });
 }
@@ -332,6 +345,14 @@ fn pirate_idle_pref_get() -> serde_json::Value {
 fn pirate_idle_pref_set(app: AppHandle, enabled: bool) {
     write_pirate_idle_enabled(enabled);
     let _ = app.emit("shell://pirate-idle-pref", serde_json::json!({ "enabled": enabled }));
+    if enabled {
+        if let Some(win) = app.get_webview_window("main") {
+            hang_watchdog::mark("pirate inject on pref enable");
+            if let Err(err) = win.eval(PIRATE_BUNDLE) {
+                crash_log::warn(format!("pirate inject on enable failed: {err}"));
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -587,13 +608,11 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
     match id {
         "shop_home" => navigate_shop(app, &shop_home_from_env()),
         "save_download" => {
-            app.dialog()
-                .message(
-                    "When the shop starts a file download, Tools prompts for a save folder (see Downloads). Cmd/Ctrl+S opens that reminder; Electron parity for silent download paths is still landing.",
-                )
-                .kind(MessageDialogKind::Info)
-                .title("Downloads")
-                .blocking_show();
+            ui_dialog::info(
+                app,
+                "Downloads",
+                "When the shop starts a file download, Tools prompts for a save folder (see Downloads). Cmd/Ctrl+S opens that reminder; Electron parity for silent download paths is still landing.",
+            );
         }
         "back" => {
             if let Some(win) = app.get_webview_window("main") {
@@ -639,38 +658,24 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
                 })
                 .await
                 {
-                    Ok(body) => {
-                        app2.dialog()
-                            .message(body.to_string())
-                            .kind(MessageDialogKind::Info)
-                            .title("Pirate leaderboard")
-                            .blocking_show();
-                    }
-                    Err(err) => {
-                        app2.dialog()
-                            .message(err)
-                            .kind(MessageDialogKind::Warning)
-                            .title("Pirate leaderboard")
-                            .blocking_show();
-                    }
+                    Ok(body) => ui_dialog::info(&app2, "Pirate leaderboard", body.to_string()),
+                    Err(err) => ui_dialog::warn(&app2, "Pirate leaderboard", err),
                 }
             });
         }
         "enable_autostart" => {
             use tauri_plugin_autostart::ManagerExt;
             match app.autolaunch().enable() {
-                Ok(()) => app
-                    .dialog()
-                    .message("Start at login enabled for Black Forest Tools (Tauri).")
-                    .kind(MessageDialogKind::Info)
-                    .title("Autostart")
-                    .blocking_show(),
-                Err(err) => app
-                    .dialog()
-                    .message(format!("Could not enable autostart: {err}"))
-                    .kind(MessageDialogKind::Warning)
-                    .title("Autostart")
-                    .blocking_show(),
+                Ok(()) => ui_dialog::info(
+                    app,
+                    "Autostart",
+                    "Start at login enabled for Black Forest Tools (Tauri).",
+                ),
+                Err(err) => ui_dialog::warn(
+                    app,
+                    "Autostart",
+                    format!("Could not enable autostart: {err}"),
+                ),
             };
         }
         "labels_status" => {
@@ -687,25 +692,37 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
                     desk_bridge::bridge_port()
                 )
             };
-            app.dialog()
-                .message(detail)
-                .kind(MessageDialogKind::Info)
-                .title("Labels service")
-                .blocking_show();
+            ui_dialog::info(app, "Labels service", detail);
         }
         "labels_restart" => {
             let app_root = state.services.app_root.clone();
             let app2 = app.clone();
             tauri::async_runtime::spawn(async move {
-                let handle = labels::restart_labels_server(&app_root).await;
+                hang_watchdog::mark("labels_restart");
+                let handle = match tokio::time::timeout(
+                    std::time::Duration::from_secs(35),
+                    labels::restart_labels_server(&app_root),
+                )
+                .await
+                {
+                    Ok(h) => h,
+                    Err(_) => {
+                        hang_watchdog::mark("labels_restart TIMEOUT");
+                        LabelsHandle {
+                            ok: false,
+                            owned: false,
+                            adopted: false,
+                            port: labels::labels_port(),
+                            url: labels::labels_url(labels::labels_port()),
+                            reason: "Labels restart timed out (35s) — fail-soft.".into(),
+                            pid: None,
+                        }
+                    }
+                };
                 if let Some(st) = app2.try_state::<AppState>() {
                     *st.labels.write() = handle.clone();
                 }
-                app2.dialog()
-                    .message(handle.reason)
-                    .kind(MessageDialogKind::Info)
-                    .title("Labels service")
-                    .blocking_show();
+                ui_dialog::info(&app2, "Labels service", handle.reason);
             });
         }
         "follow_mode" => {
@@ -714,7 +731,7 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
         }
         "about" => {
             let detail = format!(
-                "Black Forest Tools (Tauri)\n{}\n\nElectron remains the shipping default until Cap’n enables the prefer-tauri-shell hop.\nDesk bridge :{} (side-by-side {}) · Labels :{} · pirate in-process.\nCrash log: {}",
+                "Black Forest Tools (Tauri)\n{}\n\nElectron remains the shipping default until Cap’n enables the prefer-tauri-shell hop.\nDesk bridge :{} (side-by-side {}) · Labels :{} · pirate deferred.\nCrash log: {}\nHang log: {}",
                 revision_label(&state.services.app_root),
                 desk_bridge::bridge_port(),
                 if desk_bridge::side_by_side_enabled() {
@@ -723,13 +740,10 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
                     "off / cutover"
                 },
                 labels::labels_port(),
-                crash_log::log_path().display()
+                crash_log::log_path().display(),
+                hang_watchdog::hang_log_path().display()
             );
-            app.dialog()
-                .message(detail)
-                .kind(MessageDialogKind::Info)
-                .title("About Black Forest Tools")
-                .blocking_show();
+            ui_dialog::info(app, "About Black Forest Tools", detail);
         }
         "open_firefox" => {
             let app2 = app.clone();
@@ -740,11 +754,11 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
                             let _ = open::that(url);
                         }
                         Err(err) => {
-                            app2.dialog()
-                                .message(format!("Firefox handoff failed: {err}"))
-                                .kind(MessageDialogKind::Warning)
-                                .title("Firefox")
-                                .blocking_show();
+                            ui_dialog::warn(
+                                &app2,
+                                "Firefox",
+                                format!("Firefox handoff failed: {err}"),
+                            );
                         }
                     }
                 } else {
@@ -776,6 +790,12 @@ pub fn run() {
             Some(vec!["--autostart"]),
         ))
         .setup(|app| {
+            hang_watchdog::start(format!(
+                "boot bridge=:{} labels=:{} side_by_side={}",
+                desk_bridge::bridge_port(),
+                labels::labels_port(),
+                desk_bridge::side_by_side_enabled()
+            ));
             crash_log::mirror_session_dir_note();
             crash_log::info(format!(
                 "boot bridge=:{} labels=:{} side_by_side={}",
@@ -790,10 +810,17 @@ pub fn run() {
             ));
 
             let handle = app.handle().clone();
-            let services = tauri::async_runtime::block_on(start_core_services())?;
+            hang_watchdog::mark("setup block_on start_core_services_bounded");
+            let services = tauri::async_runtime::block_on(start_core_services_bounded())?;
+            hang_watchdog::mark("setup services returned");
             crash_log::info(format!(
-                "services up revision={} labels_ok={} labels_url={} labels_reason={}",
+                "services up revision={} bridge={} labels_ok={} labels_url={} labels_reason={}",
                 revision_label(&services.app_root),
+                services
+                    .bridge
+                    .as_ref()
+                    .map(|b| format!(":{}", b.port))
+                    .unwrap_or_else(|| "down".into()),
                 services.labels.ok,
                 services.labels.url,
                 services.labels.reason
@@ -809,16 +836,22 @@ pub fn run() {
             }
 
             let shop = shop_home_from_env();
-            // Single-instance: refuse if another Tools owns the prefer lock file softly;
-            // Desk bridge bind fails if the chosen port is taken (Electron on :8788 / other Tauri).
+            // Soft single-instance latch — never blocks boot. Stale locks clear after 30m
+            // (was 2h); a second copy still opens so Electron fallback stays usable.
             let instance_lock = session::session_dir().join("tauri-instance.lock");
             let _ = std::fs::create_dir_all(session::session_dir());
             if instance_lock.exists() {
-                // Stale lock from a crash is cleared after 2h.
                 if let Ok(meta) = std::fs::metadata(&instance_lock) {
                     if let Ok(modified) = meta.modified() {
-                        if modified.elapsed().map(|d| d.as_secs() > 7200).unwrap_or(true) {
+                        if modified.elapsed().map(|d| d.as_secs() > 1800).unwrap_or(true) {
                             let _ = std::fs::remove_file(&instance_lock);
+                        } else {
+                            hang_watchdog::mark(
+                                "tauri-instance.lock present — another copy may be running; continuing fail-soft",
+                            );
+                            crash_log::warn(
+                                "tauri-instance.lock present — continuing (fail-soft; Electron remains fallback)",
+                            );
                         }
                     }
                 }
@@ -839,7 +872,7 @@ pub fn run() {
             )
             .title("Black Forest Tools")
             .min_inner_size(window_state::MIN_WIDTH, window_state::MIN_HEIGHT)
-            .initialization_script(PIRATE_BUNDLE)
+            .initialization_script(PIRATE_STUB)
             .initialization_script(INJECT_JS)
             .on_navigation(|url| {
                 let allowed = allowlist::navigation_allowed(url.as_str());
@@ -884,7 +917,29 @@ pub fn run() {
             }
 
             let win = builder.build()?;
+            hang_watchdog::mark("webview main built");
             let _ = ensure_offline_page();
+
+            // Defer pirate bundle until after first paint — always-on init script froze logan-a8.
+            {
+                let win_pirate = win.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    let enabled = read_pirate_idle_enabled() || pirate_force_inject();
+                    if !enabled {
+                        hang_watchdog::mark("pirate inject skipped (pref off)");
+                        return;
+                    }
+                    hang_watchdog::mark("pirate deferred inject begin");
+                    match win_pirate.eval(PIRATE_BUNDLE) {
+                        Ok(()) => hang_watchdog::mark("pirate deferred inject ok"),
+                        Err(err) => {
+                            hang_watchdog::mark(format!("pirate deferred inject FAIL-SOFT: {err}"));
+                            crash_log::warn(format!("pirate inject failed: {err}"));
+                        }
+                    }
+                });
+            }
 
             let persist_win = win.clone();
             win.on_window_event(move |event| {

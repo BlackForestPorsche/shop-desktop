@@ -147,12 +147,13 @@ fn ensure_labels_deps(labels_root: &Path) -> Result<(), String> {
     if marker.is_dir() {
         return Ok(());
     }
-    let status = Command::new("npm")
-        .arg("install")
+    crate::hang_watchdog::mark("npm install labels (30s cap)");
+    let mut cmd = Command::new("npm");
+    cmd.arg("install")
         .arg("--omit=dev")
-        .current_dir(labels_root)
-        .status()
-        .map_err(|e| format!("npm install failed to start: {e}"))?;
+        .current_dir(labels_root);
+    let status = crate::process_timeout::status_with_timeout(&mut cmd, Duration::from_secs(30))
+        .map_err(|e| format!("npm install failed/timed out: {e}"))?;
     if status.success() {
         Ok(())
     } else {

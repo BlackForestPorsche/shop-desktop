@@ -8,8 +8,12 @@
 //!
 //! Never changes the OS default printer (HP9130e stays default).
 
+use crate::process_timeout::status_with_timeout;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
+
+const PRINT_TIMEOUT: Duration = Duration::from_secs(25);
 
 pub const QUEUE_HINT: &str = "LabelWriter550";
 
@@ -59,20 +63,20 @@ pub fn send_pdf_to_queue(
     if key.is_empty() {
         return Err("That label size is not on the 550.".into());
     }
-    let status = Command::new("lp")
-        .args([
-            "-d",
-            queue,
-            "-o",
-            &format!("PageSize={key}"),
-            "-o",
-            "PrintQuality=Graphics",
-            "-n",
-            "1",
-        ])
-        .arg(pdf_path)
-        .status()
-        .map_err(|e| format!("lp spawn failed: {e}"))?;
+    let mut cmd = Command::new("lp");
+    cmd.args([
+        "-d",
+        queue,
+        "-o",
+        &format!("PageSize={key}"),
+        "-o",
+        "PrintQuality=Graphics",
+        "-n",
+        "1",
+    ])
+    .arg(pdf_path);
+    let status = status_with_timeout(&mut cmd, PRINT_TIMEOUT)
+        .map_err(|e| format!("lp spawn/timeout: {e}"))?;
     if status.success() {
         Ok(format!("queued on {queue} page={key}"))
     } else {
@@ -100,33 +104,38 @@ pub fn send_pdf_windows(pdf_path: &Path, page_key: &str) -> Result<String, Strin
     for cand in sumatra_candidates {
         let p = PathBuf::from(cand.trim());
         if p.is_file() {
-            let status = Command::new(&p)
-                .args([
-                    "-print-to",
-                    &printer,
-                    "-silent",
-                    &pdf_path.to_string_lossy(),
-                ])
-                .status()
-                .map_err(|e| format!("SumatraPDF spawn failed: {e}"))?;
-            if status.success() {
-                return Ok(format!("sumatra printed to {printer}"));
+            let mut cmd = Command::new(&p);
+            cmd.args([
+                "-print-to",
+                &printer,
+                "-silent",
+                &pdf_path.to_string_lossy(),
+            ]);
+            match status_with_timeout(&mut cmd, PRINT_TIMEOUT) {
+                Ok(status) if status.success() => {
+                    return Ok(format!("sumatra printed to {printer}"));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    crate::crash_log::warn(format!("SumatraPDF timeout/fail: {err}"));
+                }
             }
         }
     }
-    // Shell PrintTo verb (needs a PDF handler that implements PrintTo).
-    let status = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!(
-                "Start-Process -FilePath '{}' -Verb PrintTo -ArgumentList '{}' -WindowStyle Hidden -Wait",
-                pdf_path.display(),
-                printer.replace('\'', "''")
-            ),
-        ])
-        .status()
-        .map_err(|e| format!("PrintTo spawn failed: {e}"))?;
+    // Shell PrintTo verb — Wait capped so a stuck PDF handler cannot freeze Labels forever.
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-Command",
+        &format!(
+            "$p = Start-Process -FilePath '{}' -Verb PrintTo -ArgumentList '{}' -WindowStyle Hidden -PassThru; if (-not $p.WaitForExit({})) {{ try {{ $p.Kill() }} catch {{}} ; exit 124 }}",
+            pdf_path.display(),
+            printer.replace('\'', "''"),
+            PRINT_TIMEOUT.as_millis()
+        ),
+    ]);
+    let status = status_with_timeout(&mut cmd, PRINT_TIMEOUT + Duration::from_secs(5))
+        .map_err(|e| format!("PrintTo spawn/timeout: {e}"))?;
     if status.success() {
         Ok(format!("printto printed to {printer}"))
     } else {
