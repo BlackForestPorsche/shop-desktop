@@ -76,13 +76,13 @@ pub fn check_git_update(app_root: &Path) -> String {
             let remote = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !remote.is_empty() && remote != local {
                 format!(
-                    "Update available.\n\nLocal:  {}\nOrigin: {}\n\nRun git pull in the shop-desktop checkout, then restart Tools.\n(Windows Portable channel is not wired in this Tauri demo yet — blocking cutover.)",
+                    "Update available.\n\nLocal:  {}\nOrigin: {}\n\nRun Settings → Check for updates (or git pull on the shop-desktop checkout), then restart Tools.\nInstaller / tauri-demo Setup is the Windows path — Portable is retired.",
                     &local[..7.min(local.len())],
                     &remote[..7.min(remote.len())]
                 )
             } else {
                 format!(
-                    "Up to date.\n\n{}\n\nElectron git/Portable update paths must be revalidated on this binary before cutover.",
+                    "Up to date.\n\n{}\n\nElectron stays the shipping default until Cap’n opts into Prefer-Tauri. Use installer / tauri-demo Setup on Windows (Portable is retired).",
                     revision_label(app_root)
                 )
             }

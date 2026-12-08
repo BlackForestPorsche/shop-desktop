@@ -26,6 +26,36 @@ for _ in $(seq 1 50); do
   sleep 0.2
 done
 
+echo "== cutover port probes ==" >&2
+LABELS_HEALTH="$(curl -fsS "http://127.0.0.1:8080/health")"
+echo "$LABELS_HEALTH" | tee "$OUT/labels-health.json" >/dev/null
+DESK_HEALTH="$(curl -fsS "http://127.0.0.1:8788/health")"
+echo "$DESK_HEALTH" | tee "$OUT/desk-health.json" >/dev/null
+python3 - <<PY
+import json, sys
+labels = json.load(open("$OUT/labels-health.json"))
+desk = json.load(open("$OUT/desk-health.json"))
+if not (labels.get("ok") is True or labels.get("engine") or labels.get("pngPrintEngine")):
+    print("labels /health unexpected:", labels, file=sys.stderr)
+    sys.exit(1)
+engine = labels.get("pngPrintEngine") or labels.get("engine") or ""
+print(f"labels engine={engine!r} imageMagick={labels.get('imageMagick')} pngPrintEngine={labels.get('pngPrintEngine')}")
+# Desk bridge /health should answer (shape varies); require HTTP 200 already via curl -fsS.
+if desk is None:
+    print("desk /health empty", file=sys.stderr)
+    sys.exit(1)
+# Soft: record imageMagick; do not fail when absent (printpdf is primary PNG→PDF).
+open("$OUT/port-probe.json", "w").write(json.dumps({
+  "desk": 8788,
+  "labels": 8080,
+  "labelsHealth": labels,
+  "deskHealth": desk,
+  "imageMagick": labels.get("imageMagick"),
+  "pngPrintEngine": labels.get("pngPrintEngine") or engine,
+}, indent=2) + "\n")
+print("cutover port probes ok")
+PY
+
 echo "== labelwriter dry-run proof ==" >&2
 BF_LABELS_PROOF_OUT="$OUT/labelwriter-proof.json" \
   "$ROOT/apps/tools-tauri/scripts/labelwriter-dryrun-proof.sh" | tee "$OUT/labelwriter-proof.out"
@@ -64,12 +94,16 @@ else
   (cd "$ROOT/apps/tools-tauri/src-tauri" && cargo test --lib -- --test-threads=1) | tee "$OUT/cargo-test.out"
 fi
 
+IMAGEMAGICK="$(python3 -c "import json; print(json.load(open('$OUT/labels-health.json')).get('imageMagick'))" 2>/dev/null || echo null)"
+PNG_ENGINE="$(python3 -c "import json; d=json.load(open('$OUT/labels-health.json')); print(d.get('pngPrintEngine') or d.get('engine') or '')" 2>/dev/null || echo "")"
 cat >"$OUT/summary.json" <<EOF
 {
   "at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "host": "$(hostname)",
   "livePrint": false,
-  "ports": {"desk": 8788, "labels": 8080},
+  "ports": {"desk": 8788, "labels": 8080, "probed": true},
+  "imageMagick": $IMAGEMAGICK,
+  "pngPrintEngine": "$PNG_ENGINE",
   "out": "$OUT",
   "ok": true
 }

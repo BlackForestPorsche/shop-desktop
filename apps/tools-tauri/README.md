@@ -31,7 +31,7 @@ GitHub Actions: `.github/workflows/build-tauri.yml` (jobs `tauri-linux` + `tauri
 
 Labels/DYMO rules are unchanged: never set the OS default printer (HP9130e stays default).
 
-**ImageMagick (product PNG Print):** Rust `POST /api/print` converts the Labels editor PNG → PDF with `magick` or `convert` before silent CUPS. Create RO (`/api/print-ro`) builds PDF in-process and does **not** need ImageMagick. Install ImageMagick on the desk (`pacman -S imagemagick` / `apt install imagemagick`), or set `BF_LABELS_NATIVE=0` to fall back to Node Labels (pdf-lib). `/health` and `/api/printer` report `imageMagick: true|false`.
+**PNG Print:** Rust `POST /api/print` embeds the Labels editor PNG → PDF **in-process** (`printpdf`, Electron pdf-lib parity) using `X-Width-Pt` / `X-Height-Pt` / `X-Copies`. ImageMagick (`magick`/`convert`) is an optional fallback only. Create RO (`/api/print-ro`) already builds PDF in-process. `/health` and `/api/printer` report `pngPrintEngine: "printpdf"` and `imageMagick` for the fallback.
 
 **Desk** stays a **browser** extension talking to the in-app bridge (not a Chrome extension loaded inside the WebView).
 

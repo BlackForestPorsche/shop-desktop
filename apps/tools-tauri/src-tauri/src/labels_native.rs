@@ -51,10 +51,12 @@ pub fn cups_queue_name() -> Option<String> {
 }
 
 /// Silent PDF print via CUPS — does **not** set the OS default printer.
+/// `copies` is for single-page PDFs (ImageMagick fallback). Multi-page printpdf embeds N pages and should pass 1.
 pub fn send_pdf_to_queue(
     pdf_path: &Path,
     queue: &str,
     page_key: &str,
+    copies: u32,
 ) -> Result<String, String> {
     if !pdf_path.is_file() {
         return Err(format!("PDF missing: {}", pdf_path.display()));
@@ -63,6 +65,7 @@ pub fn send_pdf_to_queue(
     if key.is_empty() {
         return Err("That label size is not on the 550.".into());
     }
+    let n = copies.clamp(1, 20).to_string();
     let mut cmd = Command::new("lp");
     cmd.args([
         "-d",
@@ -72,13 +75,13 @@ pub fn send_pdf_to_queue(
         "-o",
         "PrintQuality=Graphics",
         "-n",
-        "1",
+        &n,
     ])
     .arg(pdf_path);
     let status = status_with_timeout(&mut cmd, PRINT_TIMEOUT)
         .map_err(|e| format!("lp spawn/timeout: {e}"))?;
     if status.success() {
-        Ok(format!("queued on {queue} page={key}"))
+        Ok(format!("queued on {queue} page={key} copies={n}"))
     } else {
         Err(format!("lp exited {:?}", status.code()))
     }
@@ -185,14 +188,15 @@ fn windows_printer_name() -> Option<String> {
 }
 
 /// Platform silent print entry — CUPS on Unix, Sumatra/PrintTo on Windows.
-pub fn send_pdf_silent(pdf_path: &Path, page_key: &str) -> Result<String, String> {
+pub fn send_pdf_silent(pdf_path: &Path, page_key: &str, copies: u32) -> Result<String, String> {
     if cfg!(windows) {
+        let _ = copies; // Sumatra/PrintTo: multi-page PDF preferred; single-page repeats not wired.
         send_pdf_windows(pdf_path, page_key)
     } else {
         let queue = cups_queue_name().ok_or_else(|| {
             "No LabelWriter/DYMO CUPS queue is installed on this computer.".to_string()
         })?;
-        send_pdf_to_queue(pdf_path, &queue, page_key)
+        send_pdf_to_queue(pdf_path, &queue, page_key, copies)
     }
 }
 

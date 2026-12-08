@@ -261,11 +261,13 @@ fn describe_printer() -> Value {
         obj.insert("engine".into(), json!("rust-native"));
         obj.insert("livePrintEnabled".into(), json!(live_print_enabled()));
         obj.insert("imageMagick".into(), json!(imagemagick_available()));
+        obj.insert("pngPrintEngine".into(), json!("printpdf"));
         obj.insert(
             "capabilities".into(),
             json!({
                 "shopPrintCors": true,
-                "pngPrintNeedsImageMagick": true,
+                "pngPrintInProcess": true,
+                "pngPrintNeedsImageMagick": false,
             }),
         );
         obj.insert("mediaKeys".into(), json!(PAGE_KEYS));
@@ -376,8 +378,7 @@ fn urlencoding_decode(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Product Labels Print (`POST /api/print` PNG→PDF) needs ImageMagick on PATH.
-/// Create RO PDF path does not. Electron Node Labels uses pdf-lib instead.
+/// Optional ImageMagick fallback for PNG→PDF (primary path is in-process printpdf).
 pub fn imagemagick_available() -> bool {
     for bin in ["magick", "convert"] {
         let mut cmd = Command::new(bin);
@@ -393,8 +394,70 @@ pub fn imagemagick_available() -> bool {
     false
 }
 
-fn png_to_pdf(png_path: &Path, pdf_path: &Path) -> Result<(), String> {
-    // Prefer ImageMagick / magick; never touch the default printer. Cap wait so print HTTP can't hang.
+fn pt_to_mm(pt: f64) -> printpdf::Mm {
+    printpdf::Mm((pt * 25.4 / 72.0) as f32)
+}
+
+fn parse_page_dims_from_key(page_key: &str) -> Option<(f64, f64)> {
+    // Electron media keys look like w79h252 or w79h252.1 (suffix is variant, not height).
+    let re = regex::Regex::new(r"(?i)^w(\d+)h(\d+)").ok()?;
+    let caps = re.captures(page_key)?;
+    let w: f64 = caps.get(1)?.as_str().parse().ok()?;
+    let h: f64 = caps.get(2)?.as_str().parse().ok()?;
+    if (18.0..=800.0).contains(&w) && (18.0..=8000.0).contains(&h) {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+/// Electron `pngToPdf` parity — embed PNG on page(s) sized in points.
+fn png_to_pdf_printpdf(
+    png: &[u8],
+    width_pt: f64,
+    height_pt: f64,
+    copies: u32,
+) -> Result<Vec<u8>, String> {
+    use printpdf::{Op, PdfDocument, PdfPage, PdfSaveOptions, RawImage, XObjectTransform};
+    if !(18.0..=800.0).contains(&width_pt) || !(18.0..=8000.0).contains(&height_pt) {
+        return Err("That label size is off.".into());
+    }
+    let count = copies.clamp(1, 20);
+    let mut warnings = Vec::new();
+    let image = RawImage::decode_from_bytes(png, &mut warnings)
+        .map_err(|e| format!("PNG decode failed: {e}"))?;
+    let mut doc = PdfDocument::new("Black Forest Labels");
+    let image_id = doc.add_image(&image);
+    let page_w = pt_to_mm(width_pt);
+    let page_h = pt_to_mm(height_pt);
+    let mut pages = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        pages.push(PdfPage::new(
+            page_w,
+            page_h,
+            vec![Op::UseXobject {
+                id: image_id.clone(),
+                transform: XObjectTransform {
+                    // One PDF point per CSS/pt at 72 dpi — matches pdf-lib drawImage box.
+                    dpi: Some(72.0),
+                    scale_x: Some(1.0),
+                    scale_y: Some(1.0),
+                    ..Default::default()
+                },
+            }],
+        ));
+    }
+    let mut save_warnings = Vec::new();
+    let bytes = doc
+        .with_pages(pages)
+        .save(&PdfSaveOptions::default(), &mut save_warnings);
+    if bytes.len() < 32 || !bytes.starts_with(b"%PDF") {
+        return Err("printpdf produced empty PDF".into());
+    }
+    Ok(bytes)
+}
+
+fn png_to_pdf_imagemagick(png_path: &Path, pdf_path: &Path) -> Result<(), String> {
     for (bin, args_prefix) in [
         ("magick", vec![png_path.to_string_lossy().to_string()]),
         ("convert", vec![png_path.to_string_lossy().to_string()]),
@@ -415,7 +478,50 @@ fn png_to_pdf(png_path: &Path, pdf_path: &Path) -> Result<(), String> {
             }
         }
     }
-    Err("Need ImageMagick (`magick`/`convert`) to raster→PDF for silent CUPS print, or set BF_LABELS_NATIVE=0 to use Node Labels.".into())
+    Err("ImageMagick (`magick`/`convert`) fallback failed".into())
+}
+
+fn png_to_pdf(
+    png: &[u8],
+    png_path: &Path,
+    pdf_path: &Path,
+    width_pt: f64,
+    height_pt: f64,
+    copies: u32,
+) -> Result<&'static str, String> {
+    match png_to_pdf_printpdf(png, width_pt, height_pt, copies) {
+        Ok(bytes) => {
+            std::fs::write(pdf_path, bytes).map_err(|e| e.to_string())?;
+            Ok("printpdf")
+        }
+        Err(err) => {
+            crate::crash_log::warn(format!("printpdf png→pdf failed ({err}); trying ImageMagick"));
+            if !imagemagick_available() {
+                return Err(
+                    "Could not build the label PDF. Install ImageMagick on this desk (`pacman -S imagemagick` / `apt install imagemagick`), then try Print again.".into(),
+                );
+            }
+            match png_to_pdf_imagemagick(png_path, pdf_path) {
+                Ok(()) => Ok("imagemagick"),
+                Err(magick_err) => {
+                    crate::crash_log::warn(format!("ImageMagick png→pdf failed: {magick_err}"));
+                    Err(
+                        "Could not build the label PDF. Install or repair ImageMagick on this desk, then try Print again.".into(),
+                    )
+                }
+            }
+        }
+    }
+}
+
+fn print_pdf_error_body(err: String) -> Value {
+    let missing = err.contains("Install ImageMagick") && !imagemagick_available();
+    json!({
+        "error": err,
+        "code": if missing { "imagemagick_missing" } else { "png_pdf_failed" },
+        "imageMagick": imagemagick_available(),
+        "pngPrintEngine": "printpdf",
+    })
 }
 
 async fn handle(
@@ -444,6 +550,7 @@ async fn handle(
                 "engine": "rust-native",
                 "livePrintEnabled": live_print_enabled(),
                 "imageMagick": imagemagick_available(),
+                "pngPrintEngine": "printpdf",
             }),
         ));
     }
@@ -702,7 +809,7 @@ async fn handle(
                 json!({ "ok": false, "printed": false, "error": err.to_string() }),
             ));
         }
-        let result = send_pdf_silent(&pdf_path, labels_ro::page_key());
+        let result = send_pdf_silent(&pdf_path, labels_ro::page_key(), 1);
         let _ = std::fs::remove_file(&pdf_path);
         return match result {
             Ok(job) => {
@@ -755,6 +862,38 @@ async fn handle(
                 json!({ "error": "That label size is not on the 550." }),
             ));
         };
+        let width_header = req
+            .headers()
+            .get("x-width-pt")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<f64>().ok());
+        let height_header = req
+            .headers()
+            .get("x-height-pt")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<f64>().ok());
+        let copies = req
+            .headers()
+            .get("x-copies")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1)
+            .clamp(1, 20);
+        let (width_pt, height_pt) = match (width_header, height_header) {
+            (Some(w), Some(h)) if (18.0..=800.0).contains(&w) && (18.0..=8000.0).contains(&h) => {
+                (w, h)
+            }
+            _ => match parse_page_dims_from_key(&page_key) {
+                Some(dims) => dims,
+                None => {
+                    return Ok(json_response(
+                        StatusCode::BAD_REQUEST,
+                        &origin,
+                        json!({ "error": "That label size is off." }),
+                    ));
+                }
+            },
+        };
         let collected = req.collect().await;
         let png = match collected {
             Ok(c) => c.to_bytes(),
@@ -799,25 +938,36 @@ async fn handle(
                 }),
             ));
         }
-        if let Err(err) = png_to_pdf(&png_path, &pdf_path) {
-            let _ = std::fs::remove_file(&png_path);
-            return Ok(json_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &origin,
-                json!({ "error": err }),
-            ));
-        }
-        crate::hang_watchdog::mark("api/print LIVE begin");
-        let result = send_pdf_silent(&pdf_path, &page_key);
+        let engine = match png_to_pdf(&png, &png_path, &pdf_path, width_pt, height_pt, copies) {
+            Ok(engine) => engine,
+            Err(err) => {
+                let _ = std::fs::remove_file(&png_path);
+                return Ok(json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &origin,
+                    print_pdf_error_body(err),
+                ));
+            }
+        };
+        crate::hang_watchdog::mark(format!("api/print LIVE begin pngPdf={engine}"));
+        // printpdf embeds N pages → lp -n 1; ImageMagick single page → lp -n copies.
+        let lp_copies = if engine == "printpdf" { 1 } else { copies };
+        let result = send_pdf_silent(&pdf_path, &page_key, lp_copies);
         let _ = std::fs::remove_file(&png_path);
         let _ = std::fs::remove_file(&pdf_path);
         return match result {
             Ok(job) => {
-                crate::hang_watchdog::mark(format!("api/print LIVE ok job={job}"));
+                crate::hang_watchdog::mark(format!("api/print LIVE ok job={job} pngPdf={engine}"));
                 Ok(json_response(
                     StatusCode::OK,
                     &origin,
-                    json!({ "ok": true, "job": job, "engine": "rust-native", "pageKey": page_key }),
+                    json!({
+                        "ok": true,
+                        "job": job,
+                        "engine": "rust-native",
+                        "pngPdf": engine,
+                        "pageKey": page_key
+                    }),
                 ))
             }
             Err(err) => Ok(json_response(
@@ -1003,8 +1153,32 @@ mod tests {
         assert!(body.get("usb").is_some());
         assert!(body.get("usbError").is_some());
         assert_eq!(body["capabilities"]["shopPrintCors"], true);
-        assert_eq!(body["capabilities"]["pngPrintNeedsImageMagick"], true);
+        assert_eq!(body["capabilities"]["pngPrintInProcess"], true);
+        assert_eq!(body["capabilities"]["pngPrintNeedsImageMagick"], false);
+        assert_eq!(body["pngPrintEngine"], "printpdf");
         assert!(body.get("imageMagick").is_some());
+    }
+
+    #[test]
+    fn parse_dims_from_media_key() {
+        assert_eq!(parse_page_dims_from_key("w79h252"), Some((79.0, 252.0)));
+        assert_eq!(parse_page_dims_from_key("w79h252.1"), Some((79.0, 252.0)));
+        assert!(parse_page_dims_from_key("Letter").is_none());
+    }
+
+    #[test]
+    fn printpdf_png_round_trip_small() {
+        // 1x1 PNG
+        let png = [
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xd7, 0x63, 0xf8, 0xff, 0xff, 0x3f, 0x00, 0x05, 0xfe, 0x02, 0xfe, 0xdc, 0xcc, 0x59,
+            0xe7, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        let pdf = png_to_pdf_printpdf(&png, 79.0, 252.0, 1).expect("pdf");
+        assert!(pdf.starts_with(b"%PDF"));
+        assert!(pdf.len() > 64);
     }
 
     #[test]

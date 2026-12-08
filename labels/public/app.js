@@ -494,6 +494,15 @@ function renderStatus() {
   const strong = document.createElement("strong");
   strong.textContent = info.message || info.queue;
   host.append(pill, strong);
+  // Tauri Rust Labels: only when PNG Print still needs host ImageMagick (printpdf path sets false).
+  if (info.capabilities?.pngPrintNeedsImageMagick && info.imageMagick === false) {
+    const note = document.createElement("span");
+    note.className = "pill warn";
+    note.textContent = "Install ImageMagick for product Print";
+    note.title =
+      "Create RO labels still work. Product PNG Print needs ImageMagick (magick) on this desk, or a Tools build with in-process printpdf.";
+    host.append(note);
+  }
 }
 
 function renderSaved() {
@@ -662,7 +671,15 @@ async function printLabel() {
       body: blob,
     });
     const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload.error || "The 550 did not take the label.");
+    if (!response.ok) {
+      if (payload.code === "imagemagick_missing" || payload.code === "png_pdf_failed") {
+        throw new Error(
+          payload.error ||
+            "Could not build the label PDF. Install ImageMagick on this desk, then try Print again.",
+        );
+      }
+      throw new Error(payload.error || "The 550 did not take the label.");
+    }
     $("error").classList.remove("error");
     const sent = payload.job || "Sent to the LabelWriter 550.";
     $("error").textContent = copies > 1 ? `${sent} (${copies} copies)` : sent;

@@ -307,13 +307,8 @@ pub async fn start_labels_server(app_root: &Path) -> LabelsHandle {
                     let live = crate::labels_http::live_print_enabled();
                     let magick = crate::labels_http::imagemagick_available();
                     crate::crash_log::info(format!(
-                        "Rust Labels :{port} livePrintEnabled={live} imageMagick={magick} (BF_LABELS_DRY_RUN forces dry-run; PNG Print needs magick/convert)"
+                        "Rust Labels :{port} livePrintEnabled={live} pngPrint=printpdf imageMagickFallback={magick} (BF_LABELS_DRY_RUN forces dry-run)"
                     ));
-                    if !magick {
-                        crate::crash_log::warn(
-                            "ImageMagick (`magick`/`convert`) missing — Labels Create RO PDF still works; product PNG Print (`POST /api/print`) will fail until ImageMagick is installed or BF_LABELS_NATIVE=0",
-                        );
-                    }
                     return LabelsHandle {
                         ok: true,
                         owned: true,
@@ -321,9 +316,9 @@ pub async fn start_labels_server(app_root: &Path) -> LabelsHandle {
                         port,
                         url: url.clone(),
                         reason: format!(
-                            "In-process Rust Labels on :{port} (live paper {}; ImageMagick {}).",
+                            "In-process Rust Labels on :{port} (live paper {}; PNG Print via printpdf{}).",
                             if live { "ON" } else { "forced dry-run" },
-                            if magick { "OK" } else { "MISSING — PNG Print needs magick/convert" }
+                            if magick { " + ImageMagick fallback" } else { "" }
                         ),
                         pid: Some(std::process::id()),
                     };

@@ -2,7 +2,8 @@
 
 **Audience:** shop site Downloads (`blackforest-tools`) and desk install docs.  
 **Owner of site UI:** separate PR on `blackforest-tools` (do not edit that repo from the shop-desktop Tauri worker).  
-**Shipping default:** Electron Tools Setup / Portable / Linux git install remain primary until Cap’n cutover.
+**Shipping default:** Electron Tools Setup / Linux git install remain primary until Cap’n cutover (Portable is retired).  
+**Labels PNG Print:** AppImage embeds in-process `printpdf` (no host ImageMagick required). ImageMagick remains an optional fallback. Create RO PDF is always in-process.
 
 ## Compatibility
 
@@ -53,7 +54,7 @@ Until the first green `build-tauri` publish, these URLs may 404; that is expecte
 
 ## What is not a Tauri download
 
-- `Black.Forest.Tools-Setup.exe` / Portable — **Electron** (default product)
+- `Black.Forest.Tools-Setup.exe` — **Electron** (default product; Portable retired)
 - Linux `~/shop-desktop` git clone + `npm run install-menu` — **Electron**
 - Labels / Desk extension / Dashboard — unchanged
 
