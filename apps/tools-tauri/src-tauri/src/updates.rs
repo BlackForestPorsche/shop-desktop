@@ -207,6 +207,20 @@ pub async fn check_tauri_demo_release() -> Result<UpdateInfo, String> {
     })
 }
 
+/// Interactive “up to date” copy — Electron hop download stays on Electron.
+/// Tauri only reports prefer-marker state; never downloads hop / flips site.
+pub fn up_to_date_dialog_detail(info: &UpdateInfo) -> String {
+    let prefer = if crate::prefer_tauri::is_prefer() {
+        "on (Settings → Prefer Tauri shell)"
+    } else {
+        "off (Electron launcher fallback available)"
+    };
+    format!(
+        "{}\n\nPrefer-Tauri marker: {prefer}.\n\nHop policy: this Tauri shell never downloads Switch-to-Tauri hop assets and never flips the shop site. Use Electron Check for updates for hop install; clear the prefer marker to fall back to Electron.",
+        info.detail
+    )
+}
+
 pub async fn check_shell_update() -> UpdateInfo {
     let app_root = resolve_app_root();
     if let Some(git_root) = resolve_git_update_root(&app_root) {
@@ -276,6 +290,23 @@ mod tests {
         assert!(shell_snoozed_for("git:def1234"));
         assert!(!shell_snoozed_for("git:other"));
         clear_shell_snooze();
+    }
+
+    #[test]
+    fn up_to_date_detail_states_no_hop_download() {
+        let info = UpdateInfo {
+            mode: "git".into(),
+            available: false,
+            detail: "Up to date.".into(),
+            current: "abc".into(),
+            upstream: "abc".into(),
+            download_url: None,
+            root: None,
+        };
+        let detail = up_to_date_dialog_detail(&info);
+        assert!(detail.contains("never downloads"));
+        assert!(detail.contains("Prefer-Tauri marker"));
+        assert!(!detail.contains("Switch to Tauri Tools"));
     }
 }
 

@@ -180,6 +180,63 @@ pub async fn request_firefox_handoff(token: &str) -> Result<String, ShopApiError
     Ok(url.to_string())
 }
 
+/// Rotate a live Bearer before it expires (`POST /api/widget/session/refresh`).
+/// Keeps original `login_at`. Does not write the session file — caller decides.
+pub async fn refresh_widget_session(current: &WidgetSession) -> Result<WidgetSession, ShopApiError> {
+    if current.token.is_empty() {
+        return Err(ShopApiError::Message("no widget token"));
+    }
+    let client = client()?;
+    let res = client
+        .post(format!("{SHOP_BASE}/api/widget/session/refresh"))
+        .header("Accept", "application/json")
+        .header("Authorization", format!("Bearer {}", current.token))
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send()
+        .await?;
+    let status = res.status().as_u16();
+    let body: Value = res.json().await.unwrap_or(Value::Null);
+    if status == 401 || status == 403 {
+        return Err(ShopApiError::Http(status, "widget token rejected".into()));
+    }
+    if status == 429 {
+        return Err(ShopApiError::Http(status, "refresh rate limited".into()));
+    }
+    if status != 200 {
+        return Err(ShopApiError::Http(status, "refresh failed".into()));
+    }
+    let token = body
+        .get("token")
+        .and_then(|v| v.as_str())
+        .ok_or(ShopApiError::Message("refresh returned no token"))?;
+    let expires_at = body
+        .get("expiresAt")
+        .and_then(|v| v.as_str())
+        .ok_or(ShopApiError::Message("refresh returned no expiresAt"))?;
+    Ok(WidgetSession {
+        token: token.to_string(),
+        expires_at: expires_at.to_string(),
+        person: body
+            .get("person")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| current.person.clone()),
+        role: body
+            .get("role")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| current.role.clone()),
+        login_at: if current.login_at.is_empty() {
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        } else {
+            current.login_at.clone()
+        },
+    })
+}
+
 pub async fn mint_widget_session(person: &str, pin: &str) -> Result<WidgetSession, ShopApiError> {
     let client = client()?;
     let res = client

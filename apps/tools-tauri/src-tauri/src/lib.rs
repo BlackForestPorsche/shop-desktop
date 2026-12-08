@@ -7,6 +7,7 @@ pub mod download_pref;
 pub mod follow_pref;
 pub mod hang_watchdog;
 pub mod prefer_tauri;
+pub mod session_refresh;
 pub mod session_watch;
 pub mod single_instance;
 pub mod site_update;
@@ -407,7 +408,12 @@ fn prompt_shell_update(app: AppHandle, interactive: bool) {
         updates::end_shell_check();
         if !info.available {
             if interactive {
-                ui_dialog::info(&app2, "Check for updates", info.detail);
+                // Hop download stays on Electron — never offer Switch-to-Tauri from this shell.
+                ui_dialog::info(
+                    &app2,
+                    "Check for updates",
+                    updates::up_to_date_dialog_detail(&info),
+                );
             }
             return;
         }
@@ -454,13 +460,40 @@ fn prompt_shell_update(app: AppHandle, interactive: bool) {
                 });
         } else if interactive {
             updates::end_shell_prompt();
-            ui_dialog::info(&app2, "Check for updates", info.detail);
+            // tauri-demo asset present — point at public URL; do not hop-download from here.
+            let detail = format!(
+                "{}\n\nHop policy: reinstall from the public tauri-demo release if needed. This shell does not download hop assets or flip the shop site.",
+                info.detail
+            );
+            ui_dialog::info(&app2, "Check for updates", detail);
         } else {
             updates::end_shell_prompt();
             hang_watchdog::mark(format!("shell update available mode={}", info.mode));
             ui_dialog::info(&app2, "Check for updates", info.detail);
         }
     });
+}
+
+/// Electron `browserUserAgent` — Chrome-like so shop does not treat the shell as a bot.
+fn browser_user_agent() -> String {
+    if let Ok(forced) = std::env::var("BF_TOOLS_USER_AGENT") {
+        let t = forced.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15".into();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".into();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".into()
+    }
 }
 
 fn open_auth_popup(app: &AppHandle, href: &str) {
@@ -1295,6 +1328,8 @@ pub fn run() {
                 "window.__BF_LABELS_PORT__={labels_port};window.__BF_LABELS_URL__='http://127.0.0.1:{labels_port}/';"
             );
 
+            // Electron browserUserAgent — avoid bare WebKit “bot” fingerprints on shop.
+            let browser_ua = browser_user_agent();
             let mut builder = WebviewWindowBuilder::new(
                 app,
                 "main",
@@ -1302,6 +1337,7 @@ pub fn run() {
             )
             .title("Black Forest Tools")
             .min_inner_size(window_state::MIN_WIDTH, window_state::MIN_HEIGHT)
+            .user_agent(&browser_ua)
             .initialization_script(PIRATE_STUB)
             .initialization_script(&labels_port_js)
             .initialization_script(INJECT_JS)
@@ -1473,6 +1509,26 @@ pub fn run() {
                     loop {
                         tokio::time::sleep(updates::SHELL_UPDATE_EVERY).await;
                         prompt_shell_update(app_shell.clone(), false);
+                    }
+                });
+            }
+
+            // Electron SESSION_REFRESH_EVERY_MS — renew Bearer before expiry + re-exchange.
+            {
+                let app_refresh = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        tokio::time::sleep(session_refresh::REFRESH_EVERY).await;
+                        match session_refresh::renew_shared_session_if_due().await {
+                            Ok(Some(next)) => {
+                                hang_watchdog::mark("session refresh rotated Bearer");
+                                exchange_and_inject(app_refresh.clone(), next.token).await;
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                crash_log::warn(format!("session refresh tick: {err}"));
+                            }
+                        }
                     }
                 });
             }
