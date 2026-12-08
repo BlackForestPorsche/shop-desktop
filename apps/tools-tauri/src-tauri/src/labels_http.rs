@@ -71,6 +71,19 @@ pub fn prefer_native() -> bool {
     }
 }
 
+/// Live LabelWriter output is **off by default** for Tauri demo.
+/// Cap’n 2026-12-07: Rust Labels was printing junk without a click — Desk/Create RO
+/// posts must not send paper until A8 soak explicitly opts in.
+/// Opt in: `BF_LABELS_LIVE_PRINT=1`. Dry-run always allowed.
+pub fn live_print_enabled() -> bool {
+    std::env::var("BF_LABELS_LIVE_PRINT")
+        .map(|v| {
+            let t = v.trim().to_ascii_lowercase();
+            t == "1" || t == "true" || t == "yes" || t == "on"
+        })
+        .unwrap_or(false)
+}
+
 fn shop_origins() -> Vec<String> {
     let mut out: Vec<String> = SHOP_ORIGINS.iter().map(|s| (*s).to_string()).collect();
     if let Ok(raw) = std::env::var("LABELS_CORS_ORIGINS") {
@@ -186,6 +199,7 @@ fn describe_printer() -> Value {
                     format!("{name} · {uri}")
                 },
                 "engine": "rust-native",
+                "livePrintEnabled": live_print_enabled(),
                 "capabilities": { "shopPrintCors": true },
                 "mediaKeys": PAGE_KEYS,
             })
@@ -197,6 +211,7 @@ fn describe_printer() -> Value {
             "name": "LabelWriter550",
             "message": "No LabelWriter/DYMO CUPS queue is installed on this computer.",
             "engine": "rust-native",
+            "livePrintEnabled": live_print_enabled(),
             "capabilities": { "shopPrintCors": true },
             "mediaKeys": PAGE_KEYS,
         }),
@@ -283,7 +298,8 @@ async fn handle(
             json!({
                 "ok": true,
                 "service": "blackforest-labels-rust",
-                "engine": "rust-native"
+                "engine": "rust-native",
+                "livePrintEnabled": live_print_enabled(),
             }),
         ));
     }
@@ -363,9 +379,15 @@ async fn handle(
                 ));
             }
         };
-        let dry = dry_run || fields.dry_run;
+        let dry = dry_run || fields.dry_run || !live_print_enabled();
         let lines = labels_ro::ro_label_lines(&fields);
         if dry {
+            if !dry_run && !fields.dry_run && !live_print_enabled() {
+                crate::crash_log::warn(
+                    "print-ro live blocked — BF_LABELS_LIVE_PRINT not set (no paper)",
+                );
+                crate::hang_watchdog::mark("print-ro LIVE_BLOCKED no BF_LABELS_LIVE_PRINT");
+            }
             return Ok(json_response(
                 StatusCode::OK,
                 &origin,
@@ -374,17 +396,23 @@ async fn handle(
                     "printed": false,
                     "dryRun": true,
                     "engine": "rust-native",
+                    "livePrintEnabled": live_print_enabled(),
                     "fields": {
                         "lastName": fields.last_name,
                         "model": fields.model,
                         "roNumber": fields.ro_number,
                     },
                     "lines": lines,
-                    "message": "Dry run only — no label was sent to the printer."
+                    "message": if live_print_enabled() {
+                        "Dry run only — no label was sent to the printer.".to_string()
+                    } else {
+                        "Live LabelWriter print is OFF in Tauri (BF_LABELS_LIVE_PRINT unset). No paper sent.".to_string()
+                    }
                 }),
             ));
         }
-        // Live Create RO (Desk extension Origin) — in-process PDF + silent print.
+        // Live Create RO — only when Cap’n opts in with BF_LABELS_LIVE_PRINT=1.
+        crate::hang_watchdog::mark("print-ro LIVE begin");
         let pdf = match labels_ro::render_ro_label_pdf(&fields) {
             Ok(b) => b,
             Err(err) => {
@@ -409,24 +437,27 @@ async fn handle(
         let result = send_pdf_silent(&pdf_path, labels_ro::page_key());
         let _ = std::fs::remove_file(&pdf_path);
         return match result {
-            Ok(job) => Ok(json_response(
-                StatusCode::OK,
-                &origin,
-                json!({
-                    "ok": true,
-                    "printed": true,
-                    "dryRun": false,
-                    "engine": "rust-native",
-                    "job": job,
-                    "fields": {
-                        "lastName": fields.last_name,
-                        "model": fields.model,
-                        "roNumber": fields.ro_number,
-                    },
-                    "lines": lines,
-                    "message": "Label sent to the LabelWriter."
-                }),
-            )),
+            Ok(job) => {
+                crate::hang_watchdog::mark(format!("print-ro LIVE ok job={job}"));
+                Ok(json_response(
+                    StatusCode::OK,
+                    &origin,
+                    json!({
+                        "ok": true,
+                        "printed": true,
+                        "dryRun": false,
+                        "engine": "rust-native",
+                        "job": job,
+                        "fields": {
+                            "lastName": fields.last_name,
+                            "model": fields.model,
+                            "roNumber": fields.ro_number,
+                        },
+                        "lines": lines,
+                        "message": "Label sent to the LabelWriter."
+                    }),
+                ))
+            }
             Err(err) => Ok(json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &origin,
@@ -473,6 +504,23 @@ async fn handle(
                 json!({ "error": err.to_string() }),
             ));
         }
+        if !live_print_enabled() {
+            let _ = std::fs::remove_file(&png_path);
+            crate::crash_log::warn("api/print live blocked — BF_LABELS_LIVE_PRINT not set");
+            crate::hang_watchdog::mark("api/print LIVE_BLOCKED");
+            return Ok(json_response(
+                StatusCode::OK,
+                &origin,
+                json!({
+                    "ok": true,
+                    "printed": false,
+                    "dryRun": true,
+                    "engine": "rust-native",
+                    "pageKey": page_key,
+                    "message": "Live LabelWriter print is OFF in Tauri (BF_LABELS_LIVE_PRINT unset). No paper sent."
+                }),
+            ));
+        }
         if let Err(err) = png_to_pdf(&png_path, &pdf_path) {
             let _ = std::fs::remove_file(&png_path);
             return Ok(json_response(
@@ -481,15 +529,19 @@ async fn handle(
                 json!({ "error": err }),
             ));
         }
+        crate::hang_watchdog::mark("api/print LIVE begin");
         let result = send_pdf_silent(&pdf_path, &page_key);
         let _ = std::fs::remove_file(&png_path);
         let _ = std::fs::remove_file(&pdf_path);
         return match result {
-            Ok(job) => Ok(json_response(
-                StatusCode::OK,
-                &origin,
-                json!({ "ok": true, "job": job, "engine": "rust-native", "pageKey": page_key }),
-            )),
+            Ok(job) => {
+                crate::hang_watchdog::mark(format!("api/print LIVE ok job={job}"));
+                Ok(json_response(
+                    StatusCode::OK,
+                    &origin,
+                    json!({ "ok": true, "job": job, "engine": "rust-native", "pageKey": page_key }),
+                ))
+            }
             Err(err) => Ok(json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &origin,
@@ -598,5 +650,12 @@ mod tests {
     fn page_key_whitelist() {
         assert_eq!(safe_page_key("w79h252").as_deref(), Some("w79h252"));
         assert!(safe_page_key("Letter").is_none());
+    }
+
+    #[test]
+    fn live_print_defaults_off() {
+        // Unset in test process — default must be false (no surprise paper).
+        std::env::remove_var("BF_LABELS_LIVE_PRINT");
+        assert!(!live_print_enabled());
     }
 }

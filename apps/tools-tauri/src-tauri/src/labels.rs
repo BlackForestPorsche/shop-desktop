@@ -210,6 +210,10 @@ pub async fn start_labels_server(app_root: &Path) -> LabelsHandle {
                 // Keep handle alive for process lifetime (leak like Node child).
                 std::mem::forget(handle);
                 if wait_until_ready(&url).await {
+                    let live = crate::labels_http::live_print_enabled();
+                    crate::crash_log::info(format!(
+                        "Rust Labels :{port} livePrintEnabled={live} (paper requires BF_LABELS_LIVE_PRINT=1)"
+                    ));
                     return LabelsHandle {
                         ok: true,
                         owned: true,
@@ -217,7 +221,8 @@ pub async fn start_labels_server(app_root: &Path) -> LabelsHandle {
                         port,
                         url: url.clone(),
                         reason: format!(
-                            "In-process Rust Labels on :{port} (CUPS silent print; live Create RO still Node until RO PDF port)."
+                            "In-process Rust Labels on :{port} (live paper {} — set BF_LABELS_LIVE_PRINT=1 to enable).",
+                            if live { "ON" } else { "OFF" }
                         ),
                         pid: Some(std::process::id()),
                     };

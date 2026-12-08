@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Create RO dry-run soak against side-by-side Labels (:8081) or cutover (:8080).
-# Does not send paper to the LabelWriter. No secrets.
+# Create RO **dry-run only** soak against Labels (:8081 default).
+# NEVER sends paper. Refuses to run if dryRun is stripped or LIVE_PRINT is forced here.
 set -euo pipefail
 
 PORT="${BF_LABELS_PORT:-8081}"
@@ -8,12 +8,19 @@ BASE="http://127.0.0.1:${PORT}"
 ROUNDS="${BF_RO_SOAK_ROUNDS:-5}"
 OUT="${BF_RO_SOAK_OUT:-/tmp/bf-create-ro-soak-$(date +%Y%m%d-%H%M%S).json}"
 
+# Hard safety: this script must never live-print.
+if [[ "${BF_LABELS_LIVE_PRINT:-}" == "1" ]]; then
+  echo "Refusing: unset BF_LABELS_LIVE_PRINT before running this dry-run soak." >&2
+  exit 2
+fi
+
 if ! curl -fsS "${BASE}/health" >/dev/null; then
   echo "Labels not healthy on ${BASE}/health — start Tauri or Node Labels first." >&2
   exit 1
 fi
 
-payload='{"event":"create-ro","lastName":"SoakTest","model":"911 Carrera","roNumber":"RO-SOAK-1"}'
+# dryRun=1 is mandatory in the URL — do not remove.
+payload='{"event":"create-ro","lastName":"SoakTest","model":"911 Carrera","roNumber":"RO-SOAK-1","dryRun":true}'
 ok=0
 fail=0
 results="["
@@ -32,6 +39,12 @@ import time; print(int(time.time()*1000))
 PY
 )"
   ms=$((end_ms - start_ms))
+  # Must never claim printed:true
+  if echo "$body" | grep -qi '"printed"[[:space:]]*:[[:space:]]*true'; then
+    echo "ABORT: soak response claimed printed=true — live print leak" >&2
+    echo "$body" >&2
+    exit 3
+  fi
   if echo "$body" | grep -q '"ok"[[:space:]]*:[[:space:]]*true' && ! echo "$body" | grep -qi '"error"'; then
     ok=$((ok + 1))
     status="ok"
@@ -53,6 +66,7 @@ cat >"$OUT" <<EOF
   "rounds": $ROUNDS,
   "ok": $ok,
   "fail": $fail,
+  "livePrint": false,
   "samples": $results
 }
 EOF
