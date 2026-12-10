@@ -798,6 +798,72 @@ function drawPickup(c, pk, t) {
   c.restore();
 }
 
+/** XP gem pickup for survivors combat. */
+function drawXpGem(c, g, t) {
+  const bob = Math.sin(t * 0.006 + g.x * 0.02) * 3;
+  const fade = g.life < 3 ? 0.45 + 0.55 * Math.abs(Math.sin(t * 0.014)) : 1;
+  c.save();
+  c.globalAlpha = fade;
+  c.translate(g.x, g.y + bob);
+  c.shadowColor = "#7dffb2";
+  c.shadowBlur = 8;
+  c.fillStyle = "#1f8f5a";
+  c.beginPath();
+  c.moveTo(0, -9);
+  c.lineTo(7, 0);
+  c.lineTo(0, 9);
+  c.lineTo(-7, 0);
+  c.closePath();
+  c.fill();
+  c.fillStyle = "#9dffc8";
+  c.beginPath();
+  c.moveTo(0, -5);
+  c.lineTo(3, 0);
+  c.lineTo(0, 2);
+  c.lineTo(-3, 0);
+  c.closePath();
+  c.fill();
+  c.restore();
+}
+
+function drawOrbitBlades(c, o, t) {
+  c.save();
+  c.translate(o.x, o.y);
+  const n = Math.max(1, o.count | 0);
+  for (let i = 0; i < n; i++) {
+    const a = (o.phase || 0) * 6 + t * 0.012 + (i / n) * Math.PI * 2;
+    const x = Math.cos(a) * o.r;
+    const y = Math.sin(a) * o.r * 0.72;
+    c.save();
+    c.translate(x, y);
+    c.rotate(a + Math.PI / 2);
+    c.fillStyle = "rgba(230, 236, 245, 0.92)";
+    c.fillRect(-2, -10, 4, 20);
+    c.fillStyle = "#8ab4ff";
+    c.fillRect(-1, -8, 2, 8);
+    c.restore();
+  }
+  c.restore();
+}
+
+function drawHoming(c, h) {
+  c.save();
+  c.translate(h.x, h.y);
+  const ang = Math.atan2(h.vy || 0, h.vx || 1);
+  c.rotate(ang);
+  c.fillStyle = "#c9e4ff";
+  c.beginPath();
+  c.moveTo(12, 0);
+  c.lineTo(-8, 4);
+  c.lineTo(-5, 0);
+  c.lineTo(-8, -4);
+  c.closePath();
+  c.fill();
+  c.fillStyle = "#5a8fd4";
+  c.fillRect(-10, -1.5, 8, 3);
+  c.restore();
+}
+
 function drawReticle(c, x, y, reloadU) {
   c.save();
   c.translate(x, y);
@@ -1186,6 +1252,9 @@ module.exports = {
   drawParticle,
   drawFloatText,
   drawPickup,
+  drawXpGem,
+  drawOrbitBlades,
+  drawHoming,
   drawReticle,
   drawHoverTag,
   drawWater,
