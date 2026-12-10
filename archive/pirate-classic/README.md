@@ -8,7 +8,9 @@ Frozen copies of desk pirate combat **before** Tools 1.5.51 Vampire Survivors re
 | Survivors land | Tools **1.5.51** / PR #94 |
 | Live path | `src/shell-chrome.js` + `src/idle-combat.js` (+ `src/idle-survivors.js`) |
 
-These files are **not loaded at runtime**. They exist so Cap’n can roll back combat without archaeology.
+These files are **not loaded at runtime**. They exist so Cap’n can roll back **combat** without archaeology.
+
+**Idle overlay** (5‑minute screensaver, ambient fleet, click-water dismiss) keeps that behavior and draws through the **live** `src/idle-art.js` / `src/shell-chrome.js` path — never this archive. If Survivors (or later) upgrades ship/sea art, ambient uses those live assets automatically.
 
 ## Restore classic combat (git)
 
