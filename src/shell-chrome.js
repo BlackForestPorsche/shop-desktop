@@ -6,14 +6,11 @@
  *   (Settings → Pirate idle overlay; default ON; weaker PCs can turn it off).
  * - Ships sail, fire, collide, and sink; sunk hulls respawn toward the idle target.
  *   Idle-only people get this forever: no prompts, no pressure to play.
- * - Pirate combat (opt-in): click a ship to take the helm. W sails up,
- *   S down, A left, D right. No yaw. Click fires. Waves escalate,
- *   bosses every 5th wave, hazards, and separate sea events (fog, squall,
- *   broadside, kraken, supply, boarding). Doubloons buy desk upgrades.
+ * - Pirate Survivors combat (opt-in): click a ship or Settings → Launch pirate.
+ *   W/A/S/D sail only — weapons auto-fire (cannon, cutlass, powder…). XP gems
+ *   level you up (paused draft of 3). Hordes + sea monsters; bosses every 5th
+ *   wave. Doubloons buy desk yard upgrades; boards sync when signed in.
  *   Overlay dismisses on a click on empty water only (never hover, never keys).
- * - Settings menu launcher (launchGame) opens the overlay and takes the helm at once.
- * - A sunk run posts to the shop pirate boards (day, week, month, and this
- *   Tools revision) for the signed-in desk person. The death screen shows them.
  * Desktop updates live in the native Settings menu (not an in-page header button).
  *
  * Idle accumulates while the page is visible (not document.hidden). Window blur/focus
@@ -54,7 +51,7 @@ const OPENING_GRACE_S = 2.5;
 const MAX_CANVAS_PIXELS = 8_500_000;
 
 const HINT_AMBIENT = "Click to return to the shop";
-const HINT_PLAY = "W sails up · S down · A sails left · D right · Click to fire · Space nearest · Esc stands down";
+const HINT_PLAY = "WASD sail · Weapons fire alone · Collect XP · Esc stands down";
 
 /** Screen sail. W sails up. S sails down. A sails left. D sails right. No yaw. */
 const KEY_MAP = Object.freeze({
@@ -267,7 +264,16 @@ function mountShellChrome(options = {}) {
       .bar i { display: block; height: 100%; background: var(--blue); width: 0; transition: width 0.12s linear; }
       .bar.low i { background: #ff5a4a; }
       .bar.reload i { background: #e7f3ff; transition: none; }
+      .bar.xp i { background: #7dffb2; transition: none; }
       .bar-label { margin-top: 6px; font-size: 13px; font-weight: 700; color: #f4f8fc; letter-spacing: 0.04em; }
+      .weapons {
+        margin-top: 8px;
+        font-size: 11px;
+        letter-spacing: 0.04em;
+        color: rgba(235, 240, 248, 0.72);
+        line-height: 1.35;
+        max-width: 220px;
+      }
       .wave { font-size: 16px; letter-spacing: 0.12em; color: #d5e8ff; }
       .score { font-size: 36px; font-weight: 700; line-height: 1.02; color: #ffffff; }
       .combo { font-size: 15px; min-height: 18px; color: #f5c542; font-weight: 700; }
@@ -529,8 +535,9 @@ function mountShellChrome(options = {}) {
         <div class="panel left">
           <div class="ship-name cond"></div>
           <div class="bar hull"><i></i></div>
-          <div class="bar reload"><i></i></div>
+          <div class="bar xp"><i></i></div>
           <div class="bar-label hull-txt"></div>
+          <div class="weapons cond"></div>
         </div>
         <div class="panel mid cond">
           <div class="wave"></div>
@@ -543,7 +550,7 @@ function mountShellChrome(options = {}) {
         <button class="stand yard-open cond" type="button">Yard</button>
         <button class="stand mute cond" type="button" aria-pressed="true">Sound on</button>
         <div class="banner cond"><b></b><span></span></div>
-        <div class="cards-title cond" hidden>Pick a refit</div>
+        <div class="cards-title cond" hidden>Level up — pick one</div>
         <div class="cards cond" hidden></div>
         <div class="yard cond" hidden>
           <div class="yard-head"><b>Yard</b><span class="yard-purse"></span></div>
@@ -597,8 +604,9 @@ function mountShellChrome(options = {}) {
     name: shadow.querySelector(".ship-name"),
     hullBar: shadow.querySelector(".bar.hull"),
     hullFill: shadow.querySelector(".bar.hull i"),
-    reloadFill: shadow.querySelector(".bar.reload i"),
+    xpFill: shadow.querySelector(".bar.xp i"),
     hullTxt: shadow.querySelector(".hull-txt"),
+    weapons: shadow.querySelector(".weapons"),
     wave: shadow.querySelector(".wave"),
     score: shadow.querySelector(".score"),
     combo: shadow.querySelector(".combo"),
@@ -637,6 +645,12 @@ function mountShellChrome(options = {}) {
   let splashes = [];
   /** @type {Array<any>} */
   let pickups = [];
+  /** @type {Array<any>} */
+  let xpGems = [];
+  /** @type {Array<any>} */
+  let homing = [];
+  /** @type {Array<any>} */
+  let orbitFx = [];
   /** @type {Array<any>} */
   let hazards = [];
   /** @type {Array<any>} */
@@ -722,6 +736,9 @@ function mountShellChrome(options = {}) {
       balls = [];
       splashes = [];
       pickups = [];
+      xpGems = [];
+      homing = [];
+      orbitFx = [];
       mode = "ambient";
       run = null;
       overlay.classList.remove("on", "play");
@@ -743,6 +760,9 @@ function mountShellChrome(options = {}) {
       balls = [];
       splashes = [];
       pickups = [];
+      xpGems = [];
+      homing = [];
+      orbitFx = [];
       hazards = [];
       seaEvents = [];
       fxlib.clearFx(fx);
@@ -997,6 +1017,18 @@ function mountShellChrome(options = {}) {
     } else if (Math.random() < 0.32) {
       pickups.push({ x: ship.x, y: ship.y, kind: "barrel", life: 14 });
     }
+    const xp = combat.xpForEnemy(ship.type, combat.ENEMY_TYPES);
+    const gems = ship.boss ? 5 : ship.gilded ? 3 : 1;
+    for (let i = 0; i < gems; i++) {
+      xpGems.push({
+        x: ship.x + (Math.random() - 0.5) * 28,
+        y: ship.y + (Math.random() - 0.5) * 18,
+        value: Math.max(1, Math.round(xp / gems)),
+        life: 22,
+        kind: "xp",
+      });
+    }
+    xpGems = combat.mergeOverflowGems(xpGems, combat.MAX_XP_GEMS);
     void by;
   }
 
@@ -1036,8 +1068,9 @@ function mountShellChrome(options = {}) {
     ship.role = "enemy";
     ship.type = typeId;
     ship.boss = !!type.boss;
+    ship.monster = !!type.monster;
     ship.enraged = false;
-    ship.gilded = !ship.boss && !type.prize && Math.random() < combat.GILDED_CHANCE;
+    ship.gilded = !ship.boss && !type.prize && !type.monster && Math.random() < combat.GILDED_CHANCE;
     ship.phase = !!type.phase;
     ship.blast = type.blast || 0;
     ship.prize = !!type.prize;
@@ -1045,6 +1078,10 @@ function mountShellChrome(options = {}) {
     ship.heading = ship.facing < 0 ? Math.PI / 2 : -Math.PI / 2;
     ship.maxHp = scaled.hp + (ship.gilded ? 2 : 0);
     ship.hp = ship.maxHp;
+    // Sea monsters keep a distinct look via neon/ink lottery bias.
+    if (type.monster && ship.style !== "neon" && ship.style !== "ink") {
+      ship.style = Math.random() < 0.55 ? "neon" : "ink";
+    }
     ship.scale = type.scale * (ship.boss ? 1 : 0.94 + Math.random() * 0.12);
     ship.moveSpeed = scaled.speed;
     ship.fireDamage = scaled.damage;
@@ -1100,10 +1137,14 @@ function mountShellChrome(options = {}) {
     mode = "play";
     balls = [];
     pickups = [];
+    xpGems = [];
+    homing = [];
+    orbitFx = [];
     lastPlayerStyle = flagship.style;
     lastPlayerName = flagship.name;
     const stats = combat.createPlayerStats(save);
     const hull = combat.hullByTier(save.hull);
+    const build = combat.emptyBuild();
     run = {
       wave: 1,
       score: 0,
@@ -1111,6 +1152,10 @@ function mountShellChrome(options = {}) {
       combo: 0,
       comboT: 0,
       stats,
+      build,
+      level: 1,
+      xp: 0,
+      xpNeed: combat.xpToNextLevel(1),
       reload: 0,
       phase: "fight",
       queue: [],
@@ -1131,6 +1176,7 @@ function mountShellChrome(options = {}) {
       grappled: false,
       spent: false,
       loot: 0,
+      survivors: true,
     };
 
     flagship.role = "player";
@@ -1503,6 +1549,9 @@ function mountShellChrome(options = {}) {
     leavePlayState();
     balls = [];
     pickups = [];
+    xpGems = [];
+    homing = [];
+    orbitFx = [];
     for (const s of fleet) {
       if (s.role !== "ambient") toAmbient(s);
       s.retire = 0;
@@ -1544,7 +1593,6 @@ function mountShellChrome(options = {}) {
   }
 
   function waveCleared() {
-    run.phase = "intermission";
     hazards = [];
     seaEvents = [];
     const bonus = combat.waveClearBonus(run.wave);
@@ -1555,8 +1603,17 @@ function mountShellChrome(options = {}) {
       p.hp = Math.min(p.maxHp, p.hp + 1);
       fxlib.floatText(fx, p.x, p.y - 80, `Wave clear +${bonus}`, "#ffffff", 20);
     }
-    run.upgrades = combat.rollUpgrades(run.stats);
-    showBanner(`Wave ${run.wave} cleared`, "Pick a refit");
+    showBanner(`Wave ${run.wave} cleared`, "The tide rises");
+    run.wave += 1;
+    beginWave();
+  }
+
+  function showLevelUp() {
+    if (!inPlay() || run.phase === "wrecked") return;
+    run.phase = "levelup";
+    run.upgrades = combat.rollLevelOffers(run.build);
+    showBanner(`Level ${run.level}`, "Pick a weapon or passive");
+    el.cardsTitle.textContent = "Level up — pick one";
     el.cards.textContent = "";
     run.upgrades.forEach((u, i) => {
       const b = document.createElement("button");
@@ -1573,7 +1630,7 @@ function mountShellChrome(options = {}) {
       b.append(title, blurb);
       b.addEventListener("click", (e) => {
         e.stopPropagation();
-        pickUpgrade(u.id);
+        pickLevelOffer(i);
       });
       el.cards.appendChild(b);
     });
@@ -1581,21 +1638,73 @@ function mountShellChrome(options = {}) {
     el.cardsTitle.hidden = false;
   }
 
+  function pickLevelOffer(index) {
+    if (!inPlay() || run.phase !== "levelup") return;
+    const offer = run.upgrades[index];
+    if (!offer) return;
+    const res = combat.applyLevelPick(run.build, offer);
+    run.build = res.build;
+    const p = player();
+    if (p) {
+      if (res.maxHpBonus) {
+        run.stats.maxHp += res.maxHpBonus;
+        p.maxHp = run.stats.maxHp;
+      }
+      if (res.heal === Infinity) p.hp = p.maxHp;
+      else if (res.heal) p.hp = Math.min(p.maxHp, p.hp + res.heal);
+      fxlib.floatText(fx, p.x, p.y - 80, offer.title, BRAND_BLUE, 16);
+      if (res.evolved) showBanner("Evolution!", offer.title, true);
+    }
+    el.cards.hidden = true;
+    el.cardsTitle.hidden = true;
+    audio.cue("upgrade");
+    run.phase = "fight";
+    hudKey = "";
+    // Chain level-ups if overfilled XP.
+    if (run.xp >= run.xpNeed) {
+      run.xp -= run.xpNeed;
+      run.level += 1;
+      run.xpNeed = combat.xpToNextLevel(run.level);
+      showLevelUp();
+    }
+  }
+
+  /** Legacy yard purchase mid-run still uses applyUpgrade for permanent-stat overlay. */
   function pickUpgrade(id) {
-    if (!inPlay() || run.phase !== "intermission") return;
+    if (!inPlay()) return;
+    if (run.phase === "levelup") {
+      const idx = run.upgrades.findIndex((u) => u.id === id);
+      if (idx >= 0) pickLevelOffer(idx);
+      return;
+    }
+    if (run.phase !== "intermission") return;
     const res = combat.applyUpgrade(run.stats, id);
     run.stats = res.stats;
     const p = player();
     if (p) {
       p.maxHp = run.stats.maxHp;
       p.hp = Math.min(p.maxHp, p.hp + res.heal);
-      fxlib.floatText(fx, p.x, p.y - 80, combat.UPGRADES.find((u) => u.id === id).title, BRAND_BLUE, 16);
     }
     el.cards.hidden = true;
     el.cardsTitle.hidden = true;
     audio.cue("upgrade");
     run.wave += 1;
     beginWave();
+  }
+
+  function gainXp(amount) {
+    if (!inPlay() || run.phase === "wrecked" || run.phase === "levelup") {
+      if (inPlay() && run.phase === "levelup") run.xp += amount;
+      return;
+    }
+    run.xp += amount;
+    while (run.xp >= run.xpNeed && run.phase === "fight") {
+      run.xp -= run.xpNeed;
+      run.level += 1;
+      run.xpNeed = combat.xpToNextLevel(run.level);
+      showLevelUp();
+      break;
+    }
   }
 
   /* ---------------------------------------------------------------- firing */
@@ -1625,10 +1734,11 @@ function mountShellChrome(options = {}) {
     fxlib.sparks(fx, x0, y0, 4, Math.random, "#ffd27a");
   }
 
+  /** Manual fire kept for tests / emergency; combat is auto-weapon by default. */
   function playerFire(px, py) {
     const p = player();
     if (!p || !inPlay() || run.reload > 0 || p.sinking > 0) return;
-    if (run.phase !== "fight" && run.phase !== "intermission") return;
+    if (run.phase !== "fight") return;
     const from = { x: p.x, y: p.y - 16 };
     let aim = combat.resolvePlayerAim(from, { x: px, y: py }, liveEnemies());
     if (aim.target && combat.fogBlocksAim(seaEvents, from, combat.shipCenter(aim.target))) {
@@ -1643,14 +1753,109 @@ function mountShellChrome(options = {}) {
       ay = from.y + ((ay - from.y) / dist) * run.stats.range;
     }
     const side = ax >= p.x ? 1 : -1;
-    const offsets = combat.volleyOffsets(run.stats.shots);
-    offsets.forEach((off, i) => {
-      launch(p, ax + off.dx, ay + off.dy, aim.dur + i * 0.04, "player", run.stats.damage, { muzzleSide: side });
-    });
-    run.reload = run.stats.reload;
-    p.vx -= side * 26;
-    fxlib.addShake(fx, 1.2);
+    launch(p, ax, ay, aim.dur, "player", Math.max(1, run.stats.damage), { muzzleSide: side });
+    run.reload = Math.max(0.35, run.stats.reload * 0.85);
     audio.cue("shot");
+  }
+
+  function applyWeaponIntents(intents, p) {
+    if (!intents || !intents.length || !p) return;
+    let shotCue = false;
+    for (const intent of intents) {
+      if (intent.type === "aura") {
+        fxlib.ring(fx, intent.x, intent.y, "#ffb15a");
+        fxlib.sparks(fx, intent.x, intent.y, 10, Math.random, "#ffd27a");
+        for (const e of liveEnemies()) {
+          if (Math.hypot(e.x - intent.x, e.y - 16 - intent.y) <= intent.r) {
+            damageShip(e, intent.damage, "player");
+          }
+        }
+        shotCue = true;
+        continue;
+      }
+      if (intent.type === "orbit") {
+        orbitFx.push({
+          x: intent.x,
+          y: intent.y,
+          r: intent.r,
+          count: intent.count,
+          damage: intent.damage,
+          life: 0.2,
+          phase: intent.phase || 0,
+        });
+        for (const e of liveEnemies()) {
+          const d = Math.hypot(e.x - intent.x, e.y - 16 - intent.y);
+          if (d <= intent.r + 18 && d >= intent.r * 0.35) {
+            damageShip(e, intent.damage, "player");
+          }
+        }
+        continue;
+      }
+      if (intent.type === "pierce") {
+        if (balls.length >= combat.MAX_PROJECTILES) continue;
+        balls.push({
+          x: intent.x0,
+          y: intent.y0,
+          px: intent.x0,
+          py: intent.y0,
+          x0: intent.x0,
+          y0: intent.y0,
+          x1: intent.x1,
+          y1: intent.y1,
+          t: 0,
+          dur: intent.dur,
+          from: p.id,
+          to: 0,
+          hit: false,
+          style: p.style,
+          side: "player",
+          damage: intent.damage,
+          pierce: intent.pierce || 1,
+          pierced: 0,
+          pull: intent.pull || 0,
+          weapon: intent.weapon,
+        });
+        shotCue = true;
+        continue;
+      }
+      if (intent.type === "homing") {
+        if (homing.length + balls.length >= combat.MAX_PROJECTILES) continue;
+        homing.push({ ...intent, from: p.id });
+        shotCue = true;
+        continue;
+      }
+      if (intent.type === "ball") {
+        if (balls.length >= combat.MAX_PROJECTILES) continue;
+        balls.push({
+          x: intent.x0,
+          y: intent.y0,
+          px: intent.x0,
+          py: intent.y0,
+          x0: intent.x0,
+          y0: intent.y0,
+          x1: intent.x1,
+          y1: intent.y1,
+          t: 0,
+          dur: intent.dur,
+          from: p.id,
+          to: 0,
+          hit: false,
+          style: p.style,
+          side: "player",
+          damage: intent.damage,
+          weapon: intent.weapon,
+        });
+        shotCue = true;
+      }
+    }
+    if (shotCue) audio.cue("shot");
+  }
+
+  function stepAutoWeapons(dt) {
+    const p = player();
+    if (!p || !inPlay() || p.sinking > 0 || run.phase !== "fight") return;
+    const intents = combat.tickWeapons(run.build, p, liveEnemies(), dt);
+    applyWeaponIntents(intents, p);
   }
 
   function enemyFire(e, p) {
@@ -1727,8 +1932,13 @@ function mountShellChrome(options = {}) {
       const py = ship.y;
       if (ship.sinking > 0 || ship.role === "ambient") {
         stepShipSail(ship, dt, bounds);
+      } else if (run && run.phase === "levelup") {
+        // Survivors draft pauses the sea — bob only.
+        ship.vx *= 0.85;
+        ship.vy *= 0.85;
       } else if (ship.role === "player") {
-        const slowed = { ...run.stats, speed: Math.round(run.stats.speed * (run.slow || 1)) };
+        const sail = combat.effectiveSpeed(run.stats, run.build);
+        const slowed = { ...run.stats, speed: Math.round(sail * (run.slow || 1)) };
         combat.steerPlayer(ship, keys, dt, bounds, slowed);
       } else if (ship.role === "enemy" && p && p.sinking <= 0) {
         combat.stepEnemyAI(ship, p, dt, bounds);
@@ -1736,13 +1946,18 @@ function mountShellChrome(options = {}) {
         if (travel > 10) ship.heading = Math.atan2(-ship.vx, -ship.vy);
         ship.reloadT -= dt;
         if (!ship.entering && ship.reloadT <= 0 && run.phase === "fight") {
-          const type = combat.ENEMY_TYPES[ship.type];
-          const dist = Math.hypot(p.x - ship.x, p.y - ship.y);
-          if (dist < type.range * 1.45) {
-            enemyFire(ship, p);
-            ship.reloadT = type.reload * (0.85 + Math.random() * 0.3);
+          const type = combat.ENEMY_TYPES[ship.type] || combat.ENEMY_TYPES.sloop;
+          // Sea monsters lean on contact damage; skip empty broadsides.
+          if (type.monster && !(type.shots > 0)) {
+            ship.reloadT = 9;
           } else {
-            ship.reloadT = 0.3;
+            const dist = Math.hypot(p.x - ship.x, p.y - ship.y);
+            if (dist < type.range * 1.45) {
+              enemyFire(ship, p);
+              ship.reloadT = type.reload * (0.85 + Math.random() * 0.3);
+            } else {
+              ship.reloadT = 0.3;
+            }
           }
         }
       }
@@ -1787,6 +2002,30 @@ function mountShellChrome(options = {}) {
       const arc = Math.sin(u * Math.PI) * (40 + Math.abs(ball.x1 - ball.x0) * 0.12);
       ball.x = ball.x0 + (ball.x1 - ball.x0) * u;
       ball.y = ball.y0 + (ball.y1 - ball.y0) * u - arc;
+      if (ball.side === "player" && ball.pierce) {
+        if (!ball.hitIds) ball.hitIds = new Set();
+        for (const e of liveEnemies()) {
+          if (ball.hitIds.has(e.id)) continue;
+          if (!combat.ballHitsShip({ x: ball.x, y: ball.y }, e, 10)) continue;
+          ball.hitIds.add(e.id);
+          damageShip(e, ball.damage, "player");
+          if (ball.pull) {
+            const pShip = player();
+            if (pShip) {
+              const dx = pShip.x - e.x;
+              const dy = pShip.y - e.y;
+              const d = Math.hypot(dx, dy) || 1;
+              e.x += (dx / d) * ball.pull * 0.35;
+              e.y += (dy / d) * ball.pull * 0.35;
+            }
+          }
+          ball.pierced = (ball.pierced || 0) + 1;
+          if (ball.pierced >= ball.pierce) {
+            ball.t = ball.dur;
+            break;
+          }
+        }
+      }
       if (u < 1) {
         next.push(ball);
         continue;
@@ -1796,9 +2035,62 @@ function mountShellChrome(options = {}) {
     balls = next;
   }
 
+  function stepHoming(dt) {
+    const next = [];
+    for (const h of homing) {
+      h.life -= dt;
+      if (h.life <= 0) continue;
+      let target = fleet.find((s) => s.id === h.targetId && !(s.sinking > 0));
+      if (!target) target = combat.nearestEnemy({ x: h.x, y: h.y }, liveEnemies());
+      if (target) {
+        const desired = Math.atan2(target.y - 16 - h.y, target.x - h.x);
+        const cur = Math.atan2(h.vy, h.vx);
+        let diff = desired - cur;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        const turn = Math.max(-h.turn * dt, Math.min(h.turn * dt, diff));
+        const ang = cur + turn;
+        h.vx = Math.cos(ang) * h.speed;
+        h.vy = Math.sin(ang) * h.speed;
+      }
+      h.x += h.vx * dt;
+      h.y += h.vy * dt;
+      let hit = false;
+      for (const e of liveEnemies()) {
+        if (!combat.ballHitsShip({ x: h.x, y: h.y }, e, 6)) continue;
+        damageShip(e, h.damage, "player");
+        if (h.splash) {
+          for (const o of liveEnemies()) {
+            if (o === e) continue;
+            if (Math.hypot(o.x - e.x, o.y - e.y) <= h.splash) damageShip(o, Math.max(1, h.damage - 1), "player");
+          }
+        }
+        fxlib.sparks(fx, h.x, h.y, 8, Math.random, "#9fd0ff");
+        hit = true;
+        break;
+      }
+      if (!hit) next.push(h);
+    }
+    homing = next;
+  }
+
+  function stepOrbitFx(dt) {
+    const next = [];
+    for (const o of orbitFx) {
+      o.life -= dt;
+      if (o.life > 0) next.push(o);
+    }
+    orbitFx = next;
+  }
+
   function landBall(ball) {
     const point = { x: ball.x1, y: ball.y1 };
     if (ball.side === "player") {
+      if (ball.pierce) {
+        // Continuous pierce is resolved in stepBalls; landing is splash only.
+        missSplash(ball);
+        return;
+      }
       const target = liveEnemies().find((e) => combat.ballHitsShip(point, e, 8));
       if (target) {
         damageShip(target, ball.damage, "player");
@@ -1844,8 +2136,22 @@ function mountShellChrome(options = {}) {
       return;
     }
 
-    if (p && p.sinking <= 0) {
-      if (pointer.down && run.reload <= 0) playerFire(pointer.x, pointer.y);
+    if (p && p.sinking <= 0 && run.phase === "fight") {
+      stepAutoWeapons(dt);
+
+      combat.attractGems(xpGems, p, combat.magnetRadius(run.build), dt);
+      for (let i = xpGems.length - 1; i >= 0; i--) {
+        const g = xpGems[i];
+        g.life -= dt;
+        if (g.life <= 0) {
+          xpGems.splice(i, 1);
+          continue;
+        }
+        if (Math.hypot(g.x - p.x, g.y - (p.y - 8)) < 40) {
+          xpGems.splice(i, 1);
+          gainXp(g.value || 1);
+        }
+      }
 
       for (let i = pickups.length - 1; i >= 0; i--) {
         const pk = pickups[i];
@@ -1863,6 +2169,7 @@ function mountShellChrome(options = {}) {
           } else {
             run.score += 100;
             grantDoubloons(combat.chestDoubloons(), p.x, p.y - 82);
+            gainXp(4);
           }
         }
       }
@@ -2300,6 +2607,10 @@ function mountShellChrome(options = {}) {
     }
 
     stepBalls(dt);
+    if (mode === "play") {
+      stepHoming(dt);
+      stepOrbitFx(dt);
+    }
 
     const nextSplash = [];
     for (const splash of splashes) {
@@ -2327,6 +2638,8 @@ function mountShellChrome(options = {}) {
     const key = [
       run.phase,
       run.wave,
+      run.level,
+      run.xp,
       run.score,
       run.combo > 0 && run.comboT > 0 ? combat.comboMultiplier(run.combo) : 0,
       p ? p.hp : 0,
@@ -2336,6 +2649,7 @@ function mountShellChrome(options = {}) {
       save.hull,
       sails,
       bossUp ? 1 : 0,
+      (run.build && run.build.weapons || []).map((w) => `${w.id}${w.level}`).join(","),
     ].join("|");
     if (force || key !== hudKey) {
       hudKey = key;
@@ -2345,16 +2659,29 @@ function mountShellChrome(options = {}) {
       const max = Math.max(1, p ? p.maxHp : run.stats.maxHp || 1);
       el.hullFill.style.width = `${Math.max(0, (hp / max) * 100)}%`;
       el.hullBar.classList.toggle("low", hp / max <= 0.25);
-      el.hullTxt.textContent = `Hull ${hp}/${max}`;
-      el.wave.textContent = bossUp ? `Boss · Wave ${run.wave} · ${sails}` : `Wave ${run.wave} · ${sails} sails`;
+      el.hullTxt.textContent = `Hull ${hp}/${max} · Lv ${run.level || 1}`;
+      if (el.xpFill) {
+        const need = Math.max(1, run.xpNeed || 1);
+        el.xpFill.style.width = `${Math.max(0, Math.min(100, ((run.xp || 0) / need) * 100))}%`;
+      }
+      if (el.weapons && run.build) {
+        const names = (run.build.weapons || [])
+          .map((w) => {
+            const spec = combat.WEAPONS[w.id];
+            return `${(spec && spec.title) || w.id} ${w.level}`;
+          })
+          .join(" · ");
+        el.weapons.textContent = names || "Deck cannon";
+      }
+      el.wave.textContent = bossUp
+        ? `Boss · Wave ${run.wave} · ${sails}`
+        : `Wave ${run.wave} · ${sails} foes`;
       el.score.textContent = run.score.toLocaleString();
       const mult = run.combo > 0 && run.comboT > 0 ? combat.comboMultiplier(run.combo) : 0;
       el.combo.textContent = mult > 1 ? `Combo x${mult}` : "";
       el.best.textContent = save.best ? `Best ${save.best.toLocaleString()}` : "";
       paintPurse();
     }
-    const u = run.stats.reload > 0 ? 1 - Math.min(1, run.reload / run.stats.reload) : 1;
-    el.reloadFill.style.width = `${u * 100}%`;
   }
 
   /* ---------------------------------------------------------------- drawing */
@@ -2381,6 +2708,9 @@ function mountShellChrome(options = {}) {
       if (p.kind === "wake" || p.kind === "bubble") art.drawParticle(ctx, p);
     }
     for (const pk of pickups) art.drawPickup(ctx, pk, t);
+    for (const g of xpGems) art.drawXpGem(ctx, g, t);
+    for (const o of orbitFx) art.drawOrbitBlades(ctx, o, t);
+    for (const h of homing) art.drawHoming(ctx, h);
     for (const hz of hazards) {
       if (hz.kind === "megalodon") art.drawHazard(ctx, hz, t);
     }
@@ -2426,10 +2756,6 @@ function mountShellChrome(options = {}) {
         g.addColorStop(1, `rgba(255,60,40,${Math.min(0.5, run.flash * 1.4)})`);
         ctx.fillStyle = g;
         ctx.fillRect(0, 0, w, h);
-      }
-      if (pointer.inside && (run.phase === "fight" || run.phase === "intermission")) {
-        const u = run.stats.reload > 0 ? 1 - Math.min(1, run.reload / run.stats.reload) : 1;
-        art.drawReticle(ctx, pointer.x, pointer.y, u);
       }
       updateHud(false);
     }
@@ -2500,7 +2826,7 @@ function mountShellChrome(options = {}) {
     pointer.y = e.clientY;
     pointer.inside = true;
     pointer.down = true;
-    playerFire(pointer.x, pointer.y);
+    // Survivors mode: weapons auto-fire; click does not shoot.
   }
 
   function onPointerUp() {
@@ -2533,14 +2859,18 @@ function mountShellChrome(options = {}) {
     if (e.code === "Space") {
       e.preventDefault();
       e.stopPropagation();
-      const p = player();
-      const target = p && combat.nearestEnemy(p, liveEnemies());
-      if (target) playerFire(target.x, target.y - 16);
       return;
     }
     const m = /^(?:Digit|Numpad)([1-3])$/.exec(e.code);
-    if (m && run.phase === "intermission") {
-      const pick = run.upgrades[Number(m[1]) - 1];
+    if (m && (run.phase === "levelup" || run.phase === "intermission")) {
+      const idx = Number(m[1]) - 1;
+      if (run.phase === "levelup") {
+        e.preventDefault();
+        e.stopPropagation();
+        pickLevelOffer(idx);
+        return;
+      }
+      const pick = run.upgrades[idx];
       if (pick) {
         e.preventDefault();
         e.stopPropagation();

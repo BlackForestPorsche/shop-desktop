@@ -3,7 +3,11 @@
 /**
  * Pure rules for the optional pirate combat mode (no DOM, no canvas).
  * The idle overlay stays an ambient screensaver until the user takes a helm.
+ * Combat is Vampire Survivors–style: auto weapons, XP drafts, horde density
+ * (see idle-survivors.js). Yard / boards / ambient fleet rules stay here.
  */
+
+const survivors = require("./idle-survivors");
 
 const SAVE_KEY = "bf-tools-pirate-v1";
 
@@ -184,6 +188,10 @@ const ENEMY_TYPES = Object.freeze({
     behavior: "phase",
     phase: true,
   }),
+  serpent: survivors.SEA_MONSTERS.serpent,
+  siren: survivors.SEA_MONSTERS.siren,
+  tentacle: survivors.SEA_MONSTERS.tentacle,
+  leviathan: survivors.SEA_MONSTERS.leviathan,
 });
 
 const UPGRADES = Object.freeze([
@@ -333,7 +341,7 @@ const EVENT_LABELS = Object.freeze({
   boarding: "Boarding party",
 });
 
-const MAX_ALIVE_CAP = 28;
+const MAX_ALIVE_CAP = survivors.MAX_ALIVE_SURVIVORS;
 const COMBO_WINDOW_S = 8;
 const GILDED_CHANCE = 0.06;
 const GILDED_SCORE_MULT = 3;
@@ -379,6 +387,12 @@ function createPlayerStats(save) {
     shots: hull.shots,
     range: hull.range + Math.max(0, perms.nest | 0) * 40,
   };
+}
+
+/** In-run move speed after survivors silk passive stacks. */
+function effectiveSpeed(stats, build) {
+  const base = (stats && stats.speed) || PLAYER_BASE.speed;
+  return Math.round(base * survivors.speedMult(build || survivors.emptyBuild()));
 }
 
 /** Nose direction for a heading. 0 faces screen-up. Positive heading turns left. */
@@ -452,36 +466,28 @@ function applyUpgrade(stats, id) {
   return { stats: next, heal };
 }
 
-/** Enemy hull budget for wave `n` (1-based). Grows so later waves are a horde, not a skirmish. */
+/** Enemy hull budget for wave `n` (1-based). Superlinear so builds stay tense. */
 function waveBudget(n) {
-  const w = Math.max(1, n | 0);
-  return Math.min(72, 5 + w * 3);
+  return survivors.survivorsWaveBudget(n);
 }
 
 function maxAliveForWave(n) {
-  const w = Math.max(1, n | 0);
-  return Math.min(MAX_ALIVE_CAP, 6 + Math.floor(w * 1.6));
+  return survivors.maxAliveSurvivors(n);
 }
 
 /** Seconds between spawn batches. Shrinks as the wave climbs. */
 function spawnGap(n) {
-  const w = Math.max(1, n | 0);
-  return Math.max(0.34, 1.12 - w * 0.055);
+  return survivors.survivorsSpawnGap(n);
 }
 
 /** How many hulls arrive together once the sea is hot. */
 function spawnBatch(n) {
-  const w = Math.max(1, n | 0);
-  return Math.min(4, 1 + Math.floor((w - 1) / 3));
+  return survivors.survivorsSpawnBatch(n);
 }
 
 /** Boss id on every 5th wave, otherwise null. Bosses are not part of planWave. */
 function bossForWave(n) {
-  const w = n | 0;
-  if (w < 5 || w % 5 !== 0) return null;
-  if (w >= 15) return "dreadnought";
-  if (w >= 10) return "blackgalleon";
-  return "manowar";
+  return survivors.bossForSurvivorsWave(n);
 }
 
 /**
@@ -500,38 +506,11 @@ function scaleEnemy(typeId, wave) {
 }
 
 /**
- * Compose a wave from cheap hulls first, with heavier hulls unlocking over time.
+ * Compose a wave from cheap hulls + sea monsters. Heavier types unlock over time.
  * @returns {Array<keyof typeof ENEMY_TYPES>}
  */
 function planWave(n, rng = Math.random) {
-  let budget = waveBudget(n);
-  const out = [];
-  while (budget > 0 && out.length < 56) {
-    const options = [{ id: "sloop", w: 6 }];
-    if (n >= 2 && budget >= ENEMY_TYPES.brig.cost) options.push({ id: "brig", w: 4 });
-    if (n >= 3 && budget >= ENEMY_TYPES.galleon.cost) {
-      options.push({ id: "galleon", w: n >= 5 ? 3 : 1 });
-    }
-    if (n >= 3 && budget >= ENEMY_TYPES.fireship.cost) options.push({ id: "fireship", w: 2 });
-    if (n >= 4 && budget >= ENEMY_TYPES.raider.cost) options.push({ id: "raider", w: 4 });
-    if (n >= 5 && budget >= ENEMY_TYPES.privateer.cost) options.push({ id: "privateer", w: 2 });
-    if (n >= 6 && budget >= ENEMY_TYPES.frigate.cost) options.push({ id: "frigate", w: 3 });
-    if (n >= 6 && budget >= ENEMY_TYPES.prize.cost) options.push({ id: "prize", w: 1 });
-    if (n >= 7 && budget >= ENEMY_TYPES.wraith.cost) options.push({ id: "wraith", w: 2 });
-    const total = options.reduce((s, o) => s + o.w, 0);
-    let roll = rng() * total;
-    let pick = options[0];
-    for (const o of options) {
-      roll -= o.w;
-      if (roll < 0) {
-        pick = o;
-        break;
-      }
-    }
-    out.push(pick.id);
-    budget -= ENEMY_TYPES[pick.id].cost;
-  }
-  return out;
+  return survivors.planSurvivorsWave(n, ENEMY_TYPES, rng);
 }
 
 function comboMultiplier(combo) {
@@ -1149,6 +1128,7 @@ function bossOpening(typeId) {
   if (typeId === "manowar") return "barrage";
   if (typeId === "blackgalleon") return "fog";
   if (typeId === "dreadnought") return "squall";
+  if (typeId === "leviathan") return "kraken";
   return null;
 }
 
@@ -1419,9 +1399,11 @@ module.exports = {
   EVENT_LABELS,
   COMBO_WINDOW_S,
   GILDED_CHANCE,
+  MAX_ALIVE_CAP,
   pickShipName,
   pickFlagKind,
   createPlayerStats,
+  effectiveSpeed,
   headingForward,
   hullByTier,
   isUpgradeAvailable,
@@ -1484,4 +1466,21 @@ module.exports = {
   spendRunOnPrestige,
   recordDeskScore,
   deskBoards,
+  // Survivors (auto-weapons / XP / horde)
+  survivors,
+  WEAPONS: survivors.WEAPONS,
+  PASSIVES: survivors.PASSIVES,
+  EVOLUTIONS: survivors.EVOLUTIONS,
+  SEA_MONSTERS: survivors.SEA_MONSTERS,
+  emptyBuild: survivors.emptyBuild,
+  xpToNextLevel: survivors.xpToNextLevel,
+  xpForEnemy: survivors.xpForEnemy,
+  rollLevelOffers: survivors.rollLevelOffers,
+  applyLevelPick: survivors.applyLevelPick,
+  tickWeapons: survivors.tickWeapons,
+  magnetRadius: survivors.magnetRadius,
+  attractGems: survivors.attractGems,
+  mergeOverflowGems: survivors.mergeOverflowGems,
+  MAX_PROJECTILES: survivors.MAX_PROJECTILES,
+  MAX_XP_GEMS: survivors.MAX_XP_GEMS,
 };

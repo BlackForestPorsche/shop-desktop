@@ -151,7 +151,7 @@ test("waves escalate: more budget, more hulls on the sea, faster batches", () =>
   assert.ok(c.waveBudget(1) >= 8);
   assert.ok(c.maxAliveForWave(1) >= 6);
   assert.ok(c.maxAliveForWave(10) > 7);
-  assert.ok(c.maxAliveForWave(10) <= 28);
+  assert.ok(c.maxAliveForWave(10) <= c.MAX_ALIVE_CAP);
   assert.equal(c.spawnBatch(1), 1);
   assert.ok(c.spawnBatch(10) >= 3);
   assert.ok(c.spawnGap(10) < c.spawnGap(1));
@@ -161,9 +161,9 @@ test("bosses arrive every fifth wave and stay out of the horde plan", () => {
   assert.equal(c.bossForWave(1), null);
   assert.equal(c.bossForWave(4), null);
   assert.equal(c.bossForWave(5), "manowar");
-  assert.equal(c.bossForWave(10), "blackgalleon");
+  assert.equal(c.bossForWave(10), "leviathan");
   assert.equal(c.bossForWave(15), "dreadnought");
-  assert.equal(c.bossForWave(20), "dreadnought");
+  assert.equal(c.bossForWave(20), "leviathan");
   for (const id of c.planWave(10, Math.random)) {
     assert.equal(c.ENEMY_TYPES[id].boss, undefined);
   }

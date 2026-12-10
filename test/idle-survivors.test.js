@@ -1,0 +1,72 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const s = require("../src/idle-survivors");
+const c = require("../src/idle-combat");
+
+test("starter build has a deck cannon and levels need rising XP", () => {
+  const build = s.emptyBuild();
+  assert.equal(build.weapons[0].id, "cannon");
+  assert.ok(s.xpToNextLevel(5) > s.xpToNextLevel(1));
+});
+
+test("level offers are unique draft-of-3 and apply weapon / passive / evolve", () => {
+  let build = s.emptyBuild();
+  const offers = s.rollLevelOffers(build, () => 0.1, 3);
+  assert.ok(offers.length >= 1 && offers.length <= 3);
+  const ids = new Set(offers.map((o) => `${o.kind}:${o.id}`));
+  assert.equal(ids.size, offers.length);
+
+  const cutlass = { kind: "weapon", id: "cutlass", title: "Cutlass", blurb: "x" };
+  build = s.applyLevelPick(build, cutlass).build;
+  assert.ok(build.weapons.some((w) => w.id === "cutlass"));
+
+  const ribs = { kind: "passive", id: "ribs", title: "Ribs", blurb: "x" };
+  const stacked = s.applyLevelPick(build, ribs);
+  assert.equal(stacked.build.passives.ribs, 1);
+  assert.equal(stacked.maxHpBonus, 2);
+
+  // Evolve cutlass + ribs → ghostblade
+  const evo = s.applyLevelPick(stacked.build, {
+    kind: "evolve",
+    id: "ghostblade",
+    from: "cutlass",
+    title: "Ghost",
+    blurb: "x",
+  });
+  assert.ok(evo.build.weapons.some((w) => w.id === "ghostblade"));
+  assert.ok(!evo.build.weapons.some((w) => w.id === "cutlass"));
+});
+
+test("tickWeapons auto-fires cannon projectiles toward a nearby foe", () => {
+  const build = s.emptyBuild();
+  build.cds.cannon = 0;
+  const player = { x: 100, y: 100, heading: 0, bob: 0 };
+  const enemies = [{ id: 1, x: 220, y: 100, sinking: 0 }];
+  const intents = s.tickWeapons(build, player, enemies, 0.05, () => 0);
+  assert.ok(intents.some((i) => i.type === "ball" || i.type === "pierce" || i.type === "homing"));
+  assert.ok(build.cds.cannon > 0);
+});
+
+test("survivors waves mix sea monsters and combat registers them", () => {
+  assert.ok(c.ENEMY_TYPES.serpent.monster);
+  assert.ok(c.ENEMY_TYPES.leviathan.boss);
+  const seen = new Set();
+  for (let i = 0; i < 60; i++) {
+    for (const id of c.planWave(6)) seen.add(id);
+  }
+  assert.ok(seen.has("serpent") || seen.has("siren") || seen.has("tentacle"));
+  assert.ok(c.xpForEnemy("serpent", c.ENEMY_TYPES) >= 2);
+});
+
+test("gem magnet pulls and overflow merges under the gem cap", () => {
+  const gems = [];
+  for (let i = 0; i < s.MAX_XP_GEMS + 10; i++) gems.push({ x: i, y: 0, value: 1, life: 10, kind: "xp" });
+  const merged = s.mergeOverflowGems(gems, s.MAX_XP_GEMS);
+  assert.ok(merged.length <= s.MAX_XP_GEMS);
+  const player = { x: 50, y: 0 };
+  const near = [{ x: 70, y: 0, value: 1, life: 10, kind: "xp" }];
+  s.attractGems(near, player, 80, 0.5);
+  assert.ok(near[0].x < 70);
+});

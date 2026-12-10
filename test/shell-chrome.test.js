@@ -170,9 +170,9 @@ test("pirate shell overlay preferred over dedicated window", () => {
   assert.ok(inPageAt > 0 && shellAt > inPageAt && dedicatedAt > shellAt);
 });
 
-test("package version is 1.5.50", () => {
+test("package version is 1.5.51", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
-  assert.equal(pkg.version, "1.5.50");
+  assert.equal(pkg.version, "1.5.51");
 });
 
 test("Pirate idle overlay is Settings-toggleable; Launch pirate stays available", () => {
