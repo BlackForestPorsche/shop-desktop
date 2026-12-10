@@ -902,6 +902,8 @@ fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wr
             &labels_status,
             &labels_restart,
             &PredefinedMenuItem::separator(app)?,
+            // Electron Settings also exposes Firefox handoff (Shop + Settings).
+            &open_firefox,
             &lock_shop,
         ],
     )?;
