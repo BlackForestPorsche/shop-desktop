@@ -84,6 +84,10 @@ test("pirate audio remembers a mute and still schedules combat cues", () => {
   audio.cue("wreck");
   audio.cue("blast");
   audio.cue("upgrade");
+  audio.cue("levelup");
+  audio.cue("evolve");
+  audio.cue("gem");
+  audio.cue("aura");
   audio.cue("prestige");
   audio.cue("horn");
   audio.startBed();

@@ -268,12 +268,50 @@ function mountShellChrome(options = {}) {
       .bar-label { margin-top: 6px; font-size: 13px; font-weight: 700; color: #f4f8fc; letter-spacing: 0.04em; }
       .weapons {
         margin-top: 8px;
-        font-size: 11px;
-        letter-spacing: 0.04em;
-        color: rgba(235, 240, 248, 0.72);
-        line-height: 1.35;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
         max-width: 220px;
       }
+      .wep {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        padding: 3px 6px 3px 5px;
+        border-radius: 3px;
+        border: 1px solid rgba(214, 236, 255, 0.2);
+        background: rgba(255, 255, 255, 0.05);
+        font-size: 11px;
+        letter-spacing: 0.04em;
+        color: rgba(235, 240, 248, 0.88);
+        line-height: 1.2;
+      }
+      .wep.evo {
+        border-color: #f5c542;
+        color: #f5c542;
+      }
+      .wep i {
+        font-style: normal;
+        font-size: 12px;
+        opacity: 0.9;
+      }
+      .passives {
+        margin-top: 6px;
+        font-size: 10px;
+        letter-spacing: 0.05em;
+        color: rgba(235, 240, 248, 0.55);
+        line-height: 1.3;
+        max-width: 220px;
+      }
+      .dim {
+        position: absolute;
+        inset: 0;
+        background: rgba(4, 8, 14, 0.42);
+        pointer-events: none;
+        opacity: 0;
+        transition: opacity 0.12s ease;
+      }
+      .dim.on { opacity: 1; }
       .wave { font-size: 16px; letter-spacing: 0.12em; color: #d5e8ff; }
       .score { font-size: 36px; font-weight: 700; line-height: 1.02; color: #ffffff; }
       .combo { font-size: 15px; min-height: 18px; color: #f5c542; font-weight: 700; }
@@ -436,6 +474,16 @@ function mountShellChrome(options = {}) {
         transition: transform 0.12s ease, border-color 0.12s ease;
       }
       .card:hover, .card:focus-visible { transform: translateY(-3px); border-color: var(--blue); outline: none; }
+      .card.evolve { border-top-color: #f5c542; box-shadow: 0 0 0 1px rgba(245, 197, 66, 0.25); }
+      .card.evolve b { color: #f5c542; }
+      .card .kind {
+        display: block;
+        margin-bottom: 4px;
+        font-size: 10px;
+        letter-spacing: 0.14em;
+        color: rgba(235, 240, 248, 0.55);
+      }
+      .card.evolve .kind { color: #f5c542; }
       .card b { display: block; font-size: 20px; margin-bottom: 4px; }
       .card span { font-size: 13px; color: rgba(235, 240, 248, 0.75); }
       .cards-title {
@@ -538,6 +586,7 @@ function mountShellChrome(options = {}) {
           <div class="bar xp"><i></i></div>
           <div class="bar-label hull-txt"></div>
           <div class="weapons cond"></div>
+          <div class="passives cond"></div>
         </div>
         <div class="panel mid cond">
           <div class="wave"></div>
@@ -549,6 +598,7 @@ function mountShellChrome(options = {}) {
         <button class="stand cond" type="button">Stand down <kbd>Esc</kbd></button>
         <button class="stand yard-open cond" type="button">Yard</button>
         <button class="stand mute cond" type="button" aria-pressed="true">Sound on</button>
+        <div class="dim" aria-hidden="true"></div>
         <div class="banner cond"><b></b><span></span></div>
         <div class="cards-title cond" hidden>Level up — pick one</div>
         <div class="cards cond" hidden></div>
@@ -607,6 +657,8 @@ function mountShellChrome(options = {}) {
     xpFill: shadow.querySelector(".bar.xp i"),
     hullTxt: shadow.querySelector(".hull-txt"),
     weapons: shadow.querySelector(".weapons"),
+    passives: shadow.querySelector(".passives"),
+    dim: shadow.querySelector(".dim"),
     wave: shadow.querySelector(".wave"),
     score: shadow.querySelector(".score"),
     combo: shadow.querySelector(".combo"),
@@ -652,6 +704,8 @@ function mountShellChrome(options = {}) {
   /** @type {Array<any>} */
   let orbitFx = [];
   /** @type {Array<any>} */
+  let auraFx = [];
+  /** @type {Array<any>} */
   let hazards = [];
   /** @type {Array<any>} */
   let seaEvents = [];
@@ -665,6 +719,26 @@ function mountShellChrome(options = {}) {
   let disposed = false;
   let failed = false;
   let nextShipId = 1;
+  let hitStop = 0;
+  let perfSampleT = 0;
+  let perfPressure = Math.max(0, Math.min(1, Number(options.memPressure) || 0));
+  let perfBudget = combat.survivorsPerfBudget(perfPressure);
+  let combatFrameMs = 1000 / Math.max(30, perfBudget.combatFps || 60);
+
+  const WEAPON_GLYPH = Object.freeze({
+    cannon: "◉",
+    cutlass: "⚔",
+    powder: "◎",
+    grape: "∴",
+    chain: "⛓",
+    harpoon: "⇉",
+    broadside: "✹",
+    ghostblade: "✧",
+    magazine: "◈",
+    crows: "⁂",
+    anchor: "⚓",
+    lance: "⇒",
+  });
 
   /** "ambient" = screensaver. "play" = optional pirate combat. */
   let mode = "ambient";
@@ -739,11 +813,14 @@ function mountShellChrome(options = {}) {
       xpGems = [];
       homing = [];
       orbitFx = [];
+      auraFx = [];
+      hitStop = 0;
       mode = "ambient";
       run = null;
       overlay.classList.remove("on", "play");
       overlay.setAttribute("aria-hidden", "true");
       hud.hidden = true;
+      if (el.dim) el.dim.classList.remove("on");
       // Drop a dead context so the next launch retries getContext.
       ctx = null;
     } catch {
@@ -763,6 +840,8 @@ function mountShellChrome(options = {}) {
       xpGems = [];
       homing = [];
       orbitFx = [];
+      auraFx = [];
+      hitStop = 0;
       hazards = [];
       seaEvents = [];
       fxlib.clearFx(fx);
@@ -903,6 +982,24 @@ function mountShellChrome(options = {}) {
   // Windows (large translucent canvas over the shop page) and reduces flicker.
   const AMBIENT_FRAME_MS = 1000 / 30;
 
+  function refreshPerfBudget() {
+    // Soft / A8: optional memPressure from host, plus live heap signal when available.
+    let live = perfPressure;
+    try {
+      const mem = typeof performance !== "undefined" && performance.memory;
+      if (mem && mem.jsHeapSizeLimit > 0) {
+        const used = mem.usedJSHeapSize / mem.jsHeapSizeLimit;
+        if (used > 0.72) live = Math.max(live, 0.35 + (used - 0.72) * 2);
+        if (used > 0.88) live = Math.max(live, 0.75);
+      }
+    } catch {
+      /* ignore */
+    }
+    live = Math.max(0, Math.min(1, live));
+    perfBudget = combat.survivorsPerfBudget(live);
+    combatFrameMs = 1000 / Math.max(30, perfBudget.combatFps || 60);
+  }
+
   function startLoop() {
     if (raf || disposed || !fleet.length || failed) return;
     if (!ensureCtx()) return;
@@ -922,8 +1019,16 @@ function mountShellChrome(options = {}) {
         raf = requestAnimationFrame(frame);
         return;
       }
-      const dt = Math.min(0.05, lastFrame ? (t - lastFrame) / 1000 : 0.016);
+      if (mode === "play" && lastFrame && t - lastFrame < combatFrameMs) {
+        raf = requestAnimationFrame(frame);
+        return;
+      }
+      let dt = Math.min(0.05, lastFrame ? (t - lastFrame) / 1000 : 0.016);
       lastFrame = t;
+      if (hitStop > 0) {
+        hitStop = Math.max(0, hitStop - dt);
+        dt *= 0.15;
+      }
       try {
         step(dt);
         draw();
@@ -1009,8 +1114,13 @@ function mountShellChrome(options = {}) {
     if (run.combo > 1) {
       fxlib.floatText(fx, ship.x, ship.y - 48, `x${combat.comboMultiplier(run.combo)} combo`, "#f5c542", 14);
     }
-    fxlib.addShake(fx, ship.boss ? 10 : 4);
-    if (ship.boss) showBanner("Boss sunk", combat.ENEMY_TYPES[ship.type]?.label || "The flagship goes down", true);
+    fxlib.addShake(fx, ship.boss ? 10 : run.combo > 4 ? 6 : 4);
+    if (ship.boss) {
+      hitStop = Math.max(hitStop, 0.14);
+      showBanner("Boss sunk", combat.ENEMY_TYPES[ship.type]?.label || "The flagship goes down", true);
+    } else if (run.combo >= 6) {
+      hitStop = Math.max(hitStop, 0.045);
+    }
     if (ship.boss || ship.gilded || ship.prize || ship.type === "galleon") {
       pickups.push({ x: ship.x, y: ship.y, kind: "chest", life: 14 });
       fxlib.coins(fx, ship.x, ship.y - 20, ship.boss ? 18 : 10);
@@ -1028,7 +1138,8 @@ function mountShellChrome(options = {}) {
         kind: "xp",
       });
     }
-    xpGems = combat.mergeOverflowGems(xpGems, combat.MAX_XP_GEMS);
+    const gemCap = Math.min(combat.MAX_XP_GEMS, perfBudget.maxGems || combat.MAX_XP_GEMS);
+    xpGems = combat.mergeOverflowGems(xpGems, gemCap);
     void by;
   }
 
@@ -1140,6 +1251,9 @@ function mountShellChrome(options = {}) {
     xpGems = [];
     homing = [];
     orbitFx = [];
+    auraFx = [];
+    hitStop = 0;
+    refreshPerfBudget();
     lastPlayerStyle = flagship.style;
     lastPlayerName = flagship.name;
     const stats = combat.createPlayerStats(save);
@@ -1526,6 +1640,9 @@ function mountShellChrome(options = {}) {
     run = null;
     hazards = [];
     seaEvents = [];
+    auraFx = [];
+    hitStop = 0;
+    if (el.dim) el.dim.classList.remove("on");
     pointer.down = false;
     keys.left = keys.right = keys.up = keys.down = false;
     overlay.classList.remove("play");
@@ -1552,6 +1669,9 @@ function mountShellChrome(options = {}) {
     xpGems = [];
     homing = [];
     orbitFx = [];
+    auraFx = [];
+    hitStop = 0;
+    if (el.dim) el.dim.classList.remove("on");
     for (const s of fleet) {
       if (s.role !== "ambient") toAmbient(s);
       s.retire = 0;
@@ -1611,23 +1731,32 @@ function mountShellChrome(options = {}) {
   function showLevelUp() {
     if (!inPlay() || run.phase === "wrecked") return;
     run.phase = "levelup";
+    const p = player();
+    if (p) combat.vacuumGems(xpGems, p);
     run.upgrades = combat.rollLevelOffers(run.build);
     showBanner(`Level ${run.level}`, "Pick a weapon or passive");
+    audio.cue("levelup");
+    if (el.dim) el.dim.classList.add("on");
     el.cardsTitle.textContent = "Level up — pick one";
     el.cards.textContent = "";
     run.upgrades.forEach((u, i) => {
       const b = document.createElement("button");
       b.type = "button";
-      b.className = "card";
+      b.className = u.kind === "evolve" ? "card evolve" : "card";
       b.dataset.id = u.id;
+      const kind = document.createElement("span");
+      kind.className = "kind";
+      kind.textContent =
+        u.kind === "evolve" ? "Evolution" : u.kind === "passive" ? "Passive" : "Weapon";
       const kbd = document.createElement("kbd");
       kbd.textContent = String(i + 1);
       const title = document.createElement("b");
-      title.textContent = u.title;
+      const glyph = WEAPON_GLYPH[u.id] ? `${WEAPON_GLYPH[u.id]} ` : "";
+      title.textContent = `${glyph}${u.title}`;
       title.appendChild(kbd);
       const blurb = document.createElement("span");
       blurb.textContent = u.blurb;
-      b.append(title, blurb);
+      b.append(kind, title, blurb);
       b.addEventListener("click", (e) => {
         e.stopPropagation();
         pickLevelOffer(i);
@@ -1652,12 +1781,21 @@ function mountShellChrome(options = {}) {
       }
       if (res.heal === Infinity) p.hp = p.maxHp;
       else if (res.heal) p.hp = Math.min(p.maxHp, p.hp + res.heal);
-      fxlib.floatText(fx, p.x, p.y - 80, offer.title, BRAND_BLUE, 16);
-      if (res.evolved) showBanner("Evolution!", offer.title, true);
+      fxlib.floatText(fx, p.x, p.y - 80, offer.title, res.evolved ? "#f5c542" : BRAND_BLUE, 16);
+      if (res.evolved) {
+        showBanner("Evolution!", offer.title, true);
+        fxlib.addShake(fx, 7);
+        fxlib.sparks(fx, p.x, p.y - 20, 18, Math.random, "#f5c542");
+        audio.cue("evolve");
+      } else {
+        audio.cue("upgrade");
+      }
+    } else {
+      audio.cue("upgrade");
     }
     el.cards.hidden = true;
     el.cardsTitle.hidden = true;
-    audio.cue("upgrade");
+    if (el.dim) el.dim.classList.remove("on");
     run.phase = "fight";
     hudKey = "";
     // Chain level-ups if overfilled XP.
@@ -1761,27 +1899,42 @@ function mountShellChrome(options = {}) {
   function applyWeaponIntents(intents, p) {
     if (!intents || !intents.length || !p) return;
     let shotCue = false;
+    let auraCue = false;
+    const projCap = Math.min(combat.MAX_PROJECTILES, perfBudget.maxProjectiles || combat.MAX_PROJECTILES);
+    const orbitCap = perfBudget.maxOrbit || 6;
     for (const intent of intents) {
       if (intent.type === "aura") {
-        fxlib.ring(fx, intent.x, intent.y, "#ffb15a");
-        fxlib.sparks(fx, intent.x, intent.y, 10, Math.random, "#ffd27a");
+        fxlib.ring(fx, intent.x, intent.y, intent.weapon === "magazine" ? "#ff7a3a" : "#ffb15a");
+        if (!perfBudget.skipTrails) fxlib.sparks(fx, intent.x, intent.y, 10, Math.random, "#ffd27a");
+        auraFx.push({
+          x: intent.x,
+          y: intent.y,
+          r: intent.r,
+          life: 0.34,
+          max: 0.34,
+          color: intent.weapon === "magazine" ? "#ff7a3a" : "#ffb15a",
+        });
+        if (auraFx.length > 8) auraFx.shift();
         for (const e of liveEnemies()) {
           if (Math.hypot(e.x - intent.x, e.y - 16 - intent.y) <= intent.r) {
             damageShip(e, intent.damage, "player");
           }
         }
-        shotCue = true;
+        auraCue = true;
         continue;
       }
       if (intent.type === "orbit") {
+        if (orbitFx.length >= orbitCap) orbitFx.shift();
         orbitFx.push({
           x: intent.x,
           y: intent.y,
           r: intent.r,
           count: intent.count,
           damage: intent.damage,
-          life: 0.2,
+          life: 0.22,
           phase: intent.phase || 0,
+          weapon: intent.weapon,
+          ghost: intent.weapon === "ghostblade",
         });
         for (const e of liveEnemies()) {
           const d = Math.hypot(e.x - intent.x, e.y - 16 - intent.y);
@@ -1792,7 +1945,7 @@ function mountShellChrome(options = {}) {
         continue;
       }
       if (intent.type === "pierce") {
-        if (balls.length >= combat.MAX_PROJECTILES) continue;
+        if (balls.length >= projCap) continue;
         balls.push({
           x: intent.x0,
           y: intent.y0,
@@ -1819,13 +1972,13 @@ function mountShellChrome(options = {}) {
         continue;
       }
       if (intent.type === "homing") {
-        if (homing.length + balls.length >= combat.MAX_PROJECTILES) continue;
+        if (homing.length + balls.length >= projCap) continue;
         homing.push({ ...intent, from: p.id });
         shotCue = true;
         continue;
       }
       if (intent.type === "ball") {
-        if (balls.length >= combat.MAX_PROJECTILES) continue;
+        if (balls.length >= projCap) continue;
         balls.push({
           x: intent.x0,
           y: intent.y0,
@@ -1848,7 +2001,8 @@ function mountShellChrome(options = {}) {
         shotCue = true;
       }
     }
-    if (shotCue) audio.cue("shot");
+    if (auraCue) audio.cue("aura");
+    else if (shotCue) audio.cue("shot");
   }
 
   function stepAutoWeapons(dt) {
@@ -1994,14 +2148,21 @@ function mountShellChrome(options = {}) {
 
   function stepBalls(dt) {
     const next = [];
+    const skipTrails = mode === "play" && perfBudget.skipTrails;
     for (const ball of balls) {
-      ball.px = ball.x;
-      ball.py = ball.y;
+      if (!skipTrails) {
+        ball.px = ball.x;
+        ball.py = ball.y;
+      }
       ball.t += dt;
       const u = Math.min(1, ball.t / ball.dur);
       const arc = Math.sin(u * Math.PI) * (40 + Math.abs(ball.x1 - ball.x0) * 0.12);
       ball.x = ball.x0 + (ball.x1 - ball.x0) * u;
       ball.y = ball.y0 + (ball.y1 - ball.y0) * u - arc;
+      if (skipTrails) {
+        ball.px = ball.x;
+        ball.py = ball.y;
+      }
       if (ball.side === "player" && ball.pierce) {
         if (!ball.hitIds) ball.hitIds = new Set();
         for (const e of liveEnemies()) {
@@ -2081,6 +2242,12 @@ function mountShellChrome(options = {}) {
       if (o.life > 0) next.push(o);
     }
     orbitFx = next;
+    const auras = [];
+    for (const a of auraFx) {
+      a.life -= dt;
+      if (a.life > 0) auras.push(a);
+    }
+    auraFx = auras;
   }
 
   function landBall(ball) {
@@ -2140,6 +2307,7 @@ function mountShellChrome(options = {}) {
       stepAutoWeapons(dt);
 
       combat.attractGems(xpGems, p, combat.magnetRadius(run.build), dt);
+      let gemCue = false;
       for (let i = xpGems.length - 1; i >= 0; i--) {
         const g = xpGems[i];
         g.life -= dt;
@@ -2150,8 +2318,11 @@ function mountShellChrome(options = {}) {
         if (Math.hypot(g.x - p.x, g.y - (p.y - 8)) < 40) {
           xpGems.splice(i, 1);
           gainXp(g.value || 1);
+          gemCue = true;
+          if (!perfBudget.skipTrails) fxlib.sparks(fx, p.x, p.y - 12, 3, Math.random, "#7dffb2");
         }
       }
+      if (gemCue) audio.cue("gem");
 
       for (let i = pickups.length - 1; i >= 0; i--) {
         const pk = pickups[i];
@@ -2220,7 +2391,7 @@ function mountShellChrome(options = {}) {
       }
 
       run.spawnT -= dt;
-      const cap = combat.maxAliveForWave(run.wave);
+      const cap = Math.min(combat.maxAliveForWave(run.wave), perfBudget.maxAlive || 40);
       if (run.queue.length && run.spawnT <= 0 && liveEnemies().length < cap) {
         const batch = combat.spawnBatch(run.wave);
         let spawned = 0;
@@ -2610,6 +2781,12 @@ function mountShellChrome(options = {}) {
     if (mode === "play") {
       stepHoming(dt);
       stepOrbitFx(dt);
+      // Re-sample Soft / heap pressure a few times a second — never every frame.
+      perfSampleT += dt;
+      if (perfSampleT > 0.85) {
+        perfSampleT = 0;
+        refreshPerfBudget();
+      }
     }
 
     const nextSplash = [];
@@ -2665,13 +2842,30 @@ function mountShellChrome(options = {}) {
         el.xpFill.style.width = `${Math.max(0, Math.min(100, ((run.xp || 0) / need) * 100))}%`;
       }
       if (el.weapons && run.build) {
-        const names = (run.build.weapons || [])
-          .map((w) => {
+        el.weapons.textContent = "";
+        const rows = run.build.weapons || [];
+        if (!rows.length) {
+          el.weapons.textContent = "Deck cannon";
+        } else {
+          for (const w of rows) {
             const spec = combat.WEAPONS[w.id];
-            return `${(spec && spec.title) || w.id} ${w.level}`;
-          })
-          .join(" · ");
-        el.weapons.textContent = names || "Deck cannon";
+            const chip = document.createElement("span");
+            chip.className = spec && spec.evolved ? "wep evo" : "wep";
+            const icon = document.createElement("i");
+            icon.textContent = WEAPON_GLYPH[w.id] || "•";
+            chip.append(icon, document.createTextNode(` ${(spec && spec.title) || w.id} ${w.level}`));
+            el.weapons.appendChild(chip);
+          }
+        }
+      }
+      if (el.passives && run.build) {
+        const bits = Object.keys(run.build.passives || {})
+          .filter((id) => (run.build.passives[id] | 0) > 0)
+          .map((id) => {
+            const spec = combat.PASSIVES[id];
+            return `${(spec && spec.title) || id} ${run.build.passives[id]}`;
+          });
+        el.passives.textContent = bits.length ? bits.join(" · ") : "";
       }
       el.wave.textContent = bossUp
         ? `Boss · Wave ${run.wave} · ${sails}`
@@ -2709,6 +2903,7 @@ function mountShellChrome(options = {}) {
     }
     for (const pk of pickups) art.drawPickup(ctx, pk, t);
     for (const g of xpGems) art.drawXpGem(ctx, g, t);
+    for (const a of auraFx) art.drawAuraRing(ctx, a, t);
     for (const o of orbitFx) art.drawOrbitBlades(ctx, o, t);
     for (const h of homing) art.drawHoming(ctx, h);
     for (const hz of hazards) {
