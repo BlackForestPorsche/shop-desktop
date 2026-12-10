@@ -1,0 +1,25 @@
+{
+  "name": "blackforest-tools-tauri",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Rust/Tauri demo shell for Black Forest Tools (Electron remains default).",
+  "type": "module",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "services": "cargo run --manifest-path src-tauri/Cargo.toml --bin tools-services",
+    "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "bundle:pirate": "esbuild scripts/pirate-entry.cjs --bundle --format=iife --platform=browser --target=es2020 --outfile=src-tauri/assets/pirate-shell.bundle.js",
+    "predev": "npm run bundle:pirate",
+    "prebuild": "npm run bundle:pirate",
+    "dryrun:checklist": "bash scripts/overnight-dryrun-checklist.sh",
+    "dryrun:labels": "bash scripts/labelwriter-dryrun-proof.sh",
+    "dryrun:ro": "bash scripts/create-ro-soak.sh",
+    "dryrun:ro-pdf": "bash scripts/ro-pdf-dryrun-dump.sh"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0",
+    "esbuild": "^0.25.0"
+  }
+}

@@ -935,7 +935,10 @@ function mountShellChrome(options = {}) {
     if (!appActive && !overlay.classList.contains("on")) return;
     if (mode !== "ambient") return;
     const idleMs = now() - lastActivity;
-    const target = shipsForIdleMs(idleMs, { intervalMs: idleIntervalMs, maxShips });
+    const target = shipsForIdleMs(idleMs, {
+      intervalMs: idleIntervalMs,
+      maxShips: effectiveMaxShips(),
+    });
     if (target <= fleet.length) return;
 
     // Same recovery path as Settings → Launch pirate: a prior draw fault must not
@@ -980,7 +983,42 @@ function mountShellChrome(options = {}) {
 
   // Ambient screensaver does not need 60fps; capping cuts GPU/compositor load on
   // Windows (large translucent canvas over the shop page) and reduces flicker.
-  const AMBIENT_FRAME_MS = 1000 / 30;
+  // Soft/Hard mem pressure (Tauri mem-gate / Cap’n Soft) drops further so the
+  // shop stays playable under swap without killing Launch pirate.
+  let memPressure = "ok"; // ok | soft | hard
+
+  function ambientFrameMs() {
+    if (memPressure === "hard") return 1000 / 8;
+    if (memPressure === "soft") return 1000 / 15;
+    return 1000 / 30;
+  }
+
+  function playFrameMs() {
+    // Soft/Hard: cap combat so WebKit/GTK keep pace; Ok stays uncapped (~display).
+    if (memPressure === "hard") return 1000 / 24;
+    if (memPressure === "soft") return 1000 / 30;
+    return 0;
+  }
+
+  function effectiveMaxShips() {
+    if (memPressure === "hard") return Math.min(maxShips, 2);
+    if (memPressure === "soft") return Math.min(maxShips, 4);
+    return maxShips;
+  }
+
+  function setMemPressure(level) {
+    const raw = String(level || "ok").toLowerCase();
+    const next =
+      raw === "hard" ? "hard" : raw === "soft" || raw === "warn" ? "soft" : "ok";
+    if (next === memPressure) return memPressure;
+    memPressure = next;
+    reportStatus("mem-pressure", memPressure);
+    // Soft/Hard: trim ambient fleet toward the new cap (combat fleet untouched).
+    if (mode === "ambient" && fleet.length > effectiveMaxShips()) {
+      fleet = fleet.slice(0, effectiveMaxShips());
+    }
+    return memPressure;
+  }
 
   function refreshPerfBudget() {
     // Soft / A8: optional memPressure from host, plus live heap signal when available.
@@ -1015,7 +1053,8 @@ function mountShellChrome(options = {}) {
         return;
       }
       const t = typeof ts === "number" ? ts : now();
-      if (mode === "ambient" && lastFrame && t - lastFrame < AMBIENT_FRAME_MS) {
+      const budget = mode === "ambient" ? ambientFrameMs() : playFrameMs();
+      if (budget && lastFrame && t - lastFrame < budget) {
         raf = requestAnimationFrame(frame);
         return;
       }
@@ -2884,12 +2923,13 @@ function mountShellChrome(options = {}) {
     const w = window.innerWidth;
     const h = window.innerHeight;
     const t = now();
+    const softFx = memPressure === "soft" || memPressure === "hard";
     ctx.clearRect(0, 0, w, h);
     ctx.save();
-    if (fx.shake > 0.2) {
+    if (!softFx && fx.shake > 0.2) {
       ctx.translate((Math.random() - 0.5) * fx.shake, (Math.random() - 0.5) * fx.shake);
     }
-    art.drawWater(ctx, w, h, t, { dense: mode === "play" });
+    art.drawWater(ctx, w, h, t, { dense: mode === "play" && !softFx });
 
     for (const hz of hazards) {
       if (hz.kind !== "megalodon") art.drawHazard(ctx, hz, t);
@@ -2918,12 +2958,14 @@ function mountShellChrome(options = {}) {
     }
 
     for (const ball of balls) {
-      if (ball.side === "enemy") art.drawLandingMarker(ctx, ball, t);
+      if (!softFx && ball.side === "enemy") art.drawLandingMarker(ctx, ball, t);
     }
     for (const ball of balls) art.drawBall(ctx, ball);
-    for (const splash of splashes) art.drawSplash(ctx, splash);
-    for (const p of fx.parts) {
-      if (p.kind !== "wake" && p.kind !== "bubble") art.drawParticle(ctx, p);
+    if (!softFx) {
+      for (const splash of splashes) art.drawSplash(ctx, splash);
+      for (const p of fx.parts) {
+        if (p.kind !== "wake" && p.kind !== "bubble") art.drawParticle(ctx, p);
+      }
     }
     for (const tx of fx.texts) art.drawFloatText(ctx, tx);
 
@@ -3204,6 +3246,7 @@ function mountShellChrome(options = {}) {
   return {
     launchGame,
     setIdleEnabled,
+    setMemPressure,
     isOverlayVisible,
     refreshLayout,
     /** Clear a clipped/invisible overlay so a shell-level fallback can take over. */
@@ -3268,6 +3311,10 @@ function mountShellChrome(options = {}) {
       takeCommand,
       launchGame,
       setIdleEnabled,
+      setMemPressure,
+      get memPressure() {
+        return memPressure;
+      },
       get idleEnabled() {
         return idleEnabled;
       },

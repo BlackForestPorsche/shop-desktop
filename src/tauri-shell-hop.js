@@ -19,6 +19,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { widgetSessionDir } = require("./widget-session-path");
+const { readMemPressure } = require("./mem-gate");
 
 const REPO = "BlackForestPorsche/shop-desktop";
 const TAG = "tauri-demo";
@@ -107,17 +108,22 @@ function headOk(url, redirects = 0) {
   });
 }
 
-async function checkTauriHopAvailable({ platform = process.platform } = {}) {
+async function checkTauriHopAvailable({
+  platform = process.platform,
+  env = process.env,
+} = {}) {
   const name = platform === "win32" ? WIN_ASSET : LINUX_ASSET;
   const url = assetUrl(name);
   const ok = await headOk(url);
+  const mem = readMemPressure({ platform, env });
   return {
     available: ok,
     platform,
     tag: TAG,
     asset: name,
     url,
-    prefer: isPreferTauri(),
+    prefer: isPreferTauri(env, platform),
+    mem,
   };
 }
 
@@ -174,8 +180,18 @@ async function prepareTauriHop({
   env = process.env,
   downloadDir,
   forceDownload = false,
+  force = false,
 } = {}) {
-  const hop = await checkTauriHopAvailable({ platform });
+  const hop = await checkTauriHopAvailable({ platform, env });
+  // Refuse hop under hard swap/RAM pressure unless Cap’n forces ignore.
+  if (!force && hop.mem && hop.mem.pressure === "hard") {
+    return {
+      ok: false,
+      reason: "mem_pressure_hard",
+      detail: hop.mem.summary,
+      hop,
+    };
+  }
   const dir = downloadDir || hopDownloadDir(env, platform);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const dest = localHopArtifactPath({ platform, env, downloadDir: dir });
@@ -231,4 +247,5 @@ module.exports = {
   checkTauriHopAvailable,
   prepareTauriHop,
   launchHopArtifact,
+  readMemPressure,
 };

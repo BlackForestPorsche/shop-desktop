@@ -125,7 +125,6 @@ const UPDATE_EVERY_MS = 3 * 60 * 1000;
 const SHELL_UPDATE_EVERY_MS = 6 * 60 * 60 * 1000;
 /** Re-mint widget-session.json from shop gate when SPA still unlocked but Bearer expired. */
 const SESSION_REFRESH_EVERY_MS = 5 * 60 * 1000;
-const SNOOZE_MS = 2 * 60 * 60 * 1000;
 /** Cap on the pre-window network sync so a dead network at logon cannot hide the window. */
 const BOOT_SYNC_TIMEOUT_MS = 8_000;
 const FETCH_TIMEOUT_MS = 20_000;
@@ -157,8 +156,8 @@ let pirateOverlayResizeHooked = false;
 /** Last-resort separate BrowserWindow (only if shell overlay cannot attach). */
 let pirateWindow = null;
 let runningStamp = "";
-let snoozedStamp = "";
-let snoozeUntil = 0;
+/** Session-only: quiet for this site stamp until newer tip or app restart (no timed snooze). */
+let dismissedSiteStamp = "";
 let updateTimer = null;
 let shellUpdateTimer = null;
 let sessionRefreshTimer = null;
@@ -167,8 +166,8 @@ let promptOpen = false;
 let checking = false;
 let shellChecking = false;
 let shellPromptOpen = false;
-let snoozedShellKey = "";
-let shellSnoozeUntil = 0;
+/** Session-only: quiet for this shell update key until newer tip or app restart (no timed snooze). */
+const dismissedShellKeys = new Set();
 let pendingUnlockCreds = null;
 let pendingUnlockUntil = 0;
 let sharedSessionWatcher = null;
@@ -477,25 +476,45 @@ async function checkForShellUpdate({ interactive }) {
       if (interactive) {
         const hop = await checkTauriHopAvailable().catch(() => ({ available: false }));
         if (hop.available && !isPreferTauri()) {
+          const mem = hop.mem || {};
+          const hardMem = mem.pressure === "hard";
+          const warnMem = mem.pressure === "warn";
+          const hopButtons = hardMem
+            ? ["Keep Electron"]
+            : ["Switch to Tauri Tools", "Keep Electron"];
           const hopChoice = await dialog.showMessageBox(mainWindow, {
-            type: "info",
-            buttons: ["Switch to Tauri Tools", "Keep Electron"],
-            defaultId: 1,
-            cancelId: 1,
+            type: hardMem ? "warning" : "info",
+            buttons: hopButtons,
+            defaultId: hardMem ? 0 : 1,
+            cancelId: hardMem ? 0 : 1,
             title: "Black Forest Tools",
-            message: "Black Forest Tools is up to date",
+            message: hardMem
+              ? "This desk is low on free memory — stay on Electron"
+              : "Black Forest Tools is up to date",
             detail: [
               upToDateDetail(info.mode, app.getVersion(), process.platform),
               "",
-              "Beta: a Tauri (Rust) shell build is published on tag tauri-demo.",
-              "Switch downloads it, marks this desk to prefer Tauri, and opens the installer/AppImage.",
-              "Or use Settings → Beta: Tauri (Rust) Tools shell. Electron stays the shipping default.",
-              "Turn the beta off (or delete prefer-tauri-shell) to come back to Electron.",
+              hardMem
+                ? "Tauri hop is blocked while swap/RAM pressure is high (WebKit can freeze). Free memory or set BF_TAURI_IGNORE_MEM_GATE=1 only if Cap’n asks."
+                : "Beta: a Tauri (Rust) shell build is published on tag tauri-demo.",
+              hardMem
+                ? ""
+                : "Switch downloads it, marks this desk to prefer Tauri, and opens the installer/AppImage.",
+              hardMem
+                ? ""
+                : "Or use Settings → Beta: Tauri (Rust) Tools shell. Electron stays the shipping default.",
+              hardMem
+                ? ""
+                : "Turn the beta off (or delete prefer-tauri-shell) to come back to Electron.",
+              warnMem && !hardMem ? `\nMemory note: ${mem.summary}` : "",
+              hardMem ? `\n${mem.summary || ""}` : "",
               "",
               hop.url,
-            ].join("\n"),
+            ]
+              .filter(Boolean)
+              .join("\n"),
           });
-          if (hopChoice.response === 0) {
+          if (!hardMem && hopChoice.response === 0) {
             try {
               await hopToTauriShell({ interactive: true });
               return;
@@ -521,7 +540,8 @@ async function checkForShellUpdate({ interactive }) {
     }
 
     const key = shellUpdateKey(info);
-    if (!interactive && key === snoozedShellKey && Date.now() < shellSnoozeUntil) return;
+    // Cap’n: no timed snooze — ask once per version this session; quiet until newer tip or restart.
+    if (!interactive && key && dismissedShellKeys.has(key)) return;
     if (shellPromptOpen) return;
     shellPromptOpen = true;
 
@@ -541,8 +561,7 @@ async function checkForShellUpdate({ interactive }) {
       });
       shellPromptOpen = false;
       if (choice.response !== 0) {
-        snoozedShellKey = key;
-        shellSnoozeUntil = Date.now() + SNOOZE_MS;
+        if (key) dismissedShellKeys.add(key);
         return;
       }
 
@@ -591,9 +610,8 @@ async function checkForShellUpdate({ interactive }) {
     shellPromptOpen = false;
     if (choice.response === 0 && info.downloadUrl) {
       openOutside(info.downloadUrl);
-    } else {
-      snoozedShellKey = key;
-      shellSnoozeUntil = Date.now() + SNOOZE_MS;
+    } else if (key) {
+      dismissedShellKeys.add(key);
     }
   } catch (error) {
     shellPromptOpen = false;
@@ -645,7 +663,7 @@ async function checkForSiteUpdate({ interactive }) {
       return;
     }
 
-    if (!interactive && live === snoozedStamp && Date.now() < snoozeUntil) return;
+    if (!interactive && live && live === dismissedSiteStamp) return;
     if (promptOpen) return;
     promptOpen = true;
     const choice = await dialog.showMessageBox(mainWindow, {
@@ -659,11 +677,11 @@ async function checkForSiteUpdate({ interactive }) {
     });
     promptOpen = false;
     if (choice.response === 0) {
-      snoozedStamp = "";
+      dismissedSiteStamp = "";
       mainWindow.webContents.reloadIgnoringCache();
     } else {
-      snoozedStamp = live;
-      snoozeUntil = Date.now() + SNOOZE_MS;
+      // Once per stamp this session — quiet until a newer site tip or app restart.
+      dismissedSiteStamp = live;
     }
   } catch (error) {
     promptOpen = false;
@@ -1284,7 +1302,15 @@ async function hopToTauriShell({ interactive = true } = {}) {
             "Electron stays the default. Try again after Cap’n publishes tag tauri-demo,",
             "or keep using Settings → Check for updates.",
           ].join("\n")
-        : prepared.reason || "hop_failed";
+        : prepared.reason === "mem_pressure_hard"
+          ? [
+              "Tauri hop is blocked while swap/RAM pressure is high (WebKit can freeze).",
+              prepared.detail || "",
+              "Free memory, or set BF_TAURI_IGNORE_MEM_GATE=1 only if Cap’n asks.",
+            ]
+              .filter(Boolean)
+              .join("\n")
+          : prepared.detail || prepared.reason || "hop_failed";
     if (interactive && mainWindow && !mainWindow.isDestroyed()) {
       await dialog.showMessageBox(mainWindow, {
         type: "warning",
