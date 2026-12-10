@@ -203,9 +203,12 @@ pub fn send_pdf_silent(pdf_path: &Path, page_key: &str, copies: u32) -> Result<S
 pub fn describe_native_status() -> String {
     match cups_queue_name() {
         Some(q) => format!(
-            "native_cups=ready queue={q} (HTTP API still Node-embedded until RO/CORS parity)"
+            "native_cups=ready queue={q} (in-process Labels HTTP + printpdf PNG Print; ImageMagick optional fallback)"
         ),
-        None => "native_cups=no LabelWriter/DYMO queue (HTTP API still Node-embedded)".into(),
+        None => {
+            "native_cups=no LabelWriter/DYMO queue (in-process Labels HTTP still serves dry-run / Create RO PDF)"
+                .into()
+        }
     }
 }
 
@@ -220,5 +223,18 @@ mod tests {
     #[test]
     fn describe_does_not_panic() {
         let _ = describe_native_status();
+    }
+
+    #[test]
+    fn describe_does_not_claim_node_embedded() {
+        let s = describe_native_status();
+        assert!(
+            !s.contains("Node-embedded"),
+            "Cap’n-facing Labels status must not claim Node-embedded HTTP: {s}"
+        );
+        assert!(
+            s.contains("in-process") || s.contains("native_cups"),
+            "expected in-process / cups status: {s}"
+        );
     }
 }

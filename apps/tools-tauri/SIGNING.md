@@ -33,8 +33,8 @@ Smoke after first signed publish: fresh shop PC install must not show unknown-pu
 
 ## Tauri updater plugin + minisign
 
-CI (`build-tauri.yml` publish job) always stages `tauri-update.json`. When secret
-`TAURI_SIGNING_PRIVATE_KEY` is set **and** `minisign` is on the runner, it also
+CI (`build-tauri.yml` publish job) installs `minisign` and always stages
+`tauri-update.json`. When secret `TAURI_SIGNING_PRIVATE_KEY` is set, it also
 writes `tauri-update.json.minisig`. Without the secret the manifest stays unsigned
 (demo hop still downloads assets by URL).
 

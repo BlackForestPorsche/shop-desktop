@@ -39,7 +39,7 @@ echo $(( $(date +%s%3N) - start ))
 
 | Desk | Build SHA | Tauri startup ms (avg) | Tauri RSS KiB | Electron startup ms | Electron RSS KiB | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
-| cloud VM (`tools-services` headless) | `6ff84d6`+ | ~23 | ~5.1k | n/a | n/a | Desk+Labels only; no WebView/pirate |
+| cloud VM (`tools-services` headless) | `5f34fe7` tip family | ~23 | ~5.1k | n/a | n/a | Desk+Labels only; no WebView/pirate |
 | logan-a8 full AppImage | | | | | | pirate Soft / idle — Cap’n morning |
 
 ### Cloud overnight sample (`tools-services`, solo `:8788`/`:8080`, dry-run)

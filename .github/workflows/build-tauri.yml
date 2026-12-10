@@ -8,10 +8,15 @@ on:
     branches: [main, "cursor/tools-tauri-demo-*"]
     paths:
       - "apps/tools-tauri/**"
+      # Embedded into Tauri Labels via include_str! (labels_http.rs)
+      - "labels/public/**"
+      - "labels/shared/**"
       - ".github/workflows/build-tauri.yml"
   pull_request:
     paths:
       - "apps/tools-tauri/**"
+      - "labels/public/**"
+      - "labels/shared/**"
       - ".github/workflows/build-tauri.yml"
   workflow_dispatch:
 
@@ -206,6 +211,14 @@ jobs:
       - name: List publish payload
         run: ls -la publish
 
+      - name: Install minisign (so TAURI_SIGNING_PRIVATE_KEY can sign when present)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y minisign
+          command -v minisign
+          minisign -v || true
+
       - name: Stage updater manifest (unsigned scaffold; minisign when key present)
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -213,6 +226,7 @@ jobs:
         run: |
           set -euo pipefail
           # See apps/tools-tauri/SIGNING.md. Electron remains shipping default.
+          # minisign is installed above — without the org secret we still publish unsigned.
           python3 - <<'PY'
           import json, pathlib, os, datetime
           pathlib.Path("publish/tauri-update.json").write_text(json.dumps({

@@ -500,7 +500,7 @@ function renderStatus() {
     note.className = "pill warn";
     note.textContent = "Install ImageMagick for product Print";
     note.title =
-      "Create RO labels still work. Product PNG Print needs ImageMagick (magick) on this desk, or a Tools build with in-process printpdf.";
+      "Create RO labels still work. Product PNG Print needs ImageMagick (magick) on this desk when the in-process printpdf path is unavailable.";
     host.append(note);
   }
 }
