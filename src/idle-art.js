@@ -22,12 +22,121 @@ function hullTier(ship) {
     ship.type === "galleon" ||
     ship.type === "manowar" ||
     ship.type === "blackgalleon" ||
-    ship.type === "dreadnought"
+    ship.type === "dreadnought" ||
+    ship.type === "leviathan"
   ) {
     return "heavy";
   }
-  if (ship.type === "sloop" || ship.type === "raider") return "light";
+  if (ship.type === "sloop" || ship.type === "raider" || ship.type === "serpent") return "light";
   return "full";
+}
+
+/** Sea-monster silhouettes (shared ambient + combat). Ships keep style lottery. */
+function drawMonsterSprite(c, ship) {
+  const kind = ship && ship.type;
+  c.save();
+  if (kind === "serpent") {
+    c.strokeStyle = "#4ecf8a";
+    c.fillStyle = "#163828";
+    c.lineWidth = 7;
+    c.lineCap = "round";
+    c.beginPath();
+    c.moveTo(-40, 6);
+    c.quadraticCurveTo(-18, -18, 2, 2);
+    c.quadraticCurveTo(18, 16, 38, -4);
+    c.stroke();
+    c.beginPath();
+    c.ellipse(38, -6, 12, 8, -0.3, 0, Math.PI * 2);
+    c.fill();
+    c.fillStyle = "#9dffc8";
+    c.beginPath();
+    c.arc(42, -8, 2.2, 0, Math.PI * 2);
+    c.fill();
+    c.strokeStyle = "#7dffb2";
+    c.lineWidth = 1.4;
+    for (let i = 0; i < 4; i++) {
+      const x = -28 + i * 14;
+      c.beginPath();
+      c.moveTo(x, 2 + (i % 2) * 4);
+      c.lineTo(x + 4, -6 + (i % 2) * 4);
+      c.stroke();
+    }
+  } else if (kind === "siren") {
+    c.fillStyle = "#2a1a40";
+    c.beginPath();
+    c.moveTo(-8, 10);
+    c.quadraticCurveTo(0, -28, 18, -6);
+    c.quadraticCurveTo(28, 8, 8, 16);
+    c.closePath();
+    c.fill();
+    c.fillStyle = "#c9a6ff";
+    c.beginPath();
+    c.arc(10, -10, 7, 0, Math.PI * 2);
+    c.fill();
+    c.strokeStyle = "rgba(201,166,255,0.85)";
+    c.lineWidth = 2;
+    c.beginPath();
+    c.moveTo(-6, 4);
+    c.quadraticCurveTo(-22, -8, -30, 12);
+    c.moveTo(2, 8);
+    c.quadraticCurveTo(-10, 18, -24, 22);
+    c.stroke();
+    c.fillStyle = "#f0e6ff";
+    c.beginPath();
+    c.arc(12, -11, 1.6, 0, Math.PI * 2);
+    c.fill();
+  } else if (kind === "tentacle") {
+    c.strokeStyle = "#6e8f52";
+    c.fillStyle = "#24361c";
+    c.lineWidth = 10;
+    c.lineCap = "round";
+    c.beginPath();
+    c.moveTo(-6, 28);
+    c.quadraticCurveTo(-28, 4, -8, -18);
+    c.quadraticCurveTo(10, -34, 22, -10);
+    c.stroke();
+    c.beginPath();
+    c.arc(22, -10, 11, 0, Math.PI * 2);
+    c.fill();
+    c.fillStyle = "#9bb86e";
+    for (let i = 0; i < 5; i++) {
+      c.beginPath();
+      c.arc(-4 + i * 5, 8 - i * 7, 2.2, 0, Math.PI * 2);
+      c.fill();
+    }
+  } else {
+    // Leviathan / default boss monster
+    c.fillStyle = "#0c2430";
+    c.beginPath();
+    c.ellipse(-4, 4, 54, 20, 0, 0, Math.PI * 2);
+    c.fill();
+    c.fillStyle = "#163848";
+    c.beginPath();
+    c.moveTo(30, 0);
+    c.lineTo(62, -8);
+    c.lineTo(58, 10);
+    c.closePath();
+    c.fill();
+    c.fillStyle = "#1a4058";
+    c.beginPath();
+    c.moveTo(-8, -14);
+    c.lineTo(6, -42);
+    c.lineTo(18, -12);
+    c.closePath();
+    c.fill();
+    c.strokeStyle = "#7eb6ff";
+    c.lineWidth = 2;
+    c.beginPath();
+    c.moveTo(-40, 8);
+    c.quadraticCurveTo(-20, 22, 8, 14);
+    c.stroke();
+    c.fillStyle = "#9fd0ff";
+    c.beginPath();
+    c.arc(40, -2, 3, 0, Math.PI * 2);
+    c.fill();
+    if (ship && ship.boss) drawBossCrown(c);
+  }
+  c.restore();
 }
 
 function drawBossCrown(c) {
@@ -544,12 +653,22 @@ function drawShipFull(c, ship, opts) {
     c.shadowBlur = 7;
   }
   if (ship.hit > 0) c.filter = "brightness(2.4) saturate(0.6)";
-  drawShipSprite(c, ship);
+  if (ship.monster) {
+    if (ship.boss) {
+      c.shadowColor = "#7eb6ff";
+      c.shadowBlur = 18;
+    }
+    drawMonsterSprite(c, ship);
+  } else {
+    drawShipSprite(c, ship);
+    c.filter = "none";
+    c.shadowBlur = 0;
+    drawTrim(c, ship);
+    drawFigurehead(c, ship);
+    drawFlag(c, ship, opts.t);
+  }
   c.filter = "none";
   c.shadowBlur = 0;
-  drawTrim(c, ship);
-  drawFigurehead(c, ship);
-  drawFlag(c, ship, opts.t);
   c.restore();
 
   if (opts.showHp && !sinking && ship.maxHp > 0 && !ship.boss) {
@@ -568,6 +687,9 @@ function drawShipFull(c, ship, opts) {
 }
 
 function ballColor(ball) {
+  if (ball.weapon === "grape" || ball.weapon === "crows") return "#f0d7a0";
+  if (ball.weapon === "chain" || ball.weapon === "anchor") return "#c9d4e0";
+  if (ball.weapon === "broadside") return "#9fd0ff";
   if (ball.side === "player") return "#ffffff";
   if (ball.side === "enemy") return "#ff8a3d";
   return (
@@ -580,37 +702,42 @@ function ballColor(ball) {
 
 function drawBall(c, ball) {
   const glow = ballColor(ball);
+  const chain = ball.pierce > 0 || ball.weapon === "chain" || ball.weapon === "anchor";
+  const grape = ball.weapon === "grape" || ball.weapon === "crows";
   c.save();
   if (ball.side || ball.style === "neon" || ball.style === "silhouette") {
-    c.shadowColor = ball.side === "player" ? BRAND_BLUE : glow;
-    c.shadowBlur = 14;
+    c.shadowColor = ball.side === "player" ? (chain ? "#c9d4e0" : BRAND_BLUE) : glow;
+    c.shadowBlur = grape ? 8 : 14;
   }
   if (ball.side) {
     const ox = ball.px ?? ball.x;
     const oy = ball.py ?? ball.y;
-    c.globalAlpha = 0.55;
+    c.globalAlpha = chain ? 0.72 : 0.55;
     c.strokeStyle = glow;
-    c.lineWidth = ball.side === "enemy" ? 3.2 : 2.6;
+    c.lineWidth = ball.side === "enemy" ? 3.2 : chain ? 3.6 : grape ? 1.8 : 2.6;
+    if (chain) c.setLineDash([5, 4]);
     c.beginPath();
     c.moveTo(ox, oy);
     c.lineTo(ball.x, ball.y);
     c.stroke();
+    c.setLineDash([]);
     c.globalAlpha = 0.28;
-    c.lineWidth = 6;
+    c.lineWidth = chain ? 7 : 6;
     c.beginPath();
     c.moveTo(ox, oy);
     c.lineTo(ball.x, ball.y);
     c.stroke();
     c.globalAlpha = 1;
   }
+  const r = ball.side === "enemy" ? 5.4 : grape ? 2.8 : chain ? 3.6 : ball.side ? 4.6 : ball.style === "pixel" ? 3.5 : 3;
   c.fillStyle = ball.style === "ink" && !ball.side ? "#111" : glow;
   c.beginPath();
-  c.arc(ball.x, ball.y, ball.side === "enemy" ? 5.4 : ball.side ? 4.6 : ball.style === "pixel" ? 3.5 : 3, 0, Math.PI * 2);
+  c.arc(ball.x, ball.y, r, 0, Math.PI * 2);
   c.fill();
   if (ball.side) {
     c.fillStyle = "rgba(255,255,255,0.8)";
     c.beginPath();
-    c.arc(ball.x - 1.1, ball.y - 1.1, 1.3, 0, Math.PI * 2);
+    c.arc(ball.x - 1.1, ball.y - 1.1, grape ? 0.9 : 1.3, 0, Math.PI * 2);
     c.fill();
   }
   if (ball.style === "ink" && !ball.side) {
@@ -802,27 +929,34 @@ function drawPickup(c, pk, t) {
 function drawXpGem(c, g, t) {
   const bob = Math.sin(t * 0.006 + g.x * 0.02) * 3;
   const fade = g.life < 3 ? 0.45 + 0.55 * Math.abs(Math.sin(t * 0.014)) : 1;
+  const big = (g.value || 1) >= 4;
+  const s = big ? 1.35 : (g.value || 1) >= 2 ? 1.12 : 1;
   c.save();
   c.globalAlpha = fade;
   c.translate(g.x, g.y + bob);
-  c.shadowColor = "#7dffb2";
-  c.shadowBlur = 8;
-  c.fillStyle = "#1f8f5a";
+  c.scale(s, s);
+  c.shadowColor = big ? "#f5c542" : "#7dffb2";
+  c.shadowBlur = big ? 14 : 10;
+  c.fillStyle = big ? "#2a6b3a" : "#1f8f5a";
   c.beginPath();
-  c.moveTo(0, -9);
-  c.lineTo(7, 0);
-  c.lineTo(0, 9);
-  c.lineTo(-7, 0);
+  c.moveTo(0, -10);
+  c.lineTo(8, 0);
+  c.lineTo(0, 10);
+  c.lineTo(-8, 0);
   c.closePath();
   c.fill();
-  c.fillStyle = "#9dffc8";
+  c.fillStyle = big ? "#ffe08a" : "#9dffc8";
   c.beginPath();
-  c.moveTo(0, -5);
-  c.lineTo(3, 0);
-  c.lineTo(0, 2);
-  c.lineTo(-3, 0);
+  c.moveTo(0, -6);
+  c.lineTo(3.5, 0);
+  c.lineTo(0, 3);
+  c.lineTo(-3.5, 0);
   c.closePath();
   c.fill();
+  if ((t * 0.02 + g.x) % 1 > 0.72) {
+    c.fillStyle = "rgba(255,255,255,0.85)";
+    c.fillRect(2, -8, 2, 2);
+  }
   c.restore();
 }
 
@@ -830,6 +964,7 @@ function drawOrbitBlades(c, o, t) {
   c.save();
   c.translate(o.x, o.y);
   const n = Math.max(1, o.count | 0);
+  const ghost = o.weapon === "ghostblade" || o.ghost;
   for (let i = 0; i < n; i++) {
     const a = (o.phase || 0) * 6 + t * 0.012 + (i / n) * Math.PI * 2;
     const x = Math.cos(a) * o.r;
@@ -837,12 +972,45 @@ function drawOrbitBlades(c, o, t) {
     c.save();
     c.translate(x, y);
     c.rotate(a + Math.PI / 2);
-    c.fillStyle = "rgba(230, 236, 245, 0.92)";
-    c.fillRect(-2, -10, 4, 20);
-    c.fillStyle = "#8ab4ff";
-    c.fillRect(-1, -8, 2, 8);
+    if (ghost) {
+      c.globalAlpha = 0.55 + 0.35 * Math.abs(Math.sin(t * 0.01 + i));
+      c.shadowColor = "#a8c8ff";
+      c.shadowBlur = 12;
+      c.fillStyle = "rgba(200, 220, 255, 0.85)";
+      c.fillRect(-3, -14, 6, 28);
+      c.fillStyle = "#dfeaff";
+      c.fillRect(-1.5, -12, 3, 12);
+    } else {
+      c.fillStyle = "rgba(230, 236, 245, 0.92)";
+      c.fillRect(-2, -10, 4, 20);
+      c.fillStyle = "#8ab4ff";
+      c.fillRect(-1, -8, 2, 8);
+    }
     c.restore();
   }
+  c.restore();
+}
+
+function drawAuraRing(c, aura, t) {
+  if (!aura) return;
+  const u = Math.max(0, Math.min(1, aura.life / (aura.max || 0.35)));
+  const r = aura.r * (0.55 + 0.55 * (1 - u));
+  c.save();
+  c.translate(aura.x, aura.y);
+  c.globalAlpha = 0.75 * u;
+  c.strokeStyle = aura.color || "#ffb15a";
+  c.lineWidth = 3.2;
+  c.shadowColor = aura.color || "#ffb15a";
+  c.shadowBlur = 10;
+  c.beginPath();
+  c.ellipse(0, 0, r, r * 0.62, 0, 0, Math.PI * 2);
+  c.stroke();
+  c.globalAlpha = 0.22 * u;
+  c.fillStyle = aura.color || "#ffb15a";
+  c.beginPath();
+  c.ellipse(0, 0, r * 0.86, r * 0.52, 0, 0, Math.PI * 2);
+  c.fill();
+  void t;
   c.restore();
 }
 
@@ -851,16 +1019,26 @@ function drawHoming(c, h) {
   c.translate(h.x, h.y);
   const ang = Math.atan2(h.vy || 0, h.vx || 1);
   c.rotate(ang);
-  c.fillStyle = "#c9e4ff";
+  const lance = h.weapon === "lance" || h.splash > 0;
+  c.shadowColor = lance ? "#9fd0ff" : "#5a8fd4";
+  c.shadowBlur = lance ? 12 : 6;
+  c.fillStyle = lance ? "#e8f4ff" : "#c9e4ff";
   c.beginPath();
-  c.moveTo(12, 0);
-  c.lineTo(-8, 4);
+  c.moveTo(lance ? 16 : 12, 0);
+  c.lineTo(-8, lance ? 5 : 4);
   c.lineTo(-5, 0);
-  c.lineTo(-8, -4);
+  c.lineTo(-8, lance ? -5 : -4);
   c.closePath();
   c.fill();
-  c.fillStyle = "#5a8fd4";
-  c.fillRect(-10, -1.5, 8, 3);
+  c.fillStyle = lance ? "#7eb6ff" : "#5a8fd4";
+  c.fillRect(-10, -1.5, lance ? 10 : 8, 3);
+  if (lance) {
+    c.strokeStyle = "rgba(159,208,255,0.55)";
+    c.lineWidth = 1.2;
+    c.beginPath();
+    c.arc(-2, 0, 10, 0, Math.PI * 2);
+    c.stroke();
+  }
   c.restore();
 }
 
@@ -971,14 +1149,14 @@ function drawWater(c, w, h, t, opts = {}) {
     }
     c.stroke();
   }
-  if (dense) {
-    c.fillStyle = "#f4fbff";
-    for (let i = 0; i < 28; i++) {
-      const fx = ((i * 97 + t * 0.02) % w + w) % w;
-      const fy = ((i * 53 + Math.sin(t * 0.001 + i) * 24) % h + h) % h;
-      c.globalAlpha = 0.12 + (i % 5) * 0.03;
-      c.fillRect(fx, fy, i % 4 === 0 ? 7 : 3, 1.4);
-    }
+  // Soft sparkle foam — ambient and combat share the same water path.
+  c.fillStyle = dense ? "#f4fbff" : "#d5e8ff";
+  const foam = dense ? 28 : 10;
+  for (let i = 0; i < foam; i++) {
+    const fx = ((i * 97 + t * 0.02) % w + w) % w;
+    const fy = ((i * 53 + Math.sin(t * 0.001 + i) * 24) % h + h) % h;
+    c.globalAlpha = dense ? 0.12 + (i % 5) * 0.03 : 0.045 + (i % 4) * 0.015;
+    c.fillRect(fx, fy, i % 4 === 0 ? 7 : 3, 1.4);
   }
   c.restore();
 }
@@ -1246,6 +1424,7 @@ function drawBossPlate(c, width, height, label, hp, maxHp) {
 module.exports = {
   SINK_SECONDS,
   drawShipFull,
+  drawMonsterSprite,
   drawBall,
   drawLandingMarker,
   drawSplash,
@@ -1254,6 +1433,7 @@ module.exports = {
   drawPickup,
   drawXpGem,
   drawOrbitBlades,
+  drawAuraRing,
   drawHoming,
   drawReticle,
   drawHoverTag,

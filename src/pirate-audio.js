@@ -209,6 +209,26 @@ function createPirateAudio(options = {}) {
     } else if (name === "upgrade") {
       tone(659.25, t, 0.12, "triangle", 0.08, sfxGain);
       tone(880, t + 0.09, 0.16, "triangle", 0.07, sfxGain);
+    } else if (name === "levelup") {
+      if (!allow("levelup", 0.18)) return;
+      tone(523.25, t, 0.1, "triangle", 0.07, sfxGain);
+      tone(659.25, t + 0.08, 0.12, "triangle", 0.08, sfxGain);
+      tone(783.99, t + 0.18, 0.2, "triangle", 0.09, sfxGain);
+    } else if (name === "evolve") {
+      if (!allow("evolve", 0.25)) return;
+      tone(392, t, 0.12, "sawtooth", 0.05, sfxGain);
+      tone(523.25, t + 0.1, 0.14, "triangle", 0.08, sfxGain);
+      tone(659.25, t + 0.22, 0.16, "triangle", 0.08, sfxGain);
+      tone(987.77, t + 0.36, 0.28, "triangle", 0.07, sfxGain);
+      noise(t + 0.05, 0.18, 0.12, sfxGain, 480);
+    } else if (name === "gem") {
+      if (!allow("gem", 0.035)) return;
+      tone(880 + Math.random() * 120, t, 0.06, "sine", 0.045, sfxGain);
+      tone(1320, t + 0.03, 0.05, "triangle", 0.03, sfxGain);
+    } else if (name === "aura") {
+      if (!allow("aura", 0.1)) return;
+      noise(t, 0.16, 0.18, sfxGain, 160);
+      tone(98, t, 0.14, "sine", 0.06, sfxGain);
     } else if (name === "prestige") {
       tone(293.66, t, 0.16, "triangle", 0.09, sfxGain);
       tone(369.99, t + 0.14, 0.16, "triangle", 0.08, sfxGain);

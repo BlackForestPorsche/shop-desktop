@@ -170,9 +170,9 @@ test("pirate shell overlay preferred over dedicated window", () => {
   assert.ok(inPageAt > 0 && shellAt > inPageAt && dedicatedAt > shellAt);
 });
 
-test("package version is 1.5.51", () => {
+test("package version is 1.5.52", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
-  assert.equal(pkg.version, "1.5.51");
+  assert.equal(pkg.version, "1.5.52");
 });
 
 test("Pirate idle overlay is Settings-toggleable; Launch pirate stays available", () => {
@@ -235,12 +235,31 @@ test("combat has sound and the screensaver stays quiet", () => {
   assert.match(source, /"player-hit"/);
   assert.match(source, /audio\.cue\(ship\.role === "player" \? "wreck" : "sink"\)/);
   assert.match(source, /audio\.cue\("upgrade"\)/);
+  assert.match(source, /audio\.cue\("levelup"\)/);
+  assert.match(source, /audio\.cue\("evolve"\)/);
+  assert.match(source, /audio\.cue\("gem"\)/);
+  assert.match(source, /audio\.cue\("aura"\)/);
   assert.match(source, /audio\.cue\("prestige"\)/);
   assert.match(source, /Ambient broadsides stay silent/);
   const start = source.indexOf("function maybeFire");
   const end = source.indexOf("function stepShips");
   assert.ok(start > 0 && end > start);
   assert.equal(/audio\./.test(source.slice(start, end)), false);
+});
+
+test("survivors polish keeps shared art, draft HUD, and A8 perf caps", () => {
+  const chrome = fs.readFileSync(path.join(__dirname, "..", "src", "shell-chrome.js"), "utf8");
+  const art = fs.readFileSync(path.join(__dirname, "..", "src", "idle-art.js"), "utf8");
+  assert.match(chrome, /survivorsPerfBudget/);
+  assert.match(chrome, /vacuumGems/);
+  assert.match(chrome, /class="dim"/);
+  assert.match(chrome, /passives/);
+  assert.match(chrome, /WEAPON_GLYPH/);
+  assert.match(chrome, /hitStop/);
+  assert.match(art, /function drawMonsterSprite/);
+  assert.match(art, /function drawAuraRing/);
+  assert.match(art, /Soft sparkle foam/);
+  assert.ok(fs.existsSync(path.join(__dirname, "..", "archive", "pirate-classic", "idle-combat.js")));
 });
 
 test("the Yard says what each refit does and the wreck screen owns the window", () => {

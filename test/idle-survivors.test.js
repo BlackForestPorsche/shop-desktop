@@ -70,3 +70,29 @@ test("gem magnet pulls and overflow merges under the gem cap", () => {
   s.attractGems(near, player, 80, 0.5);
   assert.ok(near[0].x < 70);
 });
+
+test("vacuum snaps gems to the flagship and perf budget tightens under pressure", () => {
+  const player = { x: 100, y: 200 };
+  const gems = [
+    { x: 10, y: 10, value: 1, life: 10, kind: "xp" },
+    { x: 400, y: 400, value: 2, life: 10, kind: "xp" },
+  ];
+  s.vacuumGems(gems, player);
+  assert.ok(Math.abs(gems[0].x - 100) < 6);
+  assert.ok(Math.abs(gems[1].y - 192) < 10);
+
+  const soft = s.survivorsPerfBudget(0.6);
+  const full = s.survivorsPerfBudget(0);
+  assert.ok(soft.maxAlive < full.maxAlive);
+  assert.ok(soft.maxProjectiles < full.maxProjectiles);
+  assert.equal(soft.combatFps, 30);
+  assert.equal(full.combatFps, 60);
+  assert.equal(soft.skipTrails, true);
+});
+
+test("early XP levels stay snappy and combat still exports polish helpers", () => {
+  assert.ok(s.xpToNextLevel(2) <= 10);
+  assert.ok(s.xpToNextLevel(12) > s.xpToNextLevel(5));
+  assert.equal(typeof c.vacuumGems, "function");
+  assert.equal(typeof c.survivorsPerfBudget, "function");
+});

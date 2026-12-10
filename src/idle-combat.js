@@ -1480,7 +1480,9 @@ module.exports = {
   tickWeapons: survivors.tickWeapons,
   magnetRadius: survivors.magnetRadius,
   attractGems: survivors.attractGems,
+  vacuumGems: survivors.vacuumGems,
   mergeOverflowGems: survivors.mergeOverflowGems,
+  survivorsPerfBudget: survivors.survivorsPerfBudget,
   MAX_PROJECTILES: survivors.MAX_PROJECTILES,
   MAX_XP_GEMS: survivors.MAX_XP_GEMS,
 };

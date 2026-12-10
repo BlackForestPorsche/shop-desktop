@@ -338,7 +338,10 @@ function luckFactor(build) {
 
 function xpToNextLevel(level) {
   const lv = Math.max(1, level | 0);
-  return Math.round(4 + lv * 2.4 + Math.pow(lv, 1.35));
+  // Early levels stay snappy; mid/late stretch so snowballs still face tension.
+  if (lv <= 3) return 4 + lv * 2;
+  if (lv <= 8) return Math.round(6 + lv * 2.6 + Math.pow(lv, 1.2));
+  return Math.round(8 + lv * 2.8 + Math.pow(lv, 1.42));
 }
 
 function xpForEnemy(typeId, types) {
@@ -373,7 +376,7 @@ function rollLevelOffers(build, rng = Math.random, count = 3) {
       from: evo.weapon,
       title: into.title,
       blurb: `Evolve ${WEAPONS[evo.weapon].title}`,
-      weight: 40 * luckFactor(build),
+      weight: 55 * luckFactor(build),
     });
   }
 
@@ -756,10 +759,23 @@ function attractGems(gems, player, radius, dt) {
     const dy = player.y - 8 - g.y;
     const d = Math.hypot(dx, dy);
     if (d < r && d > 1) {
-      const pull = Math.min(420, 140 + (r - d) * 4) * dt;
+      const pull = Math.min(520, 160 + (r - d) * 5) * dt;
       g.x += (dx / d) * pull;
       g.y += (dy / d) * pull;
+    } else if (d <= 22) {
+      // Snap into the hull once close — feels like a real survivors magnet.
+      g.x = player.x;
+      g.y = player.y - 8;
     }
+  }
+}
+
+/** Vacuum every gem to the player (level-up / magnet overload juice). */
+function vacuumGems(gems, player) {
+  if (!player || !gems) return;
+  for (const g of gems) {
+    g.x = player.x + (Math.random() - 0.5) * 8;
+    g.y = player.y - 8 + (Math.random() - 0.5) * 6;
   }
 }
 
@@ -771,6 +787,22 @@ function mergeOverflowGems(gems, cap = MAX_XP_GEMS) {
   const last = gems[cap - 1] || gems[0];
   keep.push({ x: last.x, y: last.y, value: value + (last.value || 1), life: 20, kind: "xp" });
   return keep;
+}
+
+/**
+ * Soft mem pressure budget for A8 / Soft. Shell can pass pressure 0–1.
+ * Cuts alive / projectile / gem / FX caps before dropping input.
+ */
+function survivorsPerfBudget(pressure = 0) {
+  const p = Math.max(0, Math.min(1, Number(pressure) || 0));
+  return {
+    maxAlive: Math.max(18, Math.round(MAX_ALIVE_SURVIVORS * (1 - p * 0.45))),
+    maxProjectiles: Math.max(36, Math.round(MAX_PROJECTILES * (1 - p * 0.5))),
+    maxGems: Math.max(28, Math.round(MAX_XP_GEMS * (1 - p * 0.4))),
+    maxOrbit: Math.max(2, Math.round(6 * (1 - p * 0.6))),
+    skipTrails: p >= 0.55,
+    combatFps: p >= 0.35 ? 30 : 60,
+  };
 }
 
 module.exports = {
@@ -807,5 +839,7 @@ module.exports = {
   planSurvivorsWave,
   bossForSurvivorsWave,
   attractGems,
+  vacuumGems,
   mergeOverflowGems,
+  survivorsPerfBudget,
 };
