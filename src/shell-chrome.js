@@ -732,12 +732,14 @@ function mountShellChrome(options = {}) {
     grape: "∴",
     chain: "⛓",
     harpoon: "⇉",
+    mortar: "☄",
     broadside: "✹",
     ghostblade: "✧",
     magazine: "◈",
     crows: "⁂",
     anchor: "⚓",
     lance: "⇒",
+    bombard: "✦",
   });
 
   /** "ambient" = screensaver. "play" = optional pirate combat. */
@@ -2032,10 +2034,12 @@ function mountShellChrome(options = {}) {
           from: p.id,
           to: 0,
           hit: false,
-          style: p.style,
+          style: intent.style || p.style,
           side: "player",
           damage: intent.damage,
           weapon: intent.weapon,
+          splash: intent.splash || 0,
+          arcBoost: intent.arcBoost || 1,
         });
         shotCue = true;
       }
@@ -2195,7 +2199,8 @@ function mountShellChrome(options = {}) {
       }
       ball.t += dt;
       const u = Math.min(1, ball.t / ball.dur);
-      const arc = Math.sin(u * Math.PI) * (40 + Math.abs(ball.x1 - ball.x0) * 0.12);
+      const loft = (ball.arcBoost || 1) * (40 + Math.abs(ball.x1 - ball.x0) * 0.12);
+      const arc = Math.sin(u * Math.PI) * loft;
       ball.x = ball.x0 + (ball.x1 - ball.x0) * u;
       ball.y = ball.y0 + (ball.y1 - ball.y0) * u - arc;
       if (skipTrails) {
@@ -2295,6 +2300,22 @@ function mountShellChrome(options = {}) {
       if (ball.pierce) {
         // Continuous pierce is resolved in stepBalls; landing is splash only.
         missSplash(ball);
+        return;
+      }
+      // Mortar / bombard: always burst — splash radius is the hitbox.
+      if (ball.splash > 0) {
+        let hitAny = false;
+        for (const e of liveEnemies()) {
+          if (Math.hypot(e.x - point.x, e.y - point.y) <= ball.splash) {
+            damageShip(e, ball.damage, "player");
+            hitAny = true;
+          }
+        }
+        missSplash(ball);
+        if (hitAny && !perfBudget.skipTrails) {
+          fxlib.sparks(fx, point.x, point.y, 12, Math.random, "#ff9a4a");
+          fxlib.ring(fx, point.x, point.y, "#ff9a4a");
+        }
         return;
       }
       const target = liveEnemies().find((e) => combat.ballHitsShip(point, e, 8));
@@ -2929,7 +2950,11 @@ function mountShellChrome(options = {}) {
     if (!softFx && fx.shake > 0.2) {
       ctx.translate((Math.random() - 0.5) * fx.shake, (Math.random() - 0.5) * fx.shake);
     }
-    art.drawWater(ctx, w, h, t, { dense: mode === "play" && !softFx });
+    art.drawWater(ctx, w, h, t, {
+      dense: mode === "play" && !softFx,
+      // Soft/Hard: keep water cheap — skip horizon scenery under pressure.
+      scenery: !softFx,
+    });
 
     for (const hz of hazards) {
       if (hz.kind !== "megalodon") art.drawHazard(ctx, hz, t);
@@ -2958,7 +2983,10 @@ function mountShellChrome(options = {}) {
     }
 
     for (const ball of balls) {
-      if (!softFx && ball.side === "enemy") art.drawLandingMarker(ctx, ball, t);
+      if (softFx) continue;
+      if (ball.side === "enemy" || (ball.side === "player" && ball.splash > 0)) {
+        art.drawLandingMarker(ctx, ball, t);
+      }
     }
     for (const ball of balls) art.drawBall(ctx, ball);
     if (!softFx) {

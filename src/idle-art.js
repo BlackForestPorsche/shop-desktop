@@ -27,7 +27,14 @@ function hullTier(ship) {
   ) {
     return "heavy";
   }
-  if (ship.type === "sloop" || ship.type === "raider" || ship.type === "serpent") return "light";
+  if (
+    ship.type === "sloop" ||
+    ship.type === "raider" ||
+    ship.type === "serpent" ||
+    ship.type === "ray"
+  ) {
+    return "light";
+  }
   return "full";
 }
 
@@ -104,6 +111,40 @@ function drawMonsterSprite(c, ship) {
       c.arc(-4 + i * 5, 8 - i * 7, 2.2, 0, Math.PI * 2);
       c.fill();
     }
+  } else if (kind === "ray") {
+    // Manta ray — wide wing silhouette, easy to tell from ships.
+    c.fillStyle = "#1a3048";
+    c.beginPath();
+    c.moveTo(-8, 4);
+    c.quadraticCurveTo(-42, -6, -48, 10);
+    c.quadraticCurveTo(-20, 18, 0, 12);
+    c.quadraticCurveTo(20, 18, 48, 10);
+    c.quadraticCurveTo(42, -6, 8, 4);
+    c.quadraticCurveTo(18, -8, 0, -10);
+    c.quadraticCurveTo(-18, -8, -8, 4);
+    c.closePath();
+    c.fill();
+    c.fillStyle = "#2a4860";
+    c.beginPath();
+    c.ellipse(0, 2, 14, 6, 0, 0, Math.PI * 2);
+    c.fill();
+    c.strokeStyle = "#7eb6ff";
+    c.lineWidth = 1.5;
+    c.beginPath();
+    c.moveTo(0, -8);
+    c.quadraticCurveTo(6, 2, 0, 12);
+    c.stroke();
+    c.fillStyle = "#9fd0ff";
+    c.beginPath();
+    c.arc(-6, -2, 1.8, 0, Math.PI * 2);
+    c.arc(6, -2, 1.8, 0, Math.PI * 2);
+    c.fill();
+    c.strokeStyle = "#4a6880";
+    c.lineWidth = 2;
+    c.beginPath();
+    c.moveTo(0, 12);
+    c.quadraticCurveTo(8, 22, 4, 30);
+    c.stroke();
   } else {
     // Leviathan / default boss monster
     c.fillStyle = "#0c2430";
@@ -205,6 +246,11 @@ function drawPixelShip(c, ship) {
     c.fillStyle = "#5c3b24";
     c.fillRect(m.x - 1, -8, 5, 3);
   }
+  // Deck rail + cabin window — reads clearer at idle distances.
+  c.fillStyle = "#d8c4a0";
+  c.fillRect(hullX + 10, -9, hullW - 28, 1.5);
+  c.fillStyle = "#7ec8ff";
+  c.fillRect(hullX + 5, -15, 5, 3);
   if (ship && ship.boss) drawBossCrown(c);
 }
 
@@ -254,6 +300,15 @@ function drawSilhouetteShip(c, ship) {
     c.closePath();
     c.fill();
   });
+  // Brand accent rail so silhouette fleets don't melt into dark water.
+  c.strokeStyle = BRAND_BLUE;
+  c.globalAlpha = 0.85;
+  c.lineWidth = 1.4;
+  c.beginPath();
+  c.moveTo(-bow + 10, -10);
+  c.lineTo(bow - 18, -7);
+  c.stroke();
+  c.globalAlpha = 1;
   if (ship && ship.boss) drawBossCrown(c);
 }
 
@@ -338,6 +393,13 @@ function drawInkShip(c, ship) {
   c.beginPath();
   c.arc(-bow + 16, -16, 3.2, 0, Math.PI * 2);
   c.fill();
+  // Wash highlight along the sheer for ink readability.
+  c.strokeStyle = "rgba(255, 244, 220, 0.35)";
+  c.lineWidth = 1.1;
+  c.beginPath();
+  c.moveTo(-bow + 8, -8);
+  c.quadraticCurveTo(0, -12, bow - 12, -6);
+  c.stroke();
   if (ship && ship.boss) drawBossCrown(c);
 }
 
@@ -411,6 +473,17 @@ function drawNeonShip(c, ship) {
     c.stroke();
   });
   c.shadowBlur = 0;
+  // Soft pulse on hot neon hulls so the lottery style stays distinct in fleets.
+  if (hot) {
+    const pulse = 0.35 + 0.35 * (0.5 + 0.5 * Math.sin((ship.bob || 0) * 3));
+    c.globalAlpha = pulse;
+    c.strokeStyle = glow;
+    c.lineWidth = 3.2;
+    c.beginPath();
+    c.ellipse(0, 2, bow * 0.55, 10, 0, 0, Math.PI * 2);
+    c.stroke();
+    c.globalAlpha = 1;
+  }
   if (ship && ship.boss) drawBossCrown(c);
 }
 
@@ -587,16 +660,24 @@ function drawShipFull(c, ship, opts) {
   if (ship.role === "player" && !sinking) {
     const fx = headed ? -Math.sin(ship.heading) : ship.facing || 1;
     const fy = headed ? -Math.cos(ship.heading) : 0;
+    const pulse = 0.72 + 0.28 * (0.5 + 0.5 * Math.sin((opts.t || 0) * 0.004));
     c.save();
-    c.globalAlpha = 0.85;
+    c.globalAlpha = 0.35 * pulse;
+    c.fillStyle = BRAND_BLUE;
+    c.beginPath();
+    c.ellipse(ship.x, ship.y + 14, 66 * s, 16 * s, 0, 0, Math.PI * 2);
+    c.fill();
+    c.restore();
+    c.save();
+    c.globalAlpha = 0.9 * pulse;
     c.strokeStyle = BRAND_BLUE;
     c.shadowColor = BRAND_BLUE;
-    c.shadowBlur = 12;
-    c.lineWidth = 2.4;
+    c.shadowBlur = 14;
+    c.lineWidth = 2.6;
     c.translate(ship.x, ship.y + 14);
     if (headed) c.rotate(hullRot);
     c.beginPath();
-    c.ellipse(0, 0, 58 * s, 12 * s, 0, 0, Math.PI * 2);
+    c.ellipse(0, 0, 60 * s, 13 * s, 0, 0, Math.PI * 2);
     c.stroke();
     c.restore();
     c.save();
@@ -690,6 +771,7 @@ function ballColor(ball) {
   if (ball.weapon === "grape" || ball.weapon === "crows") return "#f0d7a0";
   if (ball.weapon === "chain" || ball.weapon === "anchor") return "#c9d4e0";
   if (ball.weapon === "broadside") return "#9fd0ff";
+  if (ball.weapon === "mortar" || ball.weapon === "bombard") return "#ff9a4a";
   if (ball.side === "player") return "#ffffff";
   if (ball.side === "enemy") return "#ff8a3d";
   return (
@@ -729,7 +811,20 @@ function drawBall(c, ball) {
     c.stroke();
     c.globalAlpha = 1;
   }
-  const r = ball.side === "enemy" ? 5.4 : grape ? 2.8 : chain ? 3.6 : ball.side ? 4.6 : ball.style === "pixel" ? 3.5 : 3;
+  const mortar = ball.weapon === "mortar" || ball.weapon === "bombard" || ball.splash > 0;
+  const r = ball.side === "enemy"
+    ? 5.4
+    : grape
+      ? 2.8
+      : chain
+        ? 3.6
+        : mortar
+          ? 5.2
+          : ball.side
+            ? 4.6
+            : ball.style === "pixel"
+              ? 3.5
+              : 3;
   c.fillStyle = ball.style === "ink" && !ball.side ? "#111" : glow;
   c.beginPath();
   c.arc(ball.x, ball.y, r, 0, Math.PI * 2);
@@ -756,20 +851,23 @@ function drawBall(c, ball) {
 
 function drawLandingMarker(c, ball, t) {
   const u = Math.min(1, ball.t / ball.dur);
+  const mortar = ball.splash > 0 || ball.weapon === "mortar" || ball.weapon === "bombard";
   c.save();
-  c.translate(ball.x1, ball.y1 + 14);
+  c.translate(ball.x1, ball.y1 + (mortar ? 8 : 14));
   c.globalAlpha = 0.45 + u * 0.5;
-  c.strokeStyle = "#ff6a3a";
-  c.lineWidth = 2.4;
+  c.strokeStyle = mortar ? "#ff9a4a" : "#ff6a3a";
+  c.lineWidth = mortar ? 2 : 2.4;
   c.setLineDash([4, 3]);
+  const rx = mortar ? Math.max(22, (ball.splash || 50) * 0.55) : 14 + (1 - u) * 26;
+  const ry = mortar ? Math.max(10, (ball.splash || 50) * 0.22) : 6 + (1 - u) * 10;
   c.beginPath();
-  c.ellipse(0, 0, 14 + (1 - u) * 26, 6 + (1 - u) * 10, 0, 0, Math.PI * 2);
+  c.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
   c.stroke();
   c.setLineDash([]);
   c.globalAlpha = 0.35 + 0.15 * Math.sin(t * 0.02);
-  c.fillStyle = "#ff5a4a";
+  c.fillStyle = mortar ? "rgba(255,154,74,0.35)" : "#ff5a4a";
   c.beginPath();
-  c.ellipse(0, 0, 14, 6, 0, 0, Math.PI * 2);
+  c.ellipse(0, 0, mortar ? rx * 0.55 : 14, mortar ? ry * 0.55 : 6, 0, 0, Math.PI * 2);
   c.fill();
   c.globalAlpha = 0.9;
   c.lineWidth = 2;
@@ -1096,6 +1194,121 @@ function drawHoverTag(c, ship, text) {
   c.restore();
 }
 
+/**
+ * Cheap atmosphere behind the fleet: horizon islands, lighthouse blink,
+ * distant sails, soft stars, and a couple of seabirds. Pure draw math —
+ * no entities, no allocations beyond locals. Used by ambient and combat.
+ */
+function drawIdleScenery(c, w, h, t, opts = {}) {
+  const dense = !!opts.dense;
+  const scenery = opts.scenery !== false;
+  if (!scenery || w < 80 || h < 80) return;
+  c.save();
+
+  // Soft night sky veil (ambient stays mostly transparent over the shop).
+  if (!dense) {
+    const sky = c.createLinearGradient(0, 0, 0, h * 0.42);
+    sky.addColorStop(0, "rgba(4, 12, 28, 0.22)");
+    sky.addColorStop(0.55, "rgba(6, 22, 40, 0.08)");
+    sky.addColorStop(1, "rgba(6, 22, 40, 0)");
+    c.fillStyle = sky;
+    c.fillRect(0, 0, w, h * 0.42);
+  }
+
+  // Stars / harbor lights — few, deterministic from time.
+  const starN = dense ? 18 : 10;
+  c.fillStyle = dense ? "#e8f4ff" : "#cfe0ff";
+  for (let i = 0; i < starN; i++) {
+    const sx = ((i * 137.5 + Math.sin(t * 0.00015 + i) * 8) % w + w) % w;
+    const sy = h * (0.04 + ((i * 0.07) % 0.28));
+    const twinkle = 0.25 + 0.55 * (0.5 + 0.5 * Math.sin(t * 0.0022 + i * 1.7));
+    c.globalAlpha = (dense ? 0.35 : 0.18) * twinkle;
+    const sz = i % 5 === 0 ? 2.2 : 1.2;
+    c.fillRect(sx, sy, sz, sz);
+  }
+
+  // Horizon mist band.
+  const mistY = h * (dense ? 0.22 : 0.18);
+  const mist = c.createLinearGradient(0, mistY - 18, 0, mistY + 40);
+  mist.addColorStop(0, "rgba(160, 200, 220, 0)");
+  mist.addColorStop(0.45, dense ? "rgba(180, 214, 230, 0.14)" : "rgba(180, 214, 230, 0.07)");
+  mist.addColorStop(1, "rgba(160, 200, 220, 0)");
+  c.globalAlpha = 1;
+  c.fillStyle = mist;
+  c.fillRect(0, mistY - 18, w, 58);
+
+  // Distant island silhouettes (3 lumps, slow drift).
+  c.fillStyle = dense ? "rgba(6, 18, 30, 0.72)" : "rgba(8, 16, 28, 0.38)";
+  for (let i = 0; i < 3; i++) {
+    const base = ((w * (0.12 + i * 0.32) + Math.sin(t * 0.00008 + i) * 18) % w + w) % w;
+    const iy = mistY + 6 + (i % 2) * 4;
+    c.beginPath();
+    c.moveTo(base - 70, iy + 18);
+    c.quadraticCurveTo(base - 40, iy - 10 - i * 4, base - 10, iy + 4);
+    c.quadraticCurveTo(base + 20, iy - 22 - i * 3, base + 55, iy + 8);
+    c.quadraticCurveTo(base + 80, iy + 16, base + 90, iy + 18);
+    c.closePath();
+    c.fill();
+  }
+
+  // Lighthouse on the leftish island — blink for life without sound.
+  const lx = ((w * 0.22 + Math.sin(t * 0.00008) * 18) % w + w) % w;
+  const ly = mistY - 8;
+  c.fillStyle = dense ? "#1a2430" : "rgba(18, 26, 36, 0.7)";
+  c.fillRect(lx - 3, ly - 22, 6, 28);
+  c.fillRect(lx - 7, ly - 26, 14, 6);
+  const blink = 0.35 + 0.65 * Math.max(0, Math.sin(t * 0.0035));
+  c.globalAlpha = blink;
+  c.fillStyle = "#f5e6a8";
+  c.beginPath();
+  c.arc(lx, ly - 28, 3.2, 0, Math.PI * 2);
+  c.fill();
+  c.globalAlpha = blink * 0.35;
+  const beam = c.createRadialGradient(lx, ly - 28, 2, lx, ly - 28, 54);
+  beam.addColorStop(0, "rgba(255, 230, 160, 0.55)");
+  beam.addColorStop(1, "rgba(255, 230, 160, 0)");
+  c.fillStyle = beam;
+  c.beginPath();
+  c.arc(lx, ly - 28, 54, 0, Math.PI * 2);
+  c.fill();
+  c.globalAlpha = 1;
+
+  // Ghost sails on the horizon (not interactive — atmosphere only).
+  c.strokeStyle = dense ? "rgba(200, 220, 235, 0.35)" : "rgba(180, 200, 220, 0.2)";
+  c.fillStyle = dense ? "rgba(200, 220, 235, 0.18)" : "rgba(180, 200, 220, 0.1)";
+  c.lineWidth = 1.2;
+  for (let i = 0; i < 4; i++) {
+    const gx = ((w * (0.18 + i * 0.2) + t * (0.008 + i * 0.002) * (i % 2 ? 1 : -1)) % w + w) % w;
+    const gy = mistY + 10 + (i % 3) * 3;
+    c.beginPath();
+    c.moveTo(gx, gy + 8);
+    c.lineTo(gx, gy - 16);
+    c.stroke();
+    c.beginPath();
+    c.moveTo(gx, gy - 14);
+    c.lineTo(gx + 10, gy - 6);
+    c.lineTo(gx, gy + 2);
+    c.closePath();
+    c.fill();
+  }
+
+  // Seabirds — two arcs, cheap.
+  c.strokeStyle = dense ? "rgba(230, 240, 250, 0.55)" : "rgba(210, 224, 240, 0.35)";
+  c.lineWidth = 1.4;
+  c.lineCap = "round";
+  for (let i = 0; i < 3; i++) {
+    const bx = ((w * (0.25 + i * 0.22) + t * 0.035 * (i % 2 ? -1 : 1)) % w + w) % w;
+    const by = h * (0.1 + (i % 3) * 0.05) + Math.sin(t * 0.002 + i) * 6;
+    c.beginPath();
+    c.moveTo(bx - 5, by);
+    c.quadraticCurveTo(bx - 1, by - 4, bx, by);
+    c.quadraticCurveTo(bx + 1, by - 4, bx + 5, by);
+    c.stroke();
+  }
+
+  c.restore();
+}
+
 function drawWater(c, w, h, t, opts = {}) {
   const dense = !!opts.dense;
   c.save();
@@ -1119,30 +1332,32 @@ function drawWater(c, w, h, t, opts = {}) {
     c.fillStyle = sheen;
     c.fillRect(0, 0, w, h);
   }
+  // Horizon / lighthouse / birds sit under the swell so ships sail in front.
+  drawIdleScenery(c, w, h, t, opts);
   c.fillStyle = dense ? "#d5f4ff" : "#b7d7ff";
-  const blobs = dense ? 7 : 3;
+  const blobs = dense ? 7 : 5;
   for (let i = 0; i < blobs; i++) {
     const drift = t * (dense ? 0.012 : 0.00035);
     const cx = ((w * (0.08 + i * 0.14) + Math.sin(drift + i) * (dense ? 70 : 40)) % w + w) % w;
     const cy = h * (0.16 + (i % 4) * 0.18) + Math.cos(drift * 0.8 + i) * (dense ? 18 : 14);
-    c.globalAlpha = dense ? 0.05 + (i % 3) * 0.02 : 0.035;
+    c.globalAlpha = dense ? 0.05 + (i % 3) * 0.02 : 0.04;
     c.beginPath();
     c.ellipse(cx, cy, dense ? 110 : 78, dense ? 16 : 14, 0.12 + i * 0.04, 0, Math.PI * 2);
     c.fill();
   }
-  const rows = dense ? 16 : 8;
+  const rows = dense ? 16 : 10;
   c.strokeStyle = dense ? "#c5ecff" : "#9ec9ff";
   c.lineWidth = dense ? 1.35 : 1;
   for (let i = 0; i < rows; i++) {
     const y = (h / (rows + 1)) * (i + 1);
     const crest = dense && i % 3 === 0;
-    c.globalAlpha = dense ? (crest ? 0.28 : 0.12) + (i / rows) * 0.08 : 0.05 + (i / rows) * 0.07;
+    c.globalAlpha = dense ? (crest ? 0.28 : 0.12) + (i / rows) * 0.08 : 0.06 + (i / rows) * 0.07;
     c.lineWidth = crest ? 1.8 : dense ? 1.15 : 1;
     c.beginPath();
     const step = dense ? 22 : 28;
     for (let x = 0; x <= w; x += step) {
-      const swell = Math.sin(x * 0.012 + t * 0.0011 + i * 0.65) * (dense ? 5.5 : 2.2);
-      const chop = Math.sin(x * 0.041 - t * 0.0018 + i) * (dense ? 1.6 : 0);
+      const swell = Math.sin(x * 0.012 + t * 0.0011 + i * 0.65) * (dense ? 5.5 : 2.8);
+      const chop = Math.sin(x * 0.041 - t * 0.0018 + i) * (dense ? 1.6 : 0.4);
       const yy = y + swell + chop + (i % 3);
       if (x === 0) c.moveTo(x, yy);
       else c.lineTo(x, yy);
@@ -1151,11 +1366,11 @@ function drawWater(c, w, h, t, opts = {}) {
   }
   // Soft sparkle foam — ambient and combat share the same water path.
   c.fillStyle = dense ? "#f4fbff" : "#d5e8ff";
-  const foam = dense ? 28 : 10;
+  const foam = dense ? 28 : 14;
   for (let i = 0; i < foam; i++) {
     const fx = ((i * 97 + t * 0.02) % w + w) % w;
     const fy = ((i * 53 + Math.sin(t * 0.001 + i) * 24) % h + h) % h;
-    c.globalAlpha = dense ? 0.12 + (i % 5) * 0.03 : 0.045 + (i % 4) * 0.015;
+    c.globalAlpha = dense ? 0.12 + (i % 5) * 0.03 : 0.055 + (i % 4) * 0.015;
     c.fillRect(fx, fy, i % 4 === 0 ? 7 : 3, 1.4);
   }
   c.restore();
@@ -1438,6 +1653,7 @@ module.exports = {
   drawReticle,
   drawHoverTag,
   drawWater,
+  drawIdleScenery,
   drawHazard,
   drawEvent,
   drawBossPlate,

@@ -96,3 +96,45 @@ test("early XP levels stay snappy and combat still exports polish helpers", () =
   assert.equal(typeof c.vacuumGems, "function");
   assert.equal(typeof c.survivorsPerfBudget, "function");
 });
+
+test("deck mortar lobs splash shells and evolves into bombard with might", () => {
+  assert.equal(s.WEAPONS.mortar.kind, "lob");
+  assert.ok(s.WEAPONS.mortar.splash > 40);
+  assert.equal(s.WEAPONS.bombard.kind, "lob");
+  assert.ok(s.EVOLUTIONS.some((e) => e.weapon === "mortar" && e.into === "bombard"));
+
+  let build = s.emptyBuild();
+  build = s.applyLevelPick(build, { kind: "weapon", id: "mortar", title: "Mortar", blurb: "x" }).build;
+  build = s.applyLevelPick(build, { kind: "passive", id: "might", title: "Might", blurb: "x" }).build;
+  const evo = s.applyLevelPick(build, {
+    kind: "evolve",
+    id: "bombard",
+    from: "mortar",
+    title: "Bombard",
+    blurb: "x",
+  });
+  assert.ok(evo.build.weapons.some((w) => w.id === "bombard"));
+  assert.ok(!evo.build.weapons.some((w) => w.id === "mortar"));
+
+  const withMortar = s.emptyBuild();
+  withMortar.weapons = [{ id: "mortar", level: 1 }];
+  withMortar.cds = { mortar: 0 };
+  const player = { x: 100, y: 100, heading: 0, bob: 0 };
+  const enemies = [{ id: 1, x: 260, y: 120, sinking: 0 }];
+  const intents = s.tickWeapons(withMortar, player, enemies, 0.05, () => 0.2);
+  const lob = intents.find((i) => i.weapon === "mortar");
+  assert.ok(lob);
+  assert.equal(lob.type, "ball");
+  assert.ok(lob.splash > 40);
+  assert.ok(lob.arcBoost >= 2);
+});
+
+test("manta rays mix into mid waves and combat registers the type", () => {
+  assert.ok(c.ENEMY_TYPES.ray.monster);
+  assert.equal(c.ENEMY_TYPES.ray.id, "ray");
+  const seen = new Set();
+  for (let i = 0; i < 80; i++) {
+    for (const id of c.planWave(4)) seen.add(id);
+  }
+  assert.ok(seen.has("ray"));
+});

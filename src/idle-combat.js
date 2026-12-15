@@ -191,6 +191,7 @@ const ENEMY_TYPES = Object.freeze({
   serpent: survivors.SEA_MONSTERS.serpent,
   siren: survivors.SEA_MONSTERS.siren,
   tentacle: survivors.SEA_MONSTERS.tentacle,
+  ray: survivors.SEA_MONSTERS.ray,
   leviathan: survivors.SEA_MONSTERS.leviathan,
 });
 
