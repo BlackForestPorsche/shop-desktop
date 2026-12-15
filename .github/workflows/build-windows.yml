@@ -45,19 +45,48 @@ jobs:
           npx electron-builder --win --publish never 2>&1 | Tee-Object -FilePath electron-builder.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # Git Setup (bootstrap-windows.ps1 wrapped in a console exe). Best effort: a
-      # compile problem must not block the Portable build from publishing.
+      # Git/zip Setup (bootstrap-windows.ps1 wrapped in a console exe). Required for
+      # Downloads + Cap'n Setup-only update — do not continue-on-error.
       - name: Compile git Setup exe
         if: steps.build.outcome == 'success'
-        continue-on-error: true
         shell: pwsh
         run: npm run setup-windows
 
       - name: Compile remove-and-reinstall exe
         if: steps.build.outcome == 'success'
-        continue-on-error: true
         shell: pwsh
         run: npm run setup-windows-remove-reinstall
+
+      # Cap'n Downloads 404'd when latest pointed at a release before these stable
+      # names existed. Fail the job if either is missing; copy packaged to a
+      # stable unversioned name for optional fallbacks.
+      - name: Verify stable release assets
+        if: steps.build.outcome == 'success'
+        shell: pwsh
+        run: |
+          $required = @(
+            "Black.Forest.Tools-Setup.exe",
+            "Black.Forest.Tools-Remove-Reinstall.exe"
+          )
+          foreach ($name in $required) {
+            $p = Join-Path "dist" $name
+            if (-not (Test-Path $p)) { throw "Missing required release asset: $p" }
+            $len = (Get-Item $p).Length
+            if ($len -lt 1000) { throw "Release asset too small ($len bytes): $p" }
+            Write-Host "OK $name ($len bytes)"
+          }
+          $packaged = Get-ChildItem dist -Filter "Black.Forest.Tools-Packaged-Installer-*.exe" -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending | Select-Object -First 1
+          if ($packaged) {
+            Copy-Item $packaged.FullName (Join-Path "dist" "Black.Forest.Tools-Packaged-Installer.exe") -Force
+            Write-Host "Staged stable $($packaged.Name) -> Black.Forest.Tools-Packaged-Installer.exe"
+          }
+          $portable = Get-ChildItem dist -Filter "Black.Forest.Tools-Portable-*.exe" -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending | Select-Object -First 1
+          if ($portable) {
+            Copy-Item $portable.FullName (Join-Path "dist" "Black.Forest.Tools-Portable.exe") -Force
+            Write-Host "Staged stable $($portable.Name) -> Black.Forest.Tools-Portable.exe"
+          }
 
       - name: Report build failure
         if: steps.build.outcome == 'failure'
@@ -95,24 +124,55 @@ jobs:
           path: dist/*.exe
           if-no-files-found: error
 
-      - name: Publish GitHub Release
+      # Draft first so /releases/latest never points at a tag missing Setup or
+      # Remove-Reinstall mid-upload (Cap'n 404 window).
+      - name: Publish GitHub Release (draft)
         if: steps.build.outcome == 'success'
+        id: release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: windows-${{ github.run_number }}
           name: Black Forest Tools for Windows (${{ github.run_number }})
+          draft: true
+          make_latest: false
           generate_release_notes: false
-          files: dist/*.exe
+          files: |
+            dist/Black.Forest.Tools-Setup.exe
+            dist/Black.Forest.Tools-Remove-Reinstall.exe
+            dist/Black.Forest.Tools-Portable.exe
+            dist/Black.Forest.Tools-Portable-*.exe
+            dist/Black.Forest.Tools-Packaged-Installer.exe
+            dist/Black.Forest.Tools-Packaged-Installer-*.exe
           body: |
             Windows build of **Black Forest Tools** — a desktop window for https://shop.blackforestautomotive.com
 
             ### Download
-            - **Black.Forest.Tools-Setup.exe** — Windows desk install: git checkout, 30-minute auto-update, login start, Tools + Shop Widget shortcuts
+            - **Black.Forest.Tools-Setup.exe** — Windows desk install/update (git when available, zip fallback — no git required), login start, Tools + Shop Widget shortcuts
             - **Black.Forest.Tools-Remove-Reinstall.exe** — uninstall Tools (keep desk login), then run Setup again
-            - **Black Forest Tools-Portable-…exe** — bootstrap only (no auto-update, no autostart)
+            - **Black.Forest.Tools-Portable.exe** / versioned Portable — bootstrap only (no auto-update, no autostart)
+            - **Black.Forest.Tools-Packaged-Installer.exe** / versioned Packaged — NSIS packaged build (secondary)
 
             Shop data stays on the live site. Publishing the site updates this window.
 
             Windows may warn about an unknown publisher (unsigned build). Choose More info → Run anyway.
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify draft assets then publish as latest
+        if: steps.build.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: windows-${{ github.run_number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in Black.Forest.Tools-Setup.exe Black.Forest.Tools-Remove-Reinstall.exe; do
+            if ! gh release view "$TAG" --json assets --jq '.assets[].name' | grep -Fxq "$name"; then
+              echo "Draft $TAG missing required asset: $name" >&2
+              gh release view "$TAG" --json assets --jq '.assets[].name' >&2 || true
+              exit 1
+            fi
+            echo "Draft has $name"
+          done
+          gh release edit "$TAG" --draft=false --latest
+          echo "Published $TAG as latest"

@@ -1,13 +1,20 @@
-# Black Forest Tools — Windows Setup (git checkout + shortcuts + auto-update)
+# Black Forest Tools — Windows Setup (desk folder + shortcuts + auto-update)
 # Compiled by CI to Black.Forest.Tools-Setup.exe for the shop Downloads page.
 # Desk users should not need to browse GitHub Releases.
 #
-# Needs Git + Node on PATH (will try winget if missing). Clones/updates
+# Cap'n contract: running Setup alone must update Tools to latest. Git is
+# helpful when it works; it is NOT required. When git is missing or fetch
+# fails, Setup downloads the main branch zip from GitHub and installs that.
+#
+# Needs Node/npm on PATH (will try winget if missing). Optionally installs
+# Git via winget for the 30-minute background pull. Syncs
 # %USERPROFILE%\shop-desktop, npm install, install-windows.ps1 (Tools +
-# shortcuts + 30-minute git update task + login autostart), then launches Tools.
+# shortcuts + update task + login autostart), then launches Tools.
+# KEEP THIS FILE ASCII-ONLY (Windows PowerShell 5.1 misreads UTF-8 without BOM).
 
 $ErrorActionPreference = "Stop"
 $RepoUrl = "https://github.com/BlackForestPorsche/shop-desktop.git"
+$ZipUrl = "https://github.com/BlackForestPorsche/shop-desktop/archive/refs/heads/main.zip"
 $Target = Join-Path $env:USERPROFILE "shop-desktop"
 $Branch = "main"
 
@@ -25,52 +32,118 @@ function Ensure-Cmd {
   param(
     [Parameter(Mandatory = $true)][string]$Name,
     [Parameter(Mandatory = $true)][string]$WingetId,
-    [Parameter(Mandatory = $true)][string]$HintUrl
+    [Parameter(Mandatory = $true)][string]$HintUrl,
+    [switch]$Optional
   )
-  if (Get-Command $Name -ErrorAction SilentlyContinue) { return }
+  if (Get-Command $Name -ErrorAction SilentlyContinue) { return $true }
   if (Get-Command winget -ErrorAction SilentlyContinue) {
     Write-Step "Installing $Name via winget ($WingetId)..."
-    winget install --id $WingetId -e --accept-source-agreements --accept-package-agreements
+    try {
+      winget install --id $WingetId -e --accept-source-agreements --accept-package-agreements
+    } catch {
+      Write-Host "winget install for $Name failed: $($_.Exception.Message)"
+    }
     Refresh-Path
   }
-  if (-not (Get-Command $Name -ErrorAction SilentlyContinue)) {
-    throw "Need $Name on PATH. Install from $HintUrl then run Setup again."
+  if (Get-Command $Name -ErrorAction SilentlyContinue) { return $true }
+  if ($Optional) {
+    Write-Host "Optional tool missing: $Name (continuing without it). Hint: $HintUrl"
+    return $false
   }
+  throw "Need $Name on PATH. Install from $HintUrl then run Setup again."
 }
 
-Write-Host "Black Forest Tools Setup"
-Write-Host "Installs Tools under $Target, turns on git auto-update,"
-Write-Host "and starts Tools at login."
-
-Ensure-Cmd -Name "git" -WingetId "Git.Git" -HintUrl "https://git-scm.com"
-Ensure-Cmd -Name "npm" -WingetId "OpenJS.NodeJS.LTS" -HintUrl "https://nodejs.org"
-
-# Same overrides as the in-app check: a saved GitHub token or an elevated
-# checkout must not block a public fetch of shop-desktop.
-$env:GIT_TERMINAL_PROMPT = "0"
-$env:GCM_INTERACTIVE = "never"
 function Invoke-SetupGit {
   param([Parameter(Mandatory = $true)][string[]]$GitArgs)
   & git -c "safe.directory=*" -c "credential.helper=" -c "http.https://github.com/.extraheader=" @GitArgs
   return $LASTEXITCODE
 }
 
-if (-not (Test-Path (Join-Path $Target ".git"))) {
-  if (Test-Path $Target) {
-    throw "$Target exists but is not a git checkout. Move it aside and re-run Setup."
+function Sync-FromZipball {
+  Write-Step "Downloading latest Tools zip (no git required)..."
+  $zipPath = Join-Path $env:TEMP ("BlackForestTools-main-" + [Guid]::NewGuid().ToString("n") + ".zip")
+  $extractRoot = Join-Path $env:TEMP ("BlackForestTools-extract-" + [Guid]::NewGuid().ToString("n"))
+  try {
+    Invoke-WebRequest -Uri $ZipUrl -OutFile $zipPath -UseBasicParsing
+    if (-not (Test-Path $zipPath) -or (Get-Item $zipPath).Length -lt 10000) {
+      throw "Zip download looks empty from $ZipUrl"
+    }
+    New-Item -ItemType Directory -Force -Path $extractRoot | Out-Null
+    Expand-Archive -LiteralPath $zipPath -DestinationPath $extractRoot -Force
+    $inner = Get-ChildItem -LiteralPath $extractRoot -Directory | Select-Object -First 1
+    if (-not $inner) { throw "Zip had no folder inside" }
+
+    if (Test-Path -LiteralPath $Target) {
+      Write-Host "Replacing existing install at $Target"
+      Remove-Item -LiteralPath $Target -Recurse -Force -ErrorAction SilentlyContinue
+      if (Test-Path -LiteralPath $Target) {
+        $bak = "$Target.bak-$(Get-Date -Format 'yyyyMMddHHmmss')"
+        Write-Host "Some files locked; moving aside to $bak"
+        Move-Item -LiteralPath $Target -Destination $bak -Force
+      }
+    }
+    New-Item -ItemType Directory -Force -Path $Target | Out-Null
+    Copy-Item -Path (Join-Path $inner.FullName "*") -Destination $Target -Recurse -Force
+    Write-Host "Installed from zip into $Target"
+  } finally {
+    try { if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue } } catch { }
+    try { if (Test-Path -LiteralPath $extractRoot) { Remove-Item -LiteralPath $extractRoot -Recurse -Force -ErrorAction SilentlyContinue } } catch { }
   }
-  Write-Step "Cloning shop-desktop..."
-  $cloneExit = Invoke-SetupGit -GitArgs @("clone", "--branch", $Branch, "--single-branch", $RepoUrl, $Target)
-  if ($cloneExit -ne 0) { throw "git clone failed" }
-} else {
-  Write-Step "Updating existing checkout..."
+}
+
+function Try-GitUpdate {
+  if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return $false }
+  $gitDir = Join-Path $Target ".git"
+  if (-not (Test-Path -LiteralPath $gitDir)) { return $false }
+
+  Write-Step "Updating existing git checkout..."
+  $env:GIT_TERMINAL_PROMPT = "0"
+  $env:GCM_INTERACTIVE = "never"
   $fetchExit = Invoke-SetupGit -GitArgs @("-C", $Target, "fetch", "--quiet", "origin", $Branch)
-  if ($fetchExit -ne 0) { throw "git fetch failed" }
+  if ($fetchExit -ne 0) {
+    Write-Host "git fetch failed; will use zip instead."
+    return $false
+  }
   Invoke-SetupGit -GitArgs @("-C", $Target, "checkout", $Branch) | Out-Null
   $mergeExit = Invoke-SetupGit -GitArgs @("-C", $Target, "merge", "--ff-only", "origin/$Branch")
   if ($mergeExit -ne 0) {
-    Write-Host "Could not fast-forward (local changes?). Continuing with current tree."
+    Write-Host "Could not fast-forward (local changes?); will use zip instead."
+    return $false
   }
+  return $true
+}
+
+function Try-GitClone {
+  if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return $false }
+  if (Test-Path -LiteralPath $Target) { return $false }
+  Write-Step "Cloning shop-desktop..."
+  $env:GIT_TERMINAL_PROMPT = "0"
+  $env:GCM_INTERACTIVE = "never"
+  $cloneExit = Invoke-SetupGit -GitArgs @("clone", "--branch", $Branch, "--single-branch", $RepoUrl, $Target)
+  if ($cloneExit -ne 0) {
+    Write-Host "git clone failed; will use zip instead."
+    return $false
+  }
+  return $true
+}
+
+Write-Host "Black Forest Tools Setup"
+Write-Host "Installs or updates Tools under $Target."
+Write-Host "Git is optional — Setup can update from a zip when git is unavailable."
+
+# Node is required (npm install + electron). Git is optional.
+Ensure-Cmd -Name "npm" -WingetId "OpenJS.NodeJS.LTS" -HintUrl "https://nodejs.org" | Out-Null
+Ensure-Cmd -Name "git" -WingetId "Git.Git" -HintUrl "https://git-scm.com" -Optional | Out-Null
+
+$synced = $false
+if (Test-Path (Join-Path $Target ".git")) {
+  $synced = Try-GitUpdate
+} elseif (-not (Test-Path -LiteralPath $Target)) {
+  $synced = Try-GitClone
+}
+
+if (-not $synced) {
+  Sync-FromZipball
 }
 
 Push-Location $Target
@@ -88,7 +161,7 @@ try {
   Write-Host "  Tools:  Start Menu -> Black Forest Automotive -> Black Forest Tools"
   Write-Host "  Widget: Start Menu -> Black Forest Automotive -> Black Forest Shop Widget"
   Write-Host "  Folder: $Target"
-  Write-Host "  Updates: task BlackForestShopDesktopUpdate (every 30 min)"
+  Write-Host "  Updates: run Setup again anytime (no git required), or task BlackForestShopDesktopUpdate when git works"
   Write-Host "  Login:  Startup folder + Run key (BlackForestTools)"
   Write-Host "  Disable login start: scripts\disable-tools-autostart.ps1"
   Write-Host ""
