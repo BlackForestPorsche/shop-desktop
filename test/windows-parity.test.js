@@ -295,6 +295,17 @@ test("Windows install scripts launch via VBS (electron .) and include the widget
   const bootstrap = fs.readFileSync(path.join(root, "scripts", "bootstrap-windows.ps1"), "utf8");
   assert.match(bootstrap, /launch-tools\.vbs/);
   assert.match(bootstrap, /ArgumentList "\."/);
+  // Cap'n: Setup alone must update without git (zipball fallback).
+  assert.match(bootstrap, /archive\/refs\/heads\/main\.zip/);
+  assert.match(bootstrap, /Sync-FromZipball/);
+  assert.match(bootstrap, /Optional/);
+  const installWin = fs.readFileSync(path.join(root, "scripts", "install-windows.ps1"), "utf8");
+  assert.match(installWin, /Git not on PATH/);
+  assert.doesNotMatch(installWin, /throw "Install Git for Windows/);
+  const buildWin = fs.readFileSync(path.join(root, ".github", "workflows", "build-windows.yml"), "utf8");
+  assert.match(buildWin, /Black\.Forest\.Tools-Remove-Reinstall\.exe/);
+  assert.match(buildWin, /draft:\s*true/);
+  assert.match(buildWin, /Verify draft assets then publish as latest/);
   const updatePs1 = fs.readFileSync(path.join(root, "scripts", "update-git-checkout.ps1"), "utf8");
   assert.match(updatePs1, /CreateNoWindow\s*=\s*\$true/);
   assert.match(updatePs1, /cmd\.exe/);

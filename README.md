@@ -152,7 +152,7 @@ npm install
 
 **Setup is the Windows desk.** It is a git checkout of this repo at `%USERPROFILE%\shop-desktop` — the same shape as the Manjaro install — so it behaves like Linux: git auto-update, login autostart, Tools-owned Labels, shared widget session.
 
-Run `scripts\bootstrap-windows.ps1` (or the compiled `Black.Forest.Tools-Setup.exe`, built by `npm run setup-windows`). It needs Git and Node on PATH (it tries `winget` when they are missing), then:
+Run `scripts\bootstrap-windows.ps1` (or the compiled `Black.Forest.Tools-Setup.exe`, built by `npm run setup-windows`). It needs Node on PATH (tries `winget` when missing). Git is optional — when git is missing or fetch fails, Setup downloads the main-branch zip and installs that. Then:
 
 - clones / fast-forwards the checkout and runs `npm install` (this also installs the Labels print server dependencies);
 - creates Start Menu + Desktop shortcuts for **Black Forest Tools** and **Black Forest Shop Widget**. They run `scripts\launch-tools.vbs` / `launch-widget.vbs` (no npm window), which start `electron.exe .` so Windows never opens the bare Electron welcome page; `--widget` selects the widget process through `src/entry.js`;
@@ -184,6 +184,7 @@ What Tools does on Windows, matching Manjaro:
 - **Windows Create RO Labels (1.5.48):** Tools finds Labels on Windows by `labels/server.mjs` / `label-connect/server.mjs` in the command line — not only `node.exe` — so Electron-as-Node Labels on Setup desks (no system Node) can be restarted and replaced when shop Print CORS is stale. Restart uses `taskkill`. Print still targets LabelWriter/DYMO only; **HP9130e stays the OS default**.
 - **Shop look wizard (1.5.49):** **Settings → Apply shop look…** (and `npm run apply-shop-look`) is an explicit one-shot for owned desks: brand wallpaper, HP9130e printer pointers, Tools login autostart, Desk install checklist. Boot logo / Plymouth out of scope; no new always-on services.
 - **Shop look no wallpaper (1.5.50):** Cap’n correction — Apply shop look no longer changes desktop wallpaper or the Roadster slideshow. Printers (HP9130e default, never DYMO), Tools autostart, and Desk policy pointers remain.
+- **Setup-only update (1.5.54):** `Black.Forest.Tools-Setup.exe` updates Tools without git — git when it works, otherwise the main-branch zip. Windows CI drafts the release until Setup + Remove-Reinstall are both on the tag, then publishes as latest (stops Downloads 404 mid-upload). Stable Portable / Packaged names are staged beside versioned builds.
 - **Pirate Survivors depth (1.5.53):** Richer idle/combat sea (horizon islands, lighthouse blink, ghost sails, seabirds, stars) on the shared water path; clearer pixel/silhouette/ink/neon hulls + pulsing flagship ring; Deck mortar → Bombard lob-splash weapon; manta-ray sea monsters in mid waves; mortar landing telegraph. Soft/Hard still skips scenery under mem pressure. Idle overlay (5‑min, click-water dismiss) and Settings → Launch pirate unchanged. Shop WebView and Labels untouched. Classic combat: `archive/pirate-classic/` (tip `4c1c06c`).
 - **Pirate Survivors (1.5.52):** App-store polish on the 1.5.51 survivors loop — sea-monster silhouettes + richer shared water/gem/weapon FX (idle ambient uses the same art), tighter XP/magnet/vacuum, level-up dim + evolve cards, weapon/passive HUD strip, gem/level-up/evolve/aura audio, hit-stop juice, Soft/A8 perf budget (alive/projectile/gem/trail + combat FPS cap). Idle overlay (5‑min, click-water dismiss) unchanged. Shop WebView and Labels untouched. Classic combat: `archive/pirate-classic/` (tip `4c1c06c`).
 - **Look (1.5.36):** the Yard says what each refit does, what it costs, and how far it is fitted; the wreck screen hides the helm readout behind it and scrolls as one page; ships already on the sea hold fire for 2.5 seconds when you take the helm. The Shop Widget has named buttons (Refresh, Tools, Lock), names with capitals, a "Loading…" state, its own words for an empty lot, book, or notes, and an unlock form that fits the window.
@@ -198,7 +199,7 @@ To build the Windows packages yourself (on Windows):
 ```bash
 npm install
 npm run dist:win        # NSIS + Portable, labels/ shipped under resources/
-npm run setup-windows   # dist/Black.Forest.Tools-Setup.exe (git Setup)
+npm run setup-windows   # dist/Black.Forest.Tools-Setup.exe (git or zip Setup)
 ```
 
 Outputs land in `dist/`.

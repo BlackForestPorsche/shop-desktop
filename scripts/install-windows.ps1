@@ -24,8 +24,10 @@ function Ensure-Npm {
 }
 
 function Ensure-Git {
+  # Git powers the 30-minute background pull. Setup can install/update from a
+  # zip without it, so missing git must not block shortcuts or a Setup refresh.
   if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-    throw "Install Git for Windows from https://git-scm.com, then re-run."
+    Write-Host "Git not on PATH — shortcuts still work. Run Setup again to update, or install Git from https://git-scm.com for the 30-minute pull."
   }
 }
 
