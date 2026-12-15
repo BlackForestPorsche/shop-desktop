@@ -85,6 +85,11 @@ if (-not (Test-Path $brandIcon)) {
     try { & node $ensureIcon | Out-Null } catch { }
   }
 }
+# Stamp the brand into electron.exe so the taskbar is not the stock Electron atom.
+$brandScript = Join-Path $Root "scripts\brand-electron-icon.js"
+if ((Test-Path $brandScript) -and (Test-Path $electronExe) -and (Get-Command node -ErrorAction SilentlyContinue)) {
+  try { & node $brandScript | Out-Null } catch { }
+}
 $iconLocation = if (Test-Path $brandIcon) {
   $brandIcon
 } elseif (Test-Path $electronExe) {

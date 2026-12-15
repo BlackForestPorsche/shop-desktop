@@ -67,14 +67,27 @@ function updateFailedDetail(error, platform = process.platform) {
 
 function releaseUpdateDetail(info) {
   const lines = [`This computer has ${info.currentVersion}.`];
-  if (info.gitError) {
+  if (info.runSetup || (info.assetName && /Setup\.exe$/i.test(info.assetName))) {
+    if (info.gitError) {
+      lines.push(
+        "The automatic git update could not run on this computer.",
+        "Choose Update to download Setup and reinstall — no GitHub page to browse.",
+      );
+    } else {
+      lines.push(
+        "Choose Update to download Setup and install the newest Tools on this computer.",
+        "Setup turns on git auto-update afterward (same as the shop Downloads page).",
+      );
+    }
+  } else if (info.gitError) {
     lines.push(
-      "The automatic update could not reach GitHub from this computer, so the download opens in your browser.",
+      "The automatic update could not reach GitHub from this computer.",
+      `Run ${PRODUCT} Setup again from the shop Downloads page.`,
     );
   } else {
     lines.push(
-      "This is the Portable copy, so the download opens in your browser.",
-      `Run ${PRODUCT} Setup once to get updates automatically from then on.`,
+      "This copy needs Setup for automatic updates.",
+      `Run ${PRODUCT} Setup once from the shop Downloads page.`,
     );
   }
   if (info.assetName) lines.push("", `File: ${info.assetName}`);

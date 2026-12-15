@@ -66,6 +66,9 @@ const SHELL_UPDATE_EVERY_MS = 6 * 60 * 60 * 1000;
 const VIEW_IDS = new Set(Api.WIDGET_VIEWS.map((v) => v.id));
 
 app.setName("Black Forest Shop Widget");
+if (process.platform === "win32") {
+  app.setAppUserModelId("com.blackforestautomotive.shop-widget");
+}
 app.commandLine.appendSwitch("ozone-platform-hint", "auto");
 
 // Multiple widget windows / processes are intentional.
@@ -560,6 +563,7 @@ async function checkForShellUpdate({ interactive }) {
     relaunchAfterGitUpdate(gitRoot, {
       runningRoot: APP_ROOT,
       packaged: app.isPackaged,
+      widget: true,
       relaunchApp: (opts) => {
         if (opts && opts.execPath) {
           app.relaunch({ ...opts });
@@ -775,10 +779,6 @@ const fromArgv = viewFromArgv(process.argv);
 if (fromArgv) viewId = fromArgv;
 
 app.whenReady().then(() => {
-  if (process.platform === "win32") {
-    app.setAppUserModelId("com.blackforestautomotive.shop-widget");
-  }
-
   registerIpc();
   buildAndSetMenu();
   createWindow();
