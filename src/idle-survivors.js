@@ -70,6 +70,19 @@ const WEAPONS = Object.freeze({
     range: 480,
     pierce: 3,
   }),
+  mortar: Object.freeze({
+    id: "mortar",
+    title: "Deck mortar",
+    blurb: "Lobs shells that burst in a splash",
+    kind: "lob",
+    weight: 88,
+    baseCd: 1.55,
+    damage: 2,
+    shots: 1,
+    range: 440,
+    splash: 62,
+    arcBoost: 2.1,
+  }),
   harpoon: Object.freeze({
     id: "harpoon",
     title: "Harpoon gun",
@@ -159,6 +172,20 @@ const WEAPONS = Object.freeze({
     speed: 360,
     splash: 54,
   }),
+  bombard: Object.freeze({
+    id: "bombard",
+    title: "Bombard battery",
+    blurb: "Twin lobbed shells, huge splash",
+    kind: "lob",
+    evolved: true,
+    weight: 0,
+    baseCd: 1.2,
+    damage: 3,
+    shots: 2,
+    range: 520,
+    splash: 92,
+    arcBoost: 2.4,
+  }),
 });
 
 const PASSIVES = Object.freeze({
@@ -228,6 +255,7 @@ const EVOLUTIONS = Object.freeze([
   Object.freeze({ weapon: "grape", passive: "luck", into: "crows" }),
   Object.freeze({ weapon: "chain", passive: "magnet", into: "anchor" }),
   Object.freeze({ weapon: "harpoon", passive: "silk", into: "lance" }),
+  Object.freeze({ weapon: "mortar", passive: "might", into: "bombard" }),
 ]);
 
 /** Sea-monster cards mixed into survivor waves (also registered in ENEMY_TYPES by combat). */
@@ -276,6 +304,21 @@ const SEA_MONSTERS = Object.freeze({
     behavior: "charge",
     monster: true,
     xp: 3,
+  }),
+  ray: Object.freeze({
+    id: "ray",
+    label: "Manta ray",
+    hp: 4,
+    speed: 108,
+    reload: 9,
+    damage: 1,
+    scale: 1.15,
+    score: 200,
+    range: 100,
+    cost: 2,
+    behavior: "flank",
+    monster: true,
+    xp: 2,
   }),
   leviathan: Object.freeze({
     id: "leviathan",
@@ -654,6 +697,32 @@ function tickWeapons(build, player, enemies, dt, rng = Math.random) {
       continue;
     }
 
+    if (w.kind === "lob") {
+      const n = w.shots;
+      const splash = (w.splash || 60) * areaMult(build);
+      for (let i = 0; i < n; i++) {
+        const lead = live[(Math.floor(rng() * live.length) + i) % live.length] || target;
+        const jitter = (rng() - 0.5) * 36;
+        const dist = Math.min(w.range, Math.hypot(lead.x - from.x, lead.y - from.y) + 20);
+        const ang = Math.atan2(lead.y - 16 - from.y, lead.x - from.x) + (n > 1 ? (i / (n - 1) - 0.5) * 0.35 : 0);
+        intents.push({
+          type: "ball",
+          weapon: w.id,
+          x0: from.x + Math.cos(ang) * 14,
+          y0: from.y + Math.sin(ang) * 8,
+          x1: from.x + Math.cos(ang) * dist + jitter,
+          y1: from.y + Math.sin(ang) * dist + jitter * 0.4,
+          dur: Math.min(1.35, 0.55 + dist / 520),
+          damage: w.damage,
+          splash,
+          arcBoost: w.arcBoost || 2,
+          style: w.evolved ? "bombard" : "mortar",
+        });
+      }
+      cds[row.id] = w.cd;
+      continue;
+    }
+
     // projectile / broadside
     const n = w.shots;
     const tx = target.x;
@@ -717,6 +786,7 @@ function planSurvivorsWave(n, enemyTypes, rng = Math.random) {
     if (n >= 2 && budget >= (SEA_MONSTERS.serpent.cost)) options.push({ id: "serpent", w: 3 });
     if (n >= 3 && budget >= (types.raider?.cost || 1)) options.push({ id: "raider", w: 5 });
     if (n >= 3 && budget >= (types.fireship?.cost || 2)) options.push({ id: "fireship", w: 2 });
+    if (n >= 3 && budget >= SEA_MONSTERS.ray.cost) options.push({ id: "ray", w: 3 });
     if (n >= 4 && budget >= SEA_MONSTERS.siren.cost) options.push({ id: "siren", w: 2 });
     if (n >= 4 && budget >= (types.galleon?.cost || 4)) options.push({ id: "galleon", w: n >= 6 ? 3 : 1 });
     if (n >= 5 && budget >= (types.privateer?.cost || 3)) options.push({ id: "privateer", w: 2 });

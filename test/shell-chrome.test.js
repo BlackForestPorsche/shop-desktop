@@ -270,9 +270,13 @@ test("survivors polish keeps shared art, draft HUD, and A8 perf caps", () => {
   assert.match(chrome, /passives/);
   assert.match(chrome, /WEAPON_GLYPH/);
   assert.match(chrome, /hitStop/);
+  assert.match(chrome, /mortar/);
+  assert.match(chrome, /bombard/);
   assert.match(art, /function drawMonsterSprite/);
   assert.match(art, /function drawAuraRing/);
+  assert.match(art, /function drawIdleScenery/);
   assert.match(art, /Soft sparkle foam/);
+  assert.match(art, /kind === "ray"/);
   assert.ok(fs.existsSync(path.join(__dirname, "..", "archive", "pirate-classic", "idle-combat.js")));
 });
 
