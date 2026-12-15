@@ -23,7 +23,9 @@ const {
   relaunchAfterGitUpdate,
   checkoutElectronPath,
   checkShellUpdate,
+  pickSetupAsset,
   pickInstallerAsset,
+  windowsRelaunchSpec,
   gitConfigArgs,
   resolveGitBin,
   PENDING_NPM_FLAG,
@@ -48,7 +50,22 @@ test("versionFromReleaseAssetName prefers the portable build version", () => {
   );
 });
 
-test("pickPortableAsset prefers a portable exe over other assets", () => {
+test("pickSetupAsset prefers git Setup.exe over Portable", () => {
+  const asset = pickSetupAsset([
+    { name: "notes.txt", browser_download_url: "https://example/notes" },
+    {
+      name: "Black.Forest.Tools-Portable-1.1.0.exe",
+      browser_download_url: "https://example/portable",
+    },
+    {
+      name: "Black.Forest.Tools-Setup.exe",
+      browser_download_url: "https://example/setup",
+    },
+  ]);
+  assert.equal(asset.browser_download_url, "https://example/setup");
+});
+
+test("pickPortableAsset prefers Setup over Portable (Portable is dead)", () => {
   const asset = pickPortableAsset([
     { name: "notes.txt", browser_download_url: "https://example/notes" },
     {
@@ -56,11 +73,11 @@ test("pickPortableAsset prefers a portable exe over other assets", () => {
       browser_download_url: "https://example/portable",
     },
     {
-      name: "Black.Forest.Tools-Setup-1.1.0.exe",
+      name: "Black.Forest.Tools-Setup.exe",
       browser_download_url: "https://example/setup",
     },
   ]);
-  assert.equal(asset.browser_download_url, "https://example/portable");
+  assert.equal(asset.browser_download_url, "https://example/setup");
 });
 
 test("cleanUpdateEnv drops skip-download and platform overrides", () => {
@@ -172,7 +189,44 @@ test("relaunchAfterGitUpdate uses the Linux launcher", () => {
   assert.match(seen.args[0], /blackforest-tools\.sh$/);
 });
 
-test("relaunchAfterGitUpdate spawns checkout electron when leaving Portable", () => {
+test("windowsRelaunchSpec points at launch-tools.vbs via wscript", () => {
+  const root = path.join(__dirname, "..");
+  const spec = windowsRelaunchSpec(root, {
+    systemRoot: "C:\\Windows",
+    exists: (p) =>
+      p === path.join(root, "scripts", "launch-tools.vbs") ||
+      p === path.win32.join("C:\\Windows", "System32", "wscript.exe"),
+  });
+  assert.ok(spec);
+  assert.match(spec.execPath.replace(/\\/g, "/"), /wscript\.exe$/i);
+  assert.equal(spec.args[0], "//nologo");
+  assert.match(spec.args[1].replace(/\\/g, "/"), /launch-tools\.vbs$/);
+});
+
+test("relaunchAfterGitUpdate uses the Windows VBS launcher (never bare electron)", () => {
+  const gitRoot = "C:\\Users\\desk\\shop-desktop";
+  const vbs = path.join(gitRoot, "scripts", "launch-tools.vbs");
+  const wscript = path.win32.join("C:\\Windows", "System32", "wscript.exe");
+  let spawned = null;
+  const mode = relaunchAfterGitUpdate(gitRoot, {
+    runningRoot: gitRoot,
+    packaged: false,
+    platform: "win32",
+    exists: (p) => p === vbs || p === wscript,
+    spawnDetached: (execPath, args, opts) => {
+      spawned = { execPath, args, opts };
+    },
+    relaunchApp: () => {
+      throw new Error("should not app.relaunch on Windows when VBS exists");
+    },
+  });
+  assert.equal(mode, "windows-launcher");
+  assert.equal(spawned.execPath, wscript);
+  assert.deepEqual(spawned.args, ["//nologo", vbs]);
+  assert.equal(spawned.opts.cwd, gitRoot);
+});
+
+test("relaunchAfterGitUpdate falls back to checkout electron when VBS is missing", () => {
   const gitRoot = "/Users/desk/shop-desktop";
   const electronBin = checkoutElectronPath(gitRoot, "win32");
   let spawned = null;
@@ -244,10 +298,18 @@ test("resolveGitBin finds Git for Windows when PATH is stale", () => {
   assert.equal(resolveGitBin({ platform: "linux" }), "git");
 });
 
-test("pickInstallerAsset prefers the packaged installer exe", () => {
+test("pickInstallerAsset prefers git Setup over packaged installer", () => {
+  const setupFirst = pickInstallerAsset([
+    { name: "Black.Forest.Tools-Portable-1.5.32.exe" },
+    { name: "Black Forest Tools-Packaged-Installer-1.5.32.exe" },
+    { name: "Black.Forest.Tools-Setup.exe" },
+  ]);
+  assert.equal(setupFirst.name, "Black.Forest.Tools-Setup.exe");
+});
+
+test("pickInstallerAsset falls back to the packaged installer exe", () => {
   const asset = pickInstallerAsset([
     { name: "Black.Forest.Tools-Portable-1.5.32.exe" },
-    { name: "Black.Forest.Tools-Setup.exe" },
     { name: "Black.Forest.Tools-Packaged-Installer-1.5.32.exe" },
   ]);
   assert.equal(asset.name, "Black.Forest.Tools-Packaged-Installer-1.5.32.exe");

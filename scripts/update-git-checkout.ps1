@@ -112,12 +112,6 @@ try {
   $depsChanged = $changed | Where-Object {
     $_ -eq "package.json" -or $_ -eq "package-lock.json" -or $_ -like "labels/package*.json" -or $_ -like "scripts/postinstall-*"
   }
-  $launchChanged = $changed | Where-Object {
-    $_ -eq "scripts/install-windows.ps1" -or
-    $_ -eq "scripts/enable-tools-autostart.ps1" -or
-    $_ -eq "scripts/launch-tools.vbs" -or
-    $_ -eq "scripts/launch-widget.vbs"
-  }
   if ($depsChanged) {
     # npm.cmd is a batch file; run through cmd.exe with CreateNoWindow.
     $npm = Invoke-NoWindow -FilePath "cmd.exe" -Arguments "/c npm install"
@@ -128,9 +122,9 @@ try {
   } else {
     Write-Host "Dependencies unchanged; skipping npm install."
   }
-  # Refresh Start Menu / Desktop / Startup shortcuts when launch wiring changes so
-  # desks stop opening bare electron.exe (default Electron page) after this pull.
-  if ($launchChanged -and (Test-Path (Join-Path $Root "scripts\install-windows.ps1"))) {
+  # Always refresh Start Menu / Desktop / Startup shortcuts after a successful
+  # pull so desks never keep a bare electron.exe target (Electron welcome page).
+  if (Test-Path (Join-Path $Root "scripts\install-windows.ps1")) {
     Write-Host "Refreshing Windows shortcuts..."
     $refresh = Invoke-NoWindow -FilePath "powershell.exe" -Arguments "-NoProfile -ExecutionPolicy Bypass -File `"$Root\scripts\install-windows.ps1`" -NoAutostart"
     if ($refresh.ExitCode -ne 0) {

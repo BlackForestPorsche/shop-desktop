@@ -23,6 +23,7 @@ const {
   applyGitUpdate,
   captureLaunchSha,
   checkShellUpdate,
+  downloadAndRunSetup,
   relaunchAfterGitUpdate,
 } = require("./shell-update");
 const {
@@ -137,6 +138,11 @@ const ICON_PATH = resolveAppIconPath(path.join(__dirname, ".."));
 const GATE_COOKIE = "bf_shop_gate";
 
 app.setName("Black Forest Tools");
+// Taskbar / jump-list identity — must be set before ready so Windows does not
+// group Tools under the stock Electron atom.
+if (process.platform === "win32") {
+  app.setAppUserModelId("com.blackforestautomotive.tools");
+}
 app.commandLine.appendSwitch("ozone-platform-hint", "auto");
 // Windows flicker: CalculateNativeWinOcclusion is disabled in crash-guard (early).
 // Keep backgroundColor opaque and backgroundThrottling off so DWM does not flash.
@@ -598,9 +604,12 @@ async function checkForShellUpdate({ interactive }) {
       return;
     }
 
+    const runSetup =
+      info.runSetup ||
+      (info.assetName && /Setup\.exe$/i.test(info.assetName) && info.downloadUrl);
     const choice = await dialog.showMessageBox(mainWindow, {
       type: "info",
-      buttons: ["Download update", "Later"],
+      buttons: [runSetup ? "Update and restart" : "Download update", "Later"],
       defaultId: 0,
       cancelId: 1,
       title: "Black Forest Tools",
@@ -609,6 +618,26 @@ async function checkForShellUpdate({ interactive }) {
     });
     shellPromptOpen = false;
     if (choice.response === 0 && info.downloadUrl) {
+      if (runSetup) {
+        try {
+          const progress = openUpdateProgress(mainWindow, { BrowserWindow });
+          try {
+            await downloadAndRunSetup(info.downloadUrl);
+          } finally {
+            progress.close();
+          }
+          app.exit(0);
+          return;
+        } catch (error) {
+          await dialog.showMessageBox(mainWindow, {
+            type: "warning",
+            title: "Black Forest Tools",
+            message: "The update did not finish",
+            detail: updateFailedDetail(error, process.platform),
+          });
+          return;
+        }
+      }
       openOutside(info.downloadUrl);
     } else if (key) {
       dismissedShellKeys.add(key);
@@ -1522,6 +1551,13 @@ function createWindow(startUrl) {
       backgroundThrottling: false,
     },
   });
+
+  // Reinforce brand icon after create (Windows taskbar / frame can ignore ctor icon).
+  try {
+    if (ICON_PATH && fs.existsSync(ICON_PATH)) win.setIcon(ICON_PATH);
+  } catch {
+    // ignore
+  }
 
   mainWindow = win;
   if (usable && saved.maximized) win.maximize();
@@ -2543,9 +2579,6 @@ if (gotLock) {
   });
 
   app.whenReady().then(async () => {
-    if (process.platform === "win32") {
-      app.setAppUserModelId("com.blackforestautomotive.tools");
-    }
     await startupStep("latch", loadPersistedLatch);
     await startupStep("session", configureSession);
     await startupStep("session-watch", watchSharedSessionFile);

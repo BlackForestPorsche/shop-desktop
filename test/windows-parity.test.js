@@ -298,8 +298,13 @@ test("Windows install scripts launch via VBS (electron .) and include the widget
   const updatePs1 = fs.readFileSync(path.join(root, "scripts", "update-git-checkout.ps1"), "utf8");
   assert.match(updatePs1, /CreateNoWindow\s*=\s*\$true/);
   assert.match(updatePs1, /cmd\.exe/);
-  assert.match(updatePs1, /launch-tools\.vbs/);
+  // Every successful pull refreshes shortcuts (bare electron.exe → Electron welcome).
+  assert.match(updatePs1, /Refreshing Windows shortcuts/);
   assert.match(updatePs1, /install-windows\.ps1/);
+  assert.match(fs.readFileSync(path.join(root, "scripts", "uninstall-windows.ps1"), "utf8"), /BlackForestShopDesktopUpdate/);
+  assert.match(fs.readFileSync(path.join(root, "scripts", "remove-reinstall-windows.ps1"), "utf8"), /Black\.Forest\.Tools-Setup\.exe/);
+  assert.match(fs.readFileSync(path.join(root, "src", "shell-update.js"), "utf8"), /windowsRelaunchSpec/);
+  assert.match(fs.readFileSync(path.join(root, "src", "main.js"), "utf8"), /setAppUserModelId\("com\.blackforestautomotive\.tools"\)/);
   const updateVbs = fs.readFileSync(path.join(root, "scripts", "background-update.vbs"), "utf8");
   assert.match(updateVbs, /sh\.Run cmd, 0, True/);
   const autostart = fs.readFileSync(path.join(root, "scripts", "enable-tools-autostart.ps1"), "utf8");

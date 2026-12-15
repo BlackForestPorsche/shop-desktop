@@ -129,22 +129,46 @@ function versionFromReleaseAssetName(name) {
   return parsed ? parsed.raw : null;
 }
 
+/**
+ * Git Setup exe from CI (Black.Forest.Tools-Setup.exe). Primary Windows desk
+ * install — Portable is dead; never prefer it for update/repair downloads.
+ */
+function pickSetupAsset(assets) {
+  if (!Array.isArray(assets)) return null;
+  return (
+    assets.find((asset) =>
+      /^Black\.Forest\.Tools-Setup\.exe$/i.test(String(asset.name || "").trim()),
+    ) ||
+    assets.find(
+      (asset) =>
+        /setup\.exe$/i.test(asset.name || "") &&
+        !/portable|packaged-installer|tauri|remove-reinstall/i.test(asset.name || ""),
+    ) ||
+    null
+  );
+}
+
 function pickPortableAsset(assets) {
   if (!Array.isArray(assets)) return null;
+  // Prefer Setup for any "give me an exe" caller; Portable is bootstrap-only leftover.
+  const setup = pickSetupAsset(assets);
+  if (setup) return setup;
   const portable = assets.find((asset) =>
     /portable/i.test(asset.name || "") && /\.exe$/i.test(asset.name || ""),
   );
   return portable || assets.find((asset) => /\.exe$/i.test(asset.name || "")) || null;
 }
 
-/** NSIS installer published beside the portable exe (version is in the file name). */
+/** NSIS packaged installer (version in the file name) — secondary to git Setup. */
 function pickInstallerAsset(assets) {
   if (!Array.isArray(assets)) return null;
   return (
+    pickSetupAsset(assets) ||
     assets.find(
       (asset) =>
         /packaged-installer/i.test(asset.name || "") && /\.exe$/i.test(asset.name || ""),
-    ) || null
+    ) ||
+    null
   );
 }
 
@@ -352,6 +376,83 @@ function fetchJson(url) {
   });
 }
 
+function downloadToFile(url, destPath, redirects = 0) {
+  return new Promise((resolve, reject) => {
+    if (redirects > 5) {
+      reject(new Error("Too many redirects downloading Setup"));
+      return;
+    }
+    const request = https.get(
+      url,
+      {
+        headers: {
+          Accept: "application/octet-stream",
+          "User-Agent": "BlackForestTools-shell-update",
+        },
+      },
+      (response) => {
+        const status = response.statusCode || 0;
+        if (status >= 300 && status < 400 && response.headers.location) {
+          response.resume();
+          resolve(downloadToFile(response.headers.location, destPath, redirects + 1));
+          return;
+        }
+        if (status !== 200) {
+          response.resume();
+          reject(new Error(`Download answered ${status}`));
+          return;
+        }
+        const out = fs.createWriteStream(destPath);
+        response.pipe(out);
+        out.on("finish", () => {
+          out.close(() => resolve(destPath));
+        });
+        out.on("error", reject);
+      },
+    );
+    request.on("error", reject);
+    request.setTimeout(120_000, () => {
+      request.destroy(new Error("Timed out downloading Setup"));
+    });
+  });
+}
+
+/**
+ * Download Black.Forest.Tools-Setup.exe and launch it (no browser / GitHub page).
+ * Used when git update is unavailable so Windows stays one-click like Linux.
+ */
+async function downloadAndRunSetup(
+  downloadUrl,
+  {
+    tmpDir = os.tmpdir(),
+    spawnDetached = (execPath, args, opts) => {
+      const child = spawn(execPath, args, { ...opts, detached: true, stdio: "ignore" });
+      child.unref();
+      return child;
+    },
+  } = {},
+) {
+  if (!downloadUrl || !/^https:\/\//i.test(downloadUrl)) {
+    throw new Error("No Setup download URL");
+  }
+  const dest = path.join(
+    tmpDir,
+    `Black.Forest.Tools-Setup-${Date.now()}-${Math.random().toString(16).slice(2)}.exe`,
+  );
+  await downloadToFile(downloadUrl, dest);
+  const stat = fs.statSync(dest);
+  if (!stat.size || stat.size < 1000) {
+    try {
+      fs.unlinkSync(dest);
+    } catch {
+      // ignore
+    }
+    throw new Error("Setup download looks empty");
+  }
+  spawnDetached(dest, [], { windowsHide: false });
+  return { ok: true, path: dest };
+}
+
 async function checkGitUpdate(root, { remote = "origin", branch = DEFAULT_BRANCH } = {}) {
   await runGitAsync(root, ["fetch", "--quiet", remote, branch]);
   const current = await runGitAsync(root, ["rev-parse", "HEAD"]);
@@ -391,18 +492,31 @@ async function checkGitUpdate(root, { remote = "origin", branch = DEFAULT_BRANCH
 async function checkReleaseUpdate(currentVersion, { repo = DEFAULT_REPO, preferInstaller = false } = {}) {
   const release = await fetchJson(`https://api.github.com/repos/${repo}/releases/latest`);
   const assets = release.assets || [];
-  const portable = pickPortableAsset(assets);
+  const setup = pickSetupAsset(assets);
+  const portable = assets.find(
+    (asset) => /portable/i.test(asset.name || "") && /\.exe$/i.test(asset.name || ""),
+  );
   const installer = pickInstallerAsset(assets);
-  // Tag names are windows-<run>, which is not a semver. Read the version from
-  // the published exe. A packaged install should download the installer, not
-  // only the portable bootstrap.
-  const asset = preferInstaller && installer ? installer : portable;
-  const remoteVersion =
+  // Tag names are windows-<run>, which is not a semver. Prefer git Setup.exe
+  // (Downloads one-click). Portable is dead — only a last-resort bootstrap.
+  const asset =
+    setup ||
+    (preferInstaller && installer ? installer : null) ||
+    portable ||
+    installer;
+  let remoteVersion =
     versionFromReleaseAssetName(portable?.name) ||
     versionFromReleaseAssetName(installer?.name) ||
     versionFromReleaseAssetName(asset?.name) ||
     parseSemver(release.tag_name || "")?.raw ||
-    parseSemver(release.name || "")?.raw;
+    parseSemver(release.name || "")?.raw ||
+    null;
+
+  // Git Setup.exe has no semver in the name; release tags are windows-<run>.
+  // Still expose the asset so Update can run Setup instead of a GitHub dead end.
+  if (!remoteVersion && asset) {
+    remoteVersion = String(release.tag_name || release.name || "latest").trim() || "latest";
+  }
 
   if (!remoteVersion) {
     return {
@@ -413,7 +527,12 @@ async function checkReleaseUpdate(currentVersion, { repo = DEFAULT_REPO, preferI
     };
   }
 
-  const newer = compareSemver(remoteVersion, currentVersion) > 0;
+  const parsedRemote = parseSemver(remoteVersion);
+  const parsedCurrent = parseSemver(currentVersion);
+  const newer =
+    parsedRemote && parsedCurrent
+      ? compareSemver(parsedRemote, parsedCurrent) > 0
+      : Boolean(asset);
   return {
     mode: "release",
     available: newer,
@@ -423,6 +542,7 @@ async function checkReleaseUpdate(currentVersion, { repo = DEFAULT_REPO, preferI
     releaseUrl: release.html_url,
     downloadUrl: asset?.browser_download_url || release.html_url,
     assetName: asset?.name || null,
+    runSetup: Boolean(setup && asset && asset === setup),
   };
 }
 
@@ -659,6 +779,29 @@ function linuxRelaunchSpec(root) {
   };
 }
 
+/**
+ * Windows: always relaunch through launch-tools.vbs / launch-widget.vbs.
+ * Bare `electron.exe` or `app.relaunch()` with argv `.` and a wrong cwd opens
+ * Electron's default welcome page instead of the shop — Cap'n ship-blocker.
+ */
+function windowsRelaunchSpec(
+  root,
+  {
+    widget = false,
+    systemRoot = process.env.SystemRoot || process.env.WINDIR || "C:\\Windows",
+    exists = fs.existsSync,
+  } = {},
+) {
+  const vbs = path.join(root, "scripts", widget ? "launch-widget.vbs" : "launch-tools.vbs");
+  if (!exists(vbs)) return null;
+  const wscript = path.win32.join(systemRoot, "System32", "wscript.exe");
+  return {
+    execPath: exists(wscript) ? wscript : "wscript.exe",
+    args: ["//nologo", vbs],
+    cwd: root,
+  };
+}
+
 /** Windows/macOS unpackaged: electron binary inside the git checkout. */
 function checkoutElectronPath(root, platform = process.platform) {
   const dist = path.join(root, "node_modules", "electron", "dist");
@@ -670,10 +813,12 @@ function checkoutElectronPath(root, platform = process.platform) {
 /**
  * Relaunch Tools after a git update.
  * Linux always goes through blackforest-tools.sh (pending npm + ensure-electron).
+ * Windows always goes through launch-tools.vbs so cwd + app path stay correct
+ * (never Electron's default welcome page).
  * If the update root differs from the running app (Portable → Setup checkout),
- * spawn that checkout's Electron instead of relaunching the Portable binary.
+ * spawn that checkout's launcher / Electron instead of relaunching Portable.
  *
- * @returns {"linux-launcher"|"checkout-electron"|"app-relaunch"}
+ * @returns {"linux-launcher"|"windows-launcher"|"checkout-electron"|"app-relaunch"}
  */
 function relaunchAfterGitUpdate(
   gitRoot,
@@ -681,6 +826,7 @@ function relaunchAfterGitUpdate(
     runningRoot = appRootFromMain(),
     packaged = false,
     platform = process.platform,
+    widget = false,
     relaunchApp = null,
     spawnDetached = (execPath, args, opts) => {
       const child = spawn(execPath, args, { ...opts, detached: true, stdio: "ignore" });
@@ -698,11 +844,23 @@ function relaunchAfterGitUpdate(
     }
   }
 
+  if (platform === "win32") {
+    const spec = windowsRelaunchSpec(gitRoot, { widget, exists });
+    if (spec) {
+      spawnDetached(spec.execPath, spec.args, {
+        cwd: spec.cwd,
+        windowsHide: true,
+      });
+      return "windows-launcher";
+    }
+  }
+
   const sameRoot =
     path.resolve(gitRoot || "") === path.resolve(runningRoot || "") && !packaged;
   if (!sameRoot) {
     const electronBin = checkoutElectronPath(gitRoot, platform);
     if (exists(electronBin)) {
+      // Absolute checkout path — never rely on cwd + "." (welcome-page trap).
       spawnDetached(electronBin, [gitRoot], { cwd: gitRoot, windowsHide: true });
       return "checkout-electron";
     }
@@ -727,6 +885,7 @@ module.exports = {
   parseSemver,
   compareSemver,
   versionFromReleaseAssetName,
+  pickSetupAsset,
   pickPortableAsset,
   pickInstallerAsset,
   gitConfigArgs,
@@ -748,6 +907,8 @@ module.exports = {
   applyGitUpdate,
   changesNeedNpmInstall,
   linuxRelaunchSpec,
+  windowsRelaunchSpec,
   checkoutElectronPath,
   relaunchAfterGitUpdate,
+  downloadAndRunSetup,
 };

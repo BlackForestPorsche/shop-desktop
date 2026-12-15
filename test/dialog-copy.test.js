@@ -32,7 +32,17 @@ test("update dialogs speak in plain words on every path", () => {
     gitUpdateDetail({ summary: "abc1234 Fix the Yard button", shortCurrent: "aaaaaaa", shortUpstream: "bbbbbbb" }),
     gitUpdateDetail({}, { restartOnly: true }),
     gitUpdateDetail({}, { restartOnly: true, what: "The widget" }),
-    releaseUpdateDetail({ currentVersion: "1.5.30", assetName: "Black.Forest.Tools-Setup-1.5.35.exe" }),
+    releaseUpdateDetail({
+      currentVersion: "1.5.30",
+      assetName: "Black.Forest.Tools-Setup.exe",
+      runSetup: true,
+    }),
+    releaseUpdateDetail({
+      currentVersion: "1.5.30",
+      assetName: "Black.Forest.Tools-Setup.exe",
+      runSetup: true,
+      gitError: "auth failed",
+    }),
     releaseUpdateDetail({ currentVersion: "1.5.30", gitError: "auth failed" }),
     aboutDetail({ version: "1.5.35", revision: "Version 1.5.35 (abc1234)", labelsRunning: true }),
     aboutDetail({ version: "1.5.35", labelsRunning: false }),
