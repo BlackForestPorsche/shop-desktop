@@ -36,11 +36,14 @@ $electronExe = Join-Path $Root "node_modules\electron\dist\electron.exe"
 $brandIcon = Join-Path $Root "assets\icon.ico"
 $npmCmdInfo = Get-Command npm.cmd -ErrorAction SilentlyContinue
 if (-not $npmCmdInfo) { $npmCmdInfo = Get-Command npm -ErrorAction SilentlyContinue }
+$wscriptExe = Join-Path $env:SystemRoot "System32\wscript.exe"
+if (-not (Test-Path -LiteralPath $wscriptExe)) { $wscriptExe = "wscript.exe" }
 
 if ((Test-Path $LaunchTools) -and (Test-Path $electronExe)) {
+  # Target wscript.exe (not the .vbs) so Startup / Run stay consistent with Start Menu.
   # VBS launcher always runs `electron .` so login never opens the default Electron page.
-  $target = $LaunchTools
-  $arguments = ""
+  $target = $wscriptExe
+  $arguments = "//nologo `"$LaunchTools`""
   $iconLocation = if (Test-Path $brandIcon) { $brandIcon } else { "$electronExe,0" }
 } elseif (Test-Path $electronExe) {
   $target = $electronExe
@@ -64,7 +67,7 @@ New-Shortcut `
   -Description "Open Black Forest Tools at login"
 
 # Run key uses the same target so logon still works if Startup folder is cleaned.
-# .vbs needs wscript.exe explicitly — a bare .vbs path is unreliable in HKCU Run.
+# Prefer quoting wscript.exe + //nologo + VBS (same as Start Menu shortcuts).
 $runCommand = if ($target.ToLowerInvariant().EndsWith(".vbs")) {
   if ($arguments) { "wscript.exe //nologo `"$target`" $arguments" } else { "wscript.exe //nologo `"$target`"" }
 } elseif ($arguments) {

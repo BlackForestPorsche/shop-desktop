@@ -131,6 +131,21 @@ Write-Host "Black Forest Tools Setup"
 Write-Host "Installs or updates Tools under $Target."
 Write-Host "Git is optional — Setup can update from a zip when git is unavailable."
 
+# Elevated Setup writes Start Menu / Desktop / AppData into the elevated user's
+# profile. Desk search then finds nothing under the normal login account.
+try {
+  $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $principal = New-Object Security.Principal.WindowsPrincipal($id)
+  if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Host ""
+    Write-Host "WARNING: Setup is running as Administrator."
+    Write-Host "Shortcuts go into THIS account's Start Menu ($env:APPDATA\...\Programs)."
+    Write-Host "If this is not your everyday login, close Setup and run it without"
+    Write-Host "'Run as administrator' (double-click is enough; More info -> Run anyway)."
+    Write-Host ""
+  }
+} catch { }
+
 # Node is required (npm install + electron). Git is optional.
 Ensure-Cmd -Name "npm" -WingetId "OpenJS.NodeJS.LTS" -HintUrl "https://nodejs.org" | Out-Null
 Ensure-Cmd -Name "git" -WingetId "Git.Git" -HintUrl "https://git-scm.com" -Optional | Out-Null
@@ -156,10 +171,20 @@ try {
   powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Target "scripts\install-windows.ps1")
   if ($LASTEXITCODE -ne 0) { throw "install-windows.ps1 failed" }
 
+  $startMenuTools = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Black Forest Automotive\Black Forest Tools.lnk"
+  $desktopTools = Join-Path ([Environment]::GetFolderPath("Desktop")) "Black Forest Tools.lnk"
+  if (-not (Test-Path -LiteralPath $startMenuTools)) {
+    throw "Start Menu shortcut missing after install: $startMenuTools"
+  }
+  if (-not (Test-Path -LiteralPath $desktopTools)) {
+    Write-Host "Note: Desktop shortcut missing ($desktopTools). Start Menu shortcut is present."
+  }
+
   Write-Host ""
   Write-Host "Setup finished."
   Write-Host "  Tools:  Start Menu -> Black Forest Automotive -> Black Forest Tools"
   Write-Host "  Widget: Start Menu -> Black Forest Automotive -> Black Forest Shop Widget"
+  Write-Host "  Search: type Black Forest Tools (or Black Forest) in Start"
   Write-Host "  Folder: $Target"
   Write-Host "  Updates: run Setup again anytime (no git required), or task BlackForestShopDesktopUpdate when git works"
   Write-Host "  Login:  Startup folder + Run key (BlackForestTools)"
