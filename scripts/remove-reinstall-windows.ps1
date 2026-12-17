@@ -20,26 +20,51 @@ Write-Host "Black Forest Tools - Remove and reinstall"
 Write-Host "This removes the current install, then runs Setup again."
 Write-Host ""
 
-# Labels is part of Tools but may outlive the Tools window (Desk print).
-# Kill orphan Labels (node/electron + labels\server.mjs) plus Tools.
+# HARD stop only (taskkill /F /T). Same rules as Setup bootstrap.
 function Stop-ToolsProcesses {
-  Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
-    $cmd = $_.CommandLine
-    if (-not $cmd) { return }
-    $isLabels = ($cmd -match 'labels[\\/]+server\.mjs') -or ($cmd -match 'label-connect[\\/]+server\.mjs')
-    $isTools = ($cmd -match 'shop-desktop') -or ($cmd -match 'Black Forest')
-    if (-not ($isLabels -or $isTools)) { return }
-    if ($_.ProcessId -eq $PID) { return }
-    $procId = $_.ProcessId
+  param(
+    [string]$InstallRoot = (Join-Path $env:USERPROFILE "shop-desktop"),
+    [int]$Rounds = 3
+  )
+  $root = $InstallRoot
+  try { $root = [IO.Path]::GetFullPath($InstallRoot).TrimEnd('\', '/') } catch { }
+  Write-Host "Hard-stopping Tools, Electron, and Labels under $root (taskkill /F /T)..."
+  for ($round = 1; $round -le $Rounds; $round++) {
+    $hit = @{}
     try {
-      Write-Host "Stopping PID $procId..."
-      $null = & taskkill.exe /PID $procId /T /F 2>$null
-      if ($LASTEXITCODE -ne 0) {
-        Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+      Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
+        $procId = $_.ProcessId
+        if (-not $procId -or $procId -eq $PID) { return }
+        $cmd = [string]$_.CommandLine
+        $exe = [string]$_.ExecutablePath
+        $name = [string]$_.Name
+        $ours = $false
+        if ($cmd -match 'labels[\\/]+server\.mjs' -or $cmd -match 'label-connect[\\/]+server\.mjs') { $ours = $true }
+        if ($cmd -match 'shop-desktop' -or $cmd -match 'Black Forest') { $ours = $true }
+        if ($root -and $cmd -and ($cmd.IndexOf($root, [StringComparison]::OrdinalIgnoreCase) -ge 0)) { $ours = $true }
+        if ($exe -and $root -and $exe.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { $ours = $true }
+        if ($exe -and ($exe -match '[\\/]shop-desktop[\\/]')) { $ours = $true }
+        if ($ours) { $hit[$procId] = $name }
       }
     } catch { }
+    foreach ($procName in @("electron", "node")) {
+      Get-Process -Name $procName -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.Id -eq $PID) { return }
+        try {
+          $p = [string]$_.Path
+          if ($p -and $root -and $p.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
+            $hit[$_.Id] = $procName
+          }
+        } catch { }
+      }
+    }
+    if ($hit.Count -eq 0) { break }
+    foreach ($procId in @($hit.Keys)) {
+      Write-Host "taskkill /F /T PID $procId ($($hit[$procId]))"
+      try { & taskkill.exe /PID $procId /T /F 2>$null | Out-Null } catch { }
+    }
+    Start-Sleep -Milliseconds 900
   }
-  Start-Sleep -Milliseconds 800
 }
 
 function Clear-ToolsInstall {
@@ -98,10 +123,16 @@ function Clear-ToolsInstall {
 
   $target = Join-Path $env:USERPROFILE "shop-desktop"
   if (Test-Path -LiteralPath $target) {
+    Stop-ToolsProcesses -InstallRoot $target
     Write-Host "Removing install folder $target"
     Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $target) {
-      Write-Host "Some files were locked; remaining path: $target"
+      Start-Sleep -Milliseconds 700
+      Stop-ToolsProcesses -InstallRoot $target
+      Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $target) {
+      throw "Cannot remove $target (still locked after taskkill). End node.exe and electron.exe under shop-desktop in Task Manager, then run Remove again."
     }
   }
 }

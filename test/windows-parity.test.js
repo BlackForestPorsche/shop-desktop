@@ -326,11 +326,15 @@ test("Windows install scripts launch via VBS (electron .) and include the widget
   assert.match(bootstrap, /SETUP FAILED/);
   assert.match(bootstrap, /Wait-SetupClose/);
   assert.match(bootstrap, /Invoke-NpmInstall/);
-  // Labels is part of Tools but can outlive the Tools window; Setup must kill orphans.
+  // Cap'n: Setup must hard-kill Tools/Electron/Labels before zip/npm/replace.
   assert.match(bootstrap, /Stop-ShopDesktopProcesses/);
   assert.match(bootstrap, /labels\[\\\\\/\]\+server/);
-  assert.match(bootstrap, /orphan Labels/);
+  assert.match(bootstrap, /Hard-stopping Tools, Electron, and Labels/);
   assert.match(bootstrap, /taskkill\.exe/);
+  assert.match(bootstrap, /ExecutablePath/);
+  assert.match(bootstrap, /Get-Process -Name \$procName/);
+  // Kill before download/extract and again before npm.
+  assert.match(bootstrap, /Stop-ShopDesktopProcesses\r?\n\s*Write-Step "Downloading latest Tools zip/);
   assert.doesNotMatch(bootstrap, /[^\x00-\x7F]/);
   const compileSetup = fs.readFileSync(path.join(root, "scripts", "compile-windows-setup.ps1"), "utf8");
   assert.match(compileSetup, /UTF8Encoding\(true\)/);
@@ -356,7 +360,12 @@ test("Windows install scripts launch via VBS (electron .) and include the widget
   assert.match(shellUpdate, /onStep\("shortcuts"\)/);
   assert.match(shellUpdate, /install-windows\.ps1/);
   assert.match(shellUpdate, /function stopWindowsUpdateHolders/);
+  assert.match(shellUpdate, /installRoot/);
   assert.match(shellUpdate, /platform === "linux" \|\| platform === "win32"/);
+  assert.match(
+    fs.readFileSync(path.join(root, "scripts", "remove-reinstall-windows.ps1"), "utf8"),
+    /Hard-stopping Tools, Electron, and Labels/,
+  );
   assert.match(fs.readFileSync(path.join(root, "src", "main.js"), "utf8"), /setAppUserModelId\("com\.blackforestautomotive\.tools"\)/);
   assert.match(fs.readFileSync(path.join(root, "scripts", "update-git-checkout.ps1"), "utf8"), /\.bf-pending-npm/);
   const updateVbs = fs.readFileSync(path.join(root, "scripts", "background-update.vbs"), "utf8");

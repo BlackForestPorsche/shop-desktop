@@ -87,17 +87,45 @@ try {
   $oldResult = Invoke-Git -GitArgs "rev-parse HEAD"
   $old = $oldResult.StdOut.Trim()
 
-  # Unlock labels\ before merge (orphan Labels outlives Tools for Desk print).
-  try {
-    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
-      $cmd = $_.CommandLine
-      if (-not $cmd) { return }
-      if ($cmd -match 'labels[\\/]+server\.mjs' -or $cmd -match 'label-connect[\\/]+server\.mjs') {
-        Write-Host "Stopping orphan Labels PID $($_.ProcessId)..."
-        $null = & taskkill.exe /PID $_.ProcessId /T /F 2>$null
+  # HARD-stop Tools/Electron/Labels before merge (taskkill /F /T). Cap'n: folder in use.
+  $rootFull = $Root
+  try { $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/') } catch { }
+  Write-Host "Hard-stopping Tools, Electron, and Labels under $rootFull..."
+  for ($round = 1; $round -le 3; $round++) {
+    $hit = @{}
+    try {
+      Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
+        $procId = $_.ProcessId
+        if (-not $procId -or $procId -eq $PID) { return }
+        $cmd = [string]$_.CommandLine
+        $exe = [string]$_.ExecutablePath
+        $name = [string]$_.Name
+        $ours = $false
+        if ($cmd -match 'labels[\\/]+server\.mjs' -or $cmd -match 'label-connect[\\/]+server\.mjs') { $ours = $true }
+        if ($cmd -match 'shop-desktop' -or $cmd -match 'Black Forest') { $ours = $true }
+        if ($rootFull -and $cmd -and ($cmd.IndexOf($rootFull, [StringComparison]::OrdinalIgnoreCase) -ge 0)) { $ours = $true }
+        if ($exe -and $rootFull -and $exe.StartsWith($rootFull, [StringComparison]::OrdinalIgnoreCase)) { $ours = $true }
+        if ($ours) { $hit[$procId] = $name }
+      }
+    } catch { }
+    foreach ($procName in @("electron", "node")) {
+      Get-Process -Name $procName -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.Id -eq $PID) { return }
+        try {
+          $p = [string]$_.Path
+          if ($p -and $rootFull -and $p.StartsWith($rootFull, [StringComparison]::OrdinalIgnoreCase)) {
+            $hit[$_.Id] = $procName
+          }
+        } catch { }
       }
     }
-  } catch { }
+    if ($hit.Count -eq 0) { break }
+    foreach ($procId in @($hit.Keys)) {
+      Write-Host "taskkill /F /T PID $procId ($($hit[$procId]))"
+      try { & taskkill.exe /PID $procId /T /F 2>$null | Out-Null } catch { }
+    }
+    Start-Sleep -Milliseconds 900
+  }
 
   $fetch = Invoke-Git -GitArgs "fetch --quiet origin $branch"
   if ($fetch.ExitCode -ne 0) {
@@ -119,7 +147,7 @@ try {
   Write-Host "Updated $old -> $new"
 
   # npm install rewrites node_modules (including electron.exe) under a running Tools /
-  # widget, so only run it when the dependency manifests actually changed — and defer
+  # widget, so only run it when the dependency manifests actually changed - and defer
   # when electron.exe is locked (launch-tools.vbs finishes .bf-pending-npm on next start).
   $diff = Invoke-Git -GitArgs "diff --name-only $old $new"
   $changed = @($diff.StdOut -split "`r?`n" | Where-Object { $_ })
