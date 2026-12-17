@@ -87,6 +87,18 @@ try {
   $oldResult = Invoke-Git -GitArgs "rev-parse HEAD"
   $old = $oldResult.StdOut.Trim()
 
+  # Unlock labels\ before merge (orphan Labels outlives Tools for Desk print).
+  try {
+    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
+      $cmd = $_.CommandLine
+      if (-not $cmd) { return }
+      if ($cmd -match 'labels[\\/]+server\.mjs' -or $cmd -match 'label-connect[\\/]+server\.mjs') {
+        Write-Host "Stopping orphan Labels PID $($_.ProcessId)..."
+        $null = & taskkill.exe /PID $_.ProcessId /T /F 2>$null
+      }
+    }
+  } catch { }
+
   $fetch = Invoke-Git -GitArgs "fetch --quiet origin $branch"
   if ($fetch.ExitCode -ne 0) {
     Write-Host "git fetch failed (network?). Skipping."
@@ -105,19 +117,36 @@ try {
     exit 0
   }
   Write-Host "Updated $old -> $new"
+
   # npm install rewrites node_modules (including electron.exe) under a running Tools /
-  # widget, so only run it when the dependency manifests actually changed.
+  # widget, so only run it when the dependency manifests actually changed — and defer
+  # when electron.exe is locked (launch-tools.vbs finishes .bf-pending-npm on next start).
   $diff = Invoke-Git -GitArgs "diff --name-only $old $new"
   $changed = @($diff.StdOut -split "`r?`n" | Where-Object { $_ })
   $depsChanged = $changed | Where-Object {
     $_ -eq "package.json" -or $_ -eq "package-lock.json" -or $_ -like "labels/package*.json" -or $_ -like "scripts/postinstall-*"
   }
   if ($depsChanged) {
-    # npm.cmd is a batch file; run through cmd.exe with CreateNoWindow.
-    $npm = Invoke-NoWindow -FilePath "cmd.exe" -Arguments "/c npm install"
-    if ($npm.ExitCode -ne 0) {
-      Write-Error "npm install failed after pull: $($npm.StdErr)"
-      exit 1
+    $electronBusy = $false
+    try {
+      Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
+        $cmd = $_.CommandLine
+        if ($cmd -and ($cmd -match 'shop-desktop') -and ($_.Name -match 'electron|node')) {
+          $electronBusy = $true
+        }
+      }
+    } catch { }
+    if ($electronBusy) {
+      $pending = Join-Path $Root ".bf-pending-npm"
+      Set-Content -LiteralPath $pending -Value (Get-Date -Format o) -Encoding ASCII
+      Write-Host "Tools/widget still running; deferred npm install to next launch ($pending)."
+    } else {
+      # npm.cmd is a batch file; run through cmd.exe with CreateNoWindow.
+      $npm = Invoke-NoWindow -FilePath "cmd.exe" -Arguments "/c npm install"
+      if ($npm.ExitCode -ne 0) {
+        Write-Error "npm install failed after pull: $($npm.StdErr)"
+        exit 1
+      }
     }
   } else {
     Write-Host "Dependencies unchanged; skipping npm install."

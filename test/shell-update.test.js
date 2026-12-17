@@ -487,6 +487,8 @@ function fakeUpdateRun({ changed, platform, packagesReady = true }) {
       npmRuns += 1;
     },
     packagesReadyFn: () => packagesReady,
+    // Tests run on Linux CI; never invoke real Windows taskkill.
+    stopHoldersFn: async () => ({ stopped: [] }),
     refreshShortcutsFn: async () => {
       shortcutRuns += 1;
       return { ran: true, ok: true };
@@ -574,12 +576,14 @@ test("applyGitUpdate lands origin/main even from a feature branch tip", async ()
   assert.ok(onMain);
 });
 
-test("applying an update on Windows installs packages when the manifests changed", async () => {
+test("applying an update on Windows defers npm when the manifests changed", async () => {
   const run = await fakeUpdateRun({ changed: ["package-lock.json"], platform: "win32" });
-  assert.equal(run.npmRuns(), 1);
+  assert.equal(run.npmRuns(), 0);
   assert.equal(run.shortcutRuns(), 1);
-  assert.equal(run.value.npmInstalled, true);
-  assert.deepEqual(run.steps, ["download", "install", "shortcuts"]);
+  assert.equal(run.value.npmInstalled, false);
+  assert.equal(run.value.deferredNpm, true);
+  assert.equal(hasPendingNpmInstall(run.root), true);
+  assert.deepEqual(run.steps, ["download", "shortcuts"]);
 });
 
 test("applying an update on Linux leaves the package install to the launcher", async () => {
@@ -593,9 +597,11 @@ test("applying an update on Linux leaves the package install to the launcher", a
   assert.equal(hasPendingNpmInstall(codeOnly.root), false);
 });
 
-test("applying an update installs packages when they are missing, whatever changed", async () => {
+test("applying an update defers npm when packages are missing on Windows", async () => {
   const run = await fakeUpdateRun({ changed: ["src/main.js"], platform: "win32", packagesReady: false });
-  assert.equal(run.npmRuns(), 1);
+  assert.equal(run.npmRuns(), 0);
+  assert.equal(run.value.deferredNpm, true);
+  assert.equal(hasPendingNpmInstall(run.root), true);
 });
 
 test("a failed checkout to main tip stops the update before anything is installed", async () => {
@@ -605,6 +611,7 @@ test("a failed checkout to main tip stops the update before anything is installe
   await assert.rejects(
     applyGitUpdate(root, {
       platform: "win32",
+      stopHoldersFn: async () => ({ stopped: [] }),
       runGitFn: async (args) => {
         if (args[0] === "checkout") {
           throw new Error("error: Your local changes to the following files would be overwritten by checkout");

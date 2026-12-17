@@ -84,6 +84,9 @@ test("a failed update says Tools still works and what to do next", () => {
   assert.match(win, /Setup again/);
   assert.match(win, /Reason: line two line three line four/);
   assert.match(updateFailedDetail("boom", "linux"), /install-manjaro\.sh/);
+  const locked = updateFailedDetail(new Error("Can't access labels: being used by another process"), "win32");
+  assert.match(locked, /orphan Labels/);
+  assert.match(locked, /labels\\server\.mjs/);
 });
 
 test("About says whether labels can print", () => {
