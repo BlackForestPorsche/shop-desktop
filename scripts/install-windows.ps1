@@ -103,12 +103,23 @@ $iconLocation = if (Test-Path $brandIcon) {
 # Prefer VBS launchers: they always pass `electron .` with WorkingDirectory = checkout.
 # Pointing a shortcut at electron.exe with a bad/missing app path opens the default
 # Electron welcome page instead of Black Forest Tools.
+#
+# Start Menu / Desktop TargetPath must be an .exe (wscript.exe), not the .vbs file.
+# Windows Start search often skips shortcuts whose TargetPath is a script — Cap'n
+# symptom: Tools installed but "not searchable in Start". Same pattern as the
+# HKCU Run key in enable-tools-autostart.ps1.
+$wscriptExe = Join-Path $env:SystemRoot "System32\wscript.exe"
+if (-not (Test-Path -LiteralPath $wscriptExe)) { $wscriptExe = "wscript.exe" }
+
 if ((Test-Path $LaunchTools) -and (Test-Path $electronExe)) {
-  $launchTarget = $LaunchTools
-  $toolsArgs = ""
-  $widgetArgs = ""
-  $widgetTarget = $LaunchWidget
-  if (-not (Test-Path $widgetTarget)) { $widgetTarget = $LaunchTools; $widgetArgs = "--widget" }
+  $launchTarget = $wscriptExe
+  $toolsArgs = "//nologo `"$LaunchTools`""
+  $widgetTarget = $wscriptExe
+  if (Test-Path $LaunchWidget) {
+    $widgetArgs = "//nologo `"$LaunchWidget`""
+  } else {
+    $widgetArgs = "//nologo `"$LaunchTools`" --widget"
+  }
 } elseif (Test-Path $electronExe) {
   # Fallback if VBS files are missing: electron.exe with "." (not a bare absolute PathInfo).
   $launchTarget = $electronExe

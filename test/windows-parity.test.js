@@ -285,6 +285,9 @@ test("Windows install scripts launch via VBS (electron .) and include the widget
   assert.match(install, /assets\\icon\.ico/);
   assert.match(install, /wscript\.exe/);
   assert.match(install, /background-update\.vbs/);
+  // Start Menu TargetPath must be wscript.exe — bare .vbs TargetPath is often not searchable.
+  assert.match(install, /\$launchTarget\s*=\s*\$wscriptExe/);
+  assert.match(install, /\/\/nologo `"\$LaunchTools`"/);
   assert.doesNotMatch(install, /\$toolsArgs\s*=\s*"`"\$Root`""/);
   assert.doesNotMatch(install, /-WindowStyle Hidden/);
   const launchTools = fs.readFileSync(path.join(root, "scripts", "launch-tools.vbs"), "utf8");
@@ -299,6 +302,9 @@ test("Windows install scripts launch via VBS (electron .) and include the widget
   assert.match(bootstrap, /archive\/refs\/heads\/main\.zip/);
   assert.match(bootstrap, /Sync-FromZipball/);
   assert.match(bootstrap, /Optional/);
+  // Elevated Setup lands shortcuts in the wrong profile — warn before install.
+  assert.match(bootstrap, /WARNING: Setup is running as Administrator/);
+  assert.match(bootstrap, /Start Menu shortcut missing after install/);
   const installWin = fs.readFileSync(path.join(root, "scripts", "install-windows.ps1"), "utf8");
   assert.match(installWin, /Git not on PATH/);
   assert.doesNotMatch(installWin, /throw "Install Git for Windows/);
@@ -314,13 +320,20 @@ test("Windows install scripts launch via VBS (electron .) and include the widget
   assert.match(updatePs1, /install-windows\.ps1/);
   assert.match(fs.readFileSync(path.join(root, "scripts", "uninstall-windows.ps1"), "utf8"), /BlackForestShopDesktopUpdate/);
   assert.match(fs.readFileSync(path.join(root, "scripts", "remove-reinstall-windows.ps1"), "utf8"), /Black\.Forest\.Tools-Setup\.exe/);
-  assert.match(fs.readFileSync(path.join(root, "src", "shell-update.js"), "utf8"), /windowsRelaunchSpec/);
+  const shellUpdate = fs.readFileSync(path.join(root, "src", "shell-update.js"), "utf8");
+  assert.match(shellUpdate, /windowsRelaunchSpec/);
+  // Check for updates → Update and restart must refresh Start Menu (same as Setup / task).
+  assert.match(shellUpdate, /function refreshWindowsShortcuts/);
+  assert.match(shellUpdate, /onStep\("shortcuts"\)/);
+  assert.match(shellUpdate, /install-windows\.ps1/);
   assert.match(fs.readFileSync(path.join(root, "src", "main.js"), "utf8"), /setAppUserModelId\("com\.blackforestautomotive\.tools"\)/);
   const updateVbs = fs.readFileSync(path.join(root, "scripts", "background-update.vbs"), "utf8");
   assert.match(updateVbs, /sh\.Run cmd, 0, True/);
   const autostart = fs.readFileSync(path.join(root, "scripts", "enable-tools-autostart.ps1"), "utf8");
   assert.match(autostart, /assets\\icon\.ico/);
   assert.match(autostart, /launch-tools\.vbs/);
+  assert.match(autostart, /\$target\s*=\s*\$wscriptExe/);
+  assert.match(autostart, /\/\/nologo `"\$LaunchTools`"/);
 });
 
 function findPwsh() {

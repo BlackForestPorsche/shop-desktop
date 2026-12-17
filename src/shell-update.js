@@ -720,6 +720,45 @@ async function landGitTip(
   return { beforeUpstream: upstream, after };
 }
 
+/**
+ * Rewrite Start Menu / Desktop / update-task shortcuts after a Windows git update.
+ * Same script as Setup and the 30-minute task (`install-windows.ps1 -NoAutostart`).
+ * Keeps TargetPath on wscript.exe so Start search stays indexable after Update and restart.
+ * Non-fatal: a shortcut refresh failure must not roll back a landed tip.
+ */
+function refreshWindowsShortcuts(
+  root,
+  {
+    platform = process.platform,
+    spawnSyncFn = spawnSync,
+    exists = fs.existsSync,
+  } = {},
+) {
+  if (platform !== "win32") return { ran: false, reason: "not-windows" };
+  const script = path.join(root, "scripts", "install-windows.ps1");
+  if (!exists(script)) return { ran: false, reason: "missing-script" };
+  const result = spawnSyncFn(
+    "powershell.exe",
+    ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-NoAutostart"],
+    {
+      cwd: root,
+      windowsHide: true,
+      encoding: "utf8",
+      timeout: 180_000,
+    },
+  );
+  const code = result && typeof result.status === "number" ? result.status : 1;
+  if (code !== 0) {
+    return {
+      ran: true,
+      ok: false,
+      code,
+      stderr: String((result && result.stderr) || "").slice(0, 500),
+    };
+  }
+  return { ran: true, ok: true };
+}
+
 async function applyGitUpdate(
   root,
   {
@@ -729,6 +768,7 @@ async function applyGitUpdate(
     runGitFn = (args) => runGitAsync(root, args, { timeoutMs: 120_000 }),
     runNpmFn = () => runNpmInstallAsync(root),
     packagesReadyFn = () => fs.existsSync(path.join(root, "node_modules", "electron")),
+    refreshShortcutsFn = null,
     onStep = () => {},
   } = {},
 ) {
@@ -753,20 +793,44 @@ async function applyGitUpdate(
   }
   if (!needsNpm && !packagesReadyFn()) needsNpm = true;
 
-  if (!needsNpm) {
-    return { mode: "git", applied: true, deferredNpm: false, npmInstalled: false };
+  let npmInstalled = false;
+  let deferredNpm = false;
+
+  if (needsNpm) {
+    if (platform === "linux") {
+      // The launcher installs after Electron has quit, so the running binary is
+      // never overwritten mid-flight.
+      markPendingNpmInstall(root);
+      deferredNpm = true;
+    } else {
+      onStep("install");
+      await runNpmFn();
+      npmInstalled = true;
+    }
   }
 
-  if (platform === "linux") {
-    // The launcher installs after Electron has quit, so the running binary is
-    // never overwritten mid-flight.
-    markPendingNpmInstall(root);
-    return { mode: "git", applied: true, deferredNpm: true, npmInstalled: false };
+  // Windows: always refresh shortcuts after a successful tip land so Check for
+  // updates → Update and restart rewrites Start Menu the same way Setup / the
+  // 30-minute task do (wscript.exe TargetPath, not a bare .vbs).
+  if (platform === "win32") {
+    onStep("shortcuts");
+    const refresh =
+      typeof refreshShortcutsFn === "function"
+        ? refreshShortcutsFn
+        : () => refreshWindowsShortcuts(root, { platform });
+    try {
+      await Promise.resolve(refresh());
+    } catch {
+      // Non-fatal — tip already landed; Cap'n can still run Setup / install-windows.ps1.
+    }
   }
 
-  onStep("install");
-  await runNpmFn();
-  return { mode: "git", applied: true, deferredNpm: false, npmInstalled: true };
+  return {
+    mode: "git",
+    applied: true,
+    deferredNpm,
+    npmInstalled,
+  };
 }
 
 /** Linux: relaunch argv so ensure-electron / pending npm run before Electron starts. */
@@ -905,6 +969,7 @@ module.exports = {
   checkShellUpdate,
   landGitTip,
   applyGitUpdate,
+  refreshWindowsShortcuts,
   changesNeedNpmInstall,
   linuxRelaunchSpec,
   windowsRelaunchSpec,
