@@ -69,6 +69,33 @@ function Invoke-SetupGit {
   return $LASTEXITCODE
 }
 
+# Labels runs as part of Tools (labels/server.mjs, often electron-as-node).
+# Zip replace / git update must stop Tools + Labels or Windows locks shop-desktop\labels.
+function Stop-ShopDesktopProcesses {
+  Write-Step "Stopping Black Forest Tools and Labels (unlock install folder)..."
+  $stopped = 0
+  try {
+    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
+      $cmd = $_.CommandLine
+      if (-not $cmd) { return }
+      $isLabels = ($cmd -match 'labels[\\/]+server\.mjs') -or ($cmd -match 'label-connect[\\/]+server\.mjs')
+      $isTools = ($cmd -match 'shop-desktop') -or ($cmd -match 'Black Forest')
+      if (-not ($isLabels -or $isTools)) { return }
+      if ($_.ProcessId -eq $PID) { return }
+      try {
+        Write-Host "Stopping PID $($_.ProcessId)..."
+        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+        $stopped++
+      } catch { }
+    }
+  } catch { }
+  if ($stopped -gt 0) {
+    Start-Sleep -Milliseconds 800
+  } else {
+    Write-Host "No running Tools/Labels processes found."
+  }
+}
+
 function Sync-FromZipball {
   Write-Step "Downloading latest Tools zip (no git required)..."
   $zipPath = Join-Path $env:TEMP ("BlackForestTools-main-" + [Guid]::NewGuid().ToString("n") + ".zip")
@@ -85,12 +112,22 @@ function Sync-FromZipball {
     if (-not $inner) { throw "Zip had no folder inside" }
 
     if (Test-Path -LiteralPath $Target) {
+      Stop-ShopDesktopProcesses
       Write-Host "Replacing existing install at $Target"
       Remove-Item -LiteralPath $Target -Recurse -Force -ErrorAction SilentlyContinue
       if (Test-Path -LiteralPath $Target) {
+        Start-Sleep -Milliseconds 600
+        Stop-ShopDesktopProcesses
+        Remove-Item -LiteralPath $Target -Recurse -Force -ErrorAction SilentlyContinue
+      }
+      if (Test-Path -LiteralPath $Target) {
         $bak = "$Target.bak-$(Get-Date -Format 'yyyyMMddHHmmss')"
-        Write-Host "Some files locked; moving aside to $bak"
-        Move-Item -LiteralPath $Target -Destination $bak -Force
+        Write-Host "Some files still locked; moving aside to $bak"
+        try {
+          Move-Item -LiteralPath $Target -Destination $bak -Force
+        } catch {
+          throw "Cannot replace $Target (labels or Tools still locking files). Quit Black Forest Tools (Labels stops with it), then run Setup again. Detail: $($_.Exception.Message)"
+        }
       }
     }
     New-Item -ItemType Directory -Force -Path $Target | Out-Null
@@ -192,6 +229,11 @@ try {
   # Node is required (npm install + electron). Git is optional.
   Ensure-Cmd -Name "npm" -WingetId "OpenJS.NodeJS.LTS" -HintUrl "https://nodejs.org" | Out-Null
   Ensure-Cmd -Name "git" -WingetId "Git.Git" -HintUrl "https://git-scm.com" -Optional | Out-Null
+
+  # Unlock shop-desktop (and labels/) before git or zip replace.
+  if (Test-Path -LiteralPath $Target) {
+    Stop-ShopDesktopProcesses
+  }
 
   $synced = $false
   if (Test-Path (Join-Path $Target ".git")) {

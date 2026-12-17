@@ -25,17 +25,20 @@ function Write-Step([string]$Message) {
   if (-not $Quiet) { Write-Host $Message }
 }
 
-# Stop running Tools / widget windows so files unlock for delete.
-Get-Process -Name "electron" -ErrorAction SilentlyContinue | ForEach-Object {
+# Stop Tools + Labels (Labels is part of Tools) so files unlock for delete.
+Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
+  $cmd = $_.CommandLine
+  if (-not $cmd) { return }
+  $isLabels = ($cmd -match 'labels[\\/]+server\.mjs') -or ($cmd -match 'label-connect[\\/]+server\.mjs')
+  $isTools = ($cmd -match 'shop-desktop') -or ($cmd -match 'Black Forest')
+  if (-not ($isLabels -or $isTools)) { return }
+  if ($_.ProcessId -eq $PID) { return }
   try {
-    $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)" -ErrorAction SilentlyContinue).CommandLine
-    if ($cmd -and ($cmd -match "shop-desktop" -or $cmd -match "Black Forest")) {
-      Write-Step "Stopping PID $($_.Id)..."
-      Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
-    }
+    Write-Step "Stopping PID $($_.ProcessId)..."
+    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
   } catch { }
 }
-Start-Sleep -Milliseconds 400
+Start-Sleep -Milliseconds 800
 
 $disable = Join-Path $PSScriptRoot "disable-tools-autostart.ps1"
 if (Test-Path $disable) {
