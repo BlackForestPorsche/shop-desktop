@@ -69,7 +69,66 @@ function Invoke-SetupGit {
   return $LASTEXITCODE
 }
 
+# HARD stop only (taskkill /F /T). Labels stays up after Tools quits for Desk print
+# (orphan node.exe / electron.exe). Cap'n: Setup must kill these BEFORE zip/npm/replace.
+function Stop-ShopDesktopProcesses {
+  param(
+    [string]$InstallRoot = $Target,
+    [int]$Rounds = 3
+  )
+  $root = $InstallRoot
+  try { $root = [IO.Path]::GetFullPath($InstallRoot).TrimEnd('\', '/') } catch { }
+  Write-Step "Hard-stopping Tools, Electron, and Labels under $root (taskkill /F /T)..."
+  $total = 0
+  for ($round = 1; $round -le $Rounds; $round++) {
+    $hit = @{}
+    try {
+      Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
+        $procId = $_.ProcessId
+        if (-not $procId -or $procId -eq $PID) { return }
+        $cmd = [string]$_.CommandLine
+        $exe = [string]$_.ExecutablePath
+        $name = [string]$_.Name
+        $ours = $false
+        if ($cmd -match 'labels[\\/]+server\.mjs' -or $cmd -match 'label-connect[\\/]+server\.mjs') { $ours = $true }
+        if ($cmd -match 'shop-desktop' -or $cmd -match 'Black Forest') { $ours = $true }
+        if ($root -and $cmd -and ($cmd.IndexOf($root, [StringComparison]::OrdinalIgnoreCase) -ge 0)) { $ours = $true }
+        if ($exe -and $root -and $exe.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { $ours = $true }
+        if ($exe -and ($exe -match '[\\/]shop-desktop[\\/]')) { $ours = $true }
+        if (-not $ours -and $name -match '^(?i:electron|node)\.exe$' -and $exe -and $root -and $exe.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
+          $ours = $true
+        }
+        if ($ours) { $hit[$procId] = $name }
+      }
+    } catch { }
+    foreach ($procName in @("electron", "node")) {
+      Get-Process -Name $procName -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.Id -eq $PID) { return }
+        try {
+          $p = [string]$_.Path
+          if ($p -and $root -and $p.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
+            $hit[$_.Id] = $procName
+          }
+        } catch { }
+      }
+    }
+    if ($hit.Count -eq 0) {
+      if ($round -eq 1 -and $total -eq 0) { Write-Host "No Tools/Electron/Labels holders found." }
+      break
+    }
+    foreach ($procId in @($hit.Keys)) {
+      Write-Host "taskkill /F /T PID $procId ($($hit[$procId]))"
+      try { & taskkill.exe /PID $procId /T /F 2>$null | Out-Null } catch { }
+      $total++
+    }
+    Start-Sleep -Milliseconds 900
+  }
+  if ($total -gt 0) { Write-Host "Hard-stopped $total process tree(s)." }
+}
+
 function Sync-FromZipball {
+  # Cap'n: kill holders BEFORE Expand-Archive / Replace - not after the zip bar.
+  Stop-ShopDesktopProcesses
   Write-Step "Downloading latest Tools zip (no git required)..."
   $zipPath = Join-Path $env:TEMP ("BlackForestTools-main-" + [Guid]::NewGuid().ToString("n") + ".zip")
   $extractRoot = Join-Path $env:TEMP ("BlackForestTools-extract-" + [Guid]::NewGuid().ToString("n"))
@@ -85,12 +144,22 @@ function Sync-FromZipball {
     if (-not $inner) { throw "Zip had no folder inside" }
 
     if (Test-Path -LiteralPath $Target) {
+      Stop-ShopDesktopProcesses
       Write-Host "Replacing existing install at $Target"
       Remove-Item -LiteralPath $Target -Recurse -Force -ErrorAction SilentlyContinue
       if (Test-Path -LiteralPath $Target) {
+        Start-Sleep -Milliseconds 700
+        Stop-ShopDesktopProcesses
+        Remove-Item -LiteralPath $Target -Recurse -Force -ErrorAction SilentlyContinue
+      }
+      if (Test-Path -LiteralPath $Target) {
         $bak = "$Target.bak-$(Get-Date -Format 'yyyyMMddHHmmss')"
-        Write-Host "Some files locked; moving aside to $bak"
-        Move-Item -LiteralPath $Target -Destination $bak -Force
+        Write-Host "Some files still locked; moving aside to $bak"
+        try {
+          Move-Item -LiteralPath $Target -Destination $bak -Force
+        } catch {
+          throw "Cannot replace $Target (still locked after taskkill). In Task Manager end node.exe and electron.exe under shop-desktop, close Explorer on that folder, then run Setup again. Detail: $($_.Exception.Message)"
+        }
       }
     }
     New-Item -ItemType Directory -Force -Path $Target | Out-Null
@@ -189,9 +258,14 @@ try {
     }
   } catch { }
 
+  # Cap'n: hard-stop BEFORE winget/git/zip/npm touch the install folder.
+  Stop-ShopDesktopProcesses
+
   # Node is required (npm install + electron). Git is optional.
   Ensure-Cmd -Name "npm" -WingetId "OpenJS.NodeJS.LTS" -HintUrl "https://nodejs.org" | Out-Null
   Ensure-Cmd -Name "git" -WingetId "Git.Git" -HintUrl "https://git-scm.com" -Optional | Out-Null
+
+  Stop-ShopDesktopProcesses
 
   $synced = $false
   if (Test-Path (Join-Path $Target ".git")) {
@@ -204,6 +278,7 @@ try {
     Sync-FromZipball
   }
 
+  Stop-ShopDesktopProcesses
   Write-Step "npm install (this can take several minutes)..."
   Invoke-NpmInstall -WorkDir $Target
 

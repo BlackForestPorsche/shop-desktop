@@ -60,7 +60,8 @@ function New-Shortcut {
     [string]$Arguments = "",
     [string]$WorkingDirectory = $Root,
     [string]$IconLocation = "",
-    [string]$Description = ""
+    [string]$Description = "",
+    [string]$AppUserModelId = ""
   )
   $shell = New-Object -ComObject WScript.Shell
   $sc = $shell.CreateShortcut($Path)
@@ -70,6 +71,83 @@ function New-Shortcut {
   if ($IconLocation) { $sc.IconLocation = $IconLocation }
   if ($Description) { $sc.Description = $Description }
   $sc.Save()
+  if ($AppUserModelId) {
+    Set-ShortcutAppUserModelId -Path $Path -AppUserModelId $AppUserModelId
+  }
+}
+
+# Stamp System.AppUserModel.ID on .lnk so taskbar Pin uses this shortcut (with
+# app path args) instead of bare electron.exe -> "Welcome to Electron".
+function Set-ShortcutAppUserModelId {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path,
+    [Parameter(Mandatory = $true)][string]$AppUserModelId
+  )
+  if (-not (Test-Path -LiteralPath $Path)) { return }
+  $full = (Resolve-Path -LiteralPath $Path).Path
+  try {
+    if (-not ("BfTools.ShortcutAumid" -as [type])) {
+      Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+namespace BfTools {
+  [StructLayout(LayoutKind.Sequential, Pack = 4)]
+  public struct PropertyKey {
+    public Guid fmtid;
+    public uint pid;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct PropVariant {
+    public ushort vt;
+    public ushort wReserved1;
+    public ushort wReserved2;
+    public ushort wReserved3;
+    public IntPtr pointerValue;
+  }
+
+  [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  public interface IPropertyStore {
+    void GetCount(out uint cProps);
+    void GetAt(uint iProp, out PropertyKey pkey);
+    void GetValue(ref PropertyKey key, out PropVariant pv);
+    void SetValue(ref PropertyKey key, ref PropVariant pv);
+    void Commit();
+  }
+
+  public static class ShortcutAumid {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    static extern void SHGetPropertyStoreFromParsingName(
+      string pszPath, IntPtr pbc, uint flags, ref Guid riid, out IPropertyStore propertyStore);
+
+    public static void Set(string lnkPath, string aumid) {
+      Guid iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+      IPropertyStore store;
+      // GPS_READWRITE = 2
+      SHGetPropertyStoreFromParsingName(lnkPath, IntPtr.Zero, 2, ref iid, out store);
+      PropertyKey key = new PropertyKey {
+        fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),
+        pid = 5
+      };
+      PropVariant value = new PropVariant();
+      value.vt = 31; // VT_LPWSTR
+      value.pointerValue = Marshal.StringToCoTaskMemUni(aumid);
+      try {
+        store.SetValue(ref key, ref value);
+        store.Commit();
+      } finally {
+        Marshal.FreeCoTaskMem(value.pointerValue);
+      }
+    }
+  }
+}
+"@
+    }
+    [BfTools.ShortcutAumid]::Set($full, $AppUserModelId)
+  } catch {
+    Write-Host "Note: could not stamp AppUserModelID on $Path ($($_.Exception.Message))"
+  }
 }
 
 Ensure-Git
@@ -119,13 +197,17 @@ if (Test-Path $electronExe) {
   $widgetTarget = $launchTarget
 }
 
+$toolsAumid = "com.blackforestautomotive.tools"
+$widgetAumid = "com.blackforestautomotive.shop-widget"
+
 New-Shortcut `
   -Path (Join-Path $StartMenu "Black Forest Tools.lnk") `
   -TargetPath $launchTarget `
   -Arguments $toolsArgs `
   -WorkingDirectory $Root `
   -IconLocation $iconLocation `
-  -Description "Live window for shop.blackforestautomotive.com"
+  -Description "Live window for shop.blackforestautomotive.com" `
+  -AppUserModelId $toolsAumid
 
 New-Shortcut `
   -Path (Join-Path $Desktop "Black Forest Tools.lnk") `
@@ -133,7 +215,8 @@ New-Shortcut `
   -Arguments $toolsArgs `
   -WorkingDirectory $Root `
   -IconLocation $iconLocation `
-  -Description "Live window for shop.blackforestautomotive.com"
+  -Description "Live window for shop.blackforestautomotive.com" `
+  -AppUserModelId $toolsAumid
 
 New-Shortcut `
   -Path (Join-Path $StartMenu "Black Forest Shop Widget.lnk") `
@@ -141,7 +224,8 @@ New-Shortcut `
   -Arguments $widgetArgs `
   -WorkingDirectory $Root `
   -IconLocation $iconLocation `
-  -Description "Shop widget windows (lot / book-today / notes)"
+  -Description "Shop widget windows (lot / book-today / notes)" `
+  -AppUserModelId $widgetAumid
 
 New-Shortcut `
   -Path (Join-Path $Desktop "Black Forest Shop Widget.lnk") `
@@ -149,7 +233,8 @@ New-Shortcut `
   -Arguments $widgetArgs `
   -WorkingDirectory $Root `
   -IconLocation $iconLocation `
-  -Description "Shop widget windows (lot / book-today / notes)"
+  -Description "Shop widget windows (lot / book-today / notes)" `
+  -AppUserModelId $widgetAumid
 
 # 30-minute user task that fast-forwards this git checkout (same spirit as Plasma timer).
 # Launch via wscript + background-update.vbs (window style 0). powershell.exe -WindowStyle

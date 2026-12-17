@@ -631,10 +631,85 @@ async function checkShellUpdate({
 }
 
 /**
+ * Windows: hard-stop (taskkill /F /T) every Tools/Electron/Labels holder under
+ * the install root except this PID. Cap'n: Update/Setup "in use" when node or
+ * orphan Labels still hold shop-desktop\labels or electron.exe.
+ */
+function stopWindowsUpdateHolders(
+  {
+    platform = process.platform,
+    selfPid = process.pid,
+    installRoot = "",
+    execFileSyncFn = (...args) => require("node:child_process").execFileSync(...args),
+  } = {},
+) {
+  if (platform !== "win32") return { stopped: [] };
+  const root = String(installRoot || "")
+    .replace(/'/g, "''")
+    .replace(/\\/g, "\\\\");
+  const ps = [
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    `$root = '${root}'`,
+    "$self = " + Number(selfPid),
+    "$ids = @{}",
+    "Get-CimInstance Win32_Process | ForEach-Object {",
+    "  $id = $_.ProcessId; if (-not $id -or $id -eq $self) { return }",
+    "  $cmd = [string]$_.CommandLine; $exe = [string]$_.ExecutablePath; $name = [string]$_.Name",
+    "  $ours = $false",
+    "  if ($cmd -match 'labels[\\\\/]+server\\.mjs' -or $cmd -match 'label-connect[\\\\/]+server\\.mjs') { $ours = $true }",
+    "  if ($cmd -match 'shop-desktop' -or $cmd -match 'Black Forest') { $ours = $true }",
+    "  if ($root -and $cmd -and ($cmd.IndexOf($root, [StringComparison]::OrdinalIgnoreCase) -ge 0)) { $ours = $true }",
+    "  if ($exe -and $root -and $exe.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { $ours = $true }",
+    "  if ($ours) { $ids[$id] = $true }",
+    "}",
+    "foreach ($n in @('electron','node')) {",
+    "  Get-Process -Name $n -ErrorAction SilentlyContinue | ForEach-Object {",
+    "    if ($_.Id -eq $self) { return }",
+    "    try {",
+    "      $p = [string]$_.Path",
+    "      if ($p -and $root -and $p.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { $ids[$_.Id] = $true }",
+    "    } catch {}",
+    "  }",
+    "}",
+    "$ids.Keys | ForEach-Object { $_ }",
+  ].join("; ");
+  let stdout = "";
+  try {
+    stdout = String(
+      execFileSyncFn(
+        "powershell.exe",
+        ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+        { encoding: "utf8", windowsHide: true, timeout: 20_000 },
+      ) || "",
+    );
+  } catch {
+    return { stopped: [] };
+  }
+  const stopped = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    const pid = Number(String(line || "").trim());
+    if (!Number.isInteger(pid) || pid <= 0 || pid === selfPid) continue;
+    try {
+      execFileSyncFn("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 8_000,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      stopped.push(pid);
+    } catch {
+      // already gone
+    }
+  }
+  return { stopped };
+}
+
+/**
  * Apply a git-checkout update.
- * On Linux, only pull + flag pending npm — the launcher runs npm after quit so the
- * live Electron binary is not deleted mid-download (that produced "Could not download
- * the window runtime" on relaunch). Windows still installs before relaunch.
+ * On Linux and Windows, only pull + flag pending npm — the launcher runs npm
+ * after quit so the live Electron binary is not deleted mid-download (Windows:
+ * "file in use" / Cap'n "desktop is in use"; Linux: "Could not download the
+ * window runtime" on relaunch).
  */
 /**
  * Files that decide what npm installs. When an update touches none of them the
@@ -769,10 +844,22 @@ async function applyGitUpdate(
     runNpmFn = () => runNpmInstallAsync(root),
     packagesReadyFn = () => fs.existsSync(path.join(root, "node_modules", "electron")),
     refreshShortcutsFn = null,
+    stopHoldersFn = null,
     onStep = () => {},
   } = {},
 ) {
   onStep("download");
+  if (platform === "win32") {
+    const stop =
+      typeof stopHoldersFn === "function"
+        ? stopHoldersFn
+        : () => stopWindowsUpdateHolders({ platform, installRoot: root });
+    try {
+      await Promise.resolve(stop());
+    } catch {
+      // best-effort — git may still fail with a clear "in use" reason
+    }
+  }
   let before = "";
   try {
     before = normalizeSha(await runGitFn(["rev-parse", "HEAD"]));
@@ -797,9 +884,9 @@ async function applyGitUpdate(
   let deferredNpm = false;
 
   if (needsNpm) {
-    if (platform === "linux") {
-      // The launcher installs after Electron has quit, so the running binary is
-      // never overwritten mid-flight.
+    if (platform === "linux" || platform === "win32") {
+      // Launcher (bash / launch-tools.vbs) installs after Electron has quit so
+      // electron.exe is never overwritten while Tools/widget still hold it.
       markPendingNpmInstall(root);
       deferredNpm = true;
     } else {
@@ -969,6 +1056,7 @@ module.exports = {
   checkShellUpdate,
   landGitTip,
   applyGitUpdate,
+  stopWindowsUpdateHolders,
   refreshWindowsShortcuts,
   changesNeedNpmInstall,
   linuxRelaunchSpec,

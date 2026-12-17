@@ -575,6 +575,11 @@ async function checkForShellUpdate({ interactive }) {
         if (!restartOnly) {
           const progress = openUpdateProgress(mainWindow, { BrowserWindow });
           try {
+            // Labels stays up after quit for Desk print; unlock labels\ before git.
+            if (labelsServerHandle) {
+              stopLabelsServer(labelsServerHandle, { force: true });
+              labelsServerHandle = null;
+            }
             await applyGitUpdate(gitRoot);
           } finally {
             progress.close();
@@ -590,7 +595,7 @@ async function checkForShellUpdate({ interactive }) {
         return;
       }
 
-      // Linux: menu launcher runs pending npm + ensure-electron after quit.
+      // Linux/Windows: launcher runs pending npm after quit (electron.exe unlocked).
       // If this process was Portable but a Setup checkout exists, spawn that checkout.
       relaunchAfterGitUpdate(gitRoot, {
         runningRoot: APP_ROOT,

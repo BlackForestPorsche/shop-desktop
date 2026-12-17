@@ -25,17 +25,43 @@ function Write-Step([string]$Message) {
   if (-not $Quiet) { Write-Host $Message }
 }
 
-# Stop running Tools / widget windows so files unlock for delete.
-Get-Process -Name "electron" -ErrorAction SilentlyContinue | ForEach-Object {
-  try {
-    $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)" -ErrorAction SilentlyContinue).CommandLine
-    if ($cmd -and ($cmd -match "shop-desktop" -or $cmd -match "Black Forest")) {
-      Write-Step "Stopping PID $($_.Id)..."
-      Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+# HARD stop Tools/Electron/Labels (taskkill /F /T) so files unlock.
+$uninstallRoot = $Root
+try { $uninstallRoot = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/') } catch { }
+Write-Step "Hard-stopping Tools, Electron, and Labels under $uninstallRoot..."
+for ($round = 1; $round -le 3; $round++) {
+  $hit = @{}
+  Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
+    $procId = $_.ProcessId
+    if (-not $procId -or $procId -eq $PID) { return }
+    $cmd = [string]$_.CommandLine
+    $exe = [string]$_.ExecutablePath
+    $name = [string]$_.Name
+    $ours = $false
+    if ($cmd -match 'labels[\\/]+server\.mjs' -or $cmd -match 'label-connect[\\/]+server\.mjs') { $ours = $true }
+    if ($cmd -match 'shop-desktop' -or $cmd -match 'Black Forest') { $ours = $true }
+    if ($uninstallRoot -and $cmd -and ($cmd.IndexOf($uninstallRoot, [StringComparison]::OrdinalIgnoreCase) -ge 0)) { $ours = $true }
+    if ($exe -and $uninstallRoot -and $exe.StartsWith($uninstallRoot, [StringComparison]::OrdinalIgnoreCase)) { $ours = $true }
+    if ($ours) { $hit[$procId] = $name }
+  }
+  foreach ($procName in @("electron", "node")) {
+    Get-Process -Name $procName -ErrorAction SilentlyContinue | ForEach-Object {
+      if ($_.Id -eq $PID) { return }
+      try {
+        $p = [string]$_.Path
+        if ($p -and $uninstallRoot -and $p.StartsWith($uninstallRoot, [StringComparison]::OrdinalIgnoreCase)) {
+          $hit[$_.Id] = $procName
+        }
+      } catch { }
     }
-  } catch { }
+  }
+  if ($hit.Count -eq 0) { break }
+  foreach ($procId in @($hit.Keys)) {
+    Write-Step "taskkill /F /T PID $procId ($($hit[$procId]))"
+    try { & taskkill.exe /PID $procId /T /F 2>$null | Out-Null } catch { }
+  }
+  Start-Sleep -Milliseconds 900
 }
-Start-Sleep -Milliseconds 400
 
 $disable = Join-Path $PSScriptRoot "disable-tools-autostart.ps1"
 if (Test-Path $disable) {

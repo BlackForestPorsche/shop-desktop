@@ -54,11 +54,14 @@ function gitUpdateDetail(info, { restartOnly = false, what = PRODUCT } = {}) {
 
 function updateFailedDetail(error, platform = process.platform) {
   const reason = error instanceof Error ? error.message : String(error || "The update failed.");
+  const inUse = /in use|being used by another process|EPERM|EBUSY|EACCES/i.test(reason);
   return [
     `${PRODUCT} is still on the version it had, and keeps working.`,
     "Choose Settings → Check for updates to try again.",
     platform === "win32"
-      ? `If it keeps failing, run ${PRODUCT} Setup again on this computer.`
+      ? inUse
+        ? "Windows locked a file under shop-desktop (often orphan Labels: node.exe or electron.exe with labels\\server.mjs). End those in Task Manager, or run Tools Setup again."
+        : `If it keeps failing, run ${PRODUCT} Setup again on this computer.`
       : "If it keeps failing, run scripts/install-manjaro.sh in the shop-desktop folder again.",
     "",
     `Reason: ${reason.trim().split("\n").slice(-3).join(" ")}`,
