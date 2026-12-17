@@ -319,9 +319,11 @@ test("Windows install scripts launch via VBS (electron .) and include the widget
   assert.match(bootstrap, /SETUP FAILED/);
   assert.match(bootstrap, /Wait-SetupClose/);
   assert.match(bootstrap, /Invoke-NpmInstall/);
-  // Labels is part of Tools; Setup must stop both before replacing shop-desktop.
+  // Labels is part of Tools but can outlive the Tools window; Setup must kill orphans.
   assert.match(bootstrap, /Stop-ShopDesktopProcesses/);
   assert.match(bootstrap, /labels\[\\\\\/\]\+server/);
+  assert.match(bootstrap, /orphan Labels/);
+  assert.match(bootstrap, /taskkill\.exe/);
   assert.doesNotMatch(bootstrap, /[^\x00-\x7F]/);
   const compileSetup = fs.readFileSync(path.join(root, "scripts", "compile-windows-setup.ps1"), "utf8");
   assert.match(compileSetup, /UTF8Encoding\(true\)/);

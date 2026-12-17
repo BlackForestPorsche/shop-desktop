@@ -69,10 +69,11 @@ function Invoke-SetupGit {
   return $LASTEXITCODE
 }
 
-# Labels runs as part of Tools (labels/server.mjs, often electron-as-node).
-# Zip replace / git update must stop Tools + Labels or Windows locks shop-desktop\labels.
+# Labels is part of Tools but intentionally stays up after Tools quits (Desk print).
+# On Windows that orphan is usually node.exe or electron.exe (ELECTRON_RUN_AS_NODE)
+# with labels\server.mjs - no Tools window. Setup must kill it before zip replace.
 function Stop-ShopDesktopProcesses {
-  Write-Step "Stopping Black Forest Tools and Labels (unlock install folder)..."
+  Write-Step "Stopping Black Forest Tools and orphan Labels (unlock install folder)..."
   $stopped = 0
   try {
     Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
@@ -82,9 +83,14 @@ function Stop-ShopDesktopProcesses {
       $isTools = ($cmd -match 'shop-desktop') -or ($cmd -match 'Black Forest')
       if (-not ($isLabels -or $isTools)) { return }
       if ($_.ProcessId -eq $PID) { return }
+      $procId = $_.ProcessId
       try {
-        Write-Host "Stopping PID $($_.ProcessId)..."
-        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+        Write-Host "Stopping PID $procId..."
+        # taskkill /T matches Labels restart path - detached Labels ignores soft kill.
+        $null = & taskkill.exe /PID $procId /T /F 2>$null
+        if ($LASTEXITCODE -ne 0) {
+          Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+        }
         $stopped++
       } catch { }
     }
@@ -126,7 +132,7 @@ function Sync-FromZipball {
         try {
           Move-Item -LiteralPath $Target -Destination $bak -Force
         } catch {
-          throw "Cannot replace $Target (labels or Tools still locking files). Quit Black Forest Tools (Labels stops with it), then run Setup again. Detail: $($_.Exception.Message)"
+          throw "Cannot replace $Target (labels folder locked). Labels often keeps running after Tools quits (node.exe or electron.exe with labels\server.mjs). In Task Manager end those, close File Explorer windows on shop-desktop, then run Setup again. Detail: $($_.Exception.Message)"
         }
       }
     }

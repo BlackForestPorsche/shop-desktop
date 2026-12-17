@@ -20,8 +20,8 @@ Write-Host "Black Forest Tools - Remove and reinstall"
 Write-Host "This removes the current install, then runs Setup again."
 Write-Host ""
 
-# Labels is part of Tools (labels/server.mjs). Stop Labels + Tools so
-# Remove-Item can delete shop-desktop\labels without "used by another process".
+# Labels is part of Tools but may outlive the Tools window (Desk print).
+# Kill orphan Labels (node/electron + labels\server.mjs) plus Tools.
 function Stop-ToolsProcesses {
   Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
     $cmd = $_.CommandLine
@@ -30,9 +30,13 @@ function Stop-ToolsProcesses {
     $isTools = ($cmd -match 'shop-desktop') -or ($cmd -match 'Black Forest')
     if (-not ($isLabels -or $isTools)) { return }
     if ($_.ProcessId -eq $PID) { return }
+    $procId = $_.ProcessId
     try {
-      Write-Host "Stopping PID $($_.ProcessId)..."
-      Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+      Write-Host "Stopping PID $procId..."
+      $null = & taskkill.exe /PID $procId /T /F 2>$null
+      if ($LASTEXITCODE -ne 0) {
+        Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+      }
     } catch { }
   }
   Start-Sleep -Milliseconds 800

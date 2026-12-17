@@ -25,7 +25,7 @@ function Write-Step([string]$Message) {
   if (-not $Quiet) { Write-Host $Message }
 }
 
-# Stop Tools + Labels (Labels is part of Tools) so files unlock for delete.
+# Stop Tools + orphan Labels (Labels often stays after Tools quits) so files unlock.
 Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
   $cmd = $_.CommandLine
   if (-not $cmd) { return }
@@ -33,9 +33,13 @@ Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
   $isTools = ($cmd -match 'shop-desktop') -or ($cmd -match 'Black Forest')
   if (-not ($isLabels -or $isTools)) { return }
   if ($_.ProcessId -eq $PID) { return }
+  $procId = $_.ProcessId
   try {
-    Write-Step "Stopping PID $($_.ProcessId)..."
-    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+    Write-Step "Stopping PID $procId..."
+    $null = & taskkill.exe /PID $procId /T /F 2>$null
+    if ($LASTEXITCODE -ne 0) {
+      Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+    }
   } catch { }
 }
 Start-Sleep -Milliseconds 800
