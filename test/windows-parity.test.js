@@ -285,11 +285,13 @@ test("Windows install scripts launch via VBS (electron .) and include the widget
   assert.match(install, /assets\\icon\.ico/);
   assert.match(install, /wscript\.exe/);
   assert.match(install, /background-update\.vbs/);
-  // Start Menu TargetPath must be wscript.exe — bare .vbs TargetPath is often not searchable.
-  assert.match(install, /\$launchTarget\s*=\s*\$wscriptExe/);
-  assert.match(install, /\/\/nologo `"\$LaunchTools`"/);
-  assert.doesNotMatch(install, /\$toolsArgs\s*=\s*"`"\$Root`""/);
+  // Start Menu TargetPath = electron.exe + absolute app path (searchable; no welcome page).
+  assert.match(install, /\$launchTarget\s*=\s*\$electronExe/);
+  assert.match(install, /\$toolsArgs\s*=\s*"`"\$Root`""/);
+  assert.match(install, /\$widgetArgs\s*=\s*"`"\$Root`" --widget"/);
   assert.doesNotMatch(install, /-WindowStyle Hidden/);
+  assert.match(install, /Black Forest Tools\.lnk/);
+  assert.match(install, /Black Forest Automotive/);
   const launchTools = fs.readFileSync(path.join(root, "scripts", "launch-tools.vbs"), "utf8");
   assert.match(launchTools, /electron\.exe/);
   assert.match(launchTools, /""" \./);
@@ -297,7 +299,7 @@ test("Windows install scripts launch via VBS (electron .) and include the widget
   assert.match(launchWidget, /--widget/);
   const bootstrap = fs.readFileSync(path.join(root, "scripts", "bootstrap-windows.ps1"), "utf8");
   assert.match(bootstrap, /launch-tools\.vbs/);
-  assert.match(bootstrap, /ArgumentList "\."/);
+  assert.match(bootstrap, /ArgumentList @\(\$Target\)/);
   // Cap'n: Setup alone must update without git (zipball fallback).
   assert.match(bootstrap, /archive\/refs\/heads\/main\.zip/);
   assert.match(bootstrap, /Sync-FromZipball/);
@@ -305,6 +307,12 @@ test("Windows install scripts launch via VBS (electron .) and include the widget
   // Elevated Setup lands shortcuts in the wrong profile — warn before install.
   assert.match(bootstrap, /WARNING: Setup is running as Administrator/);
   assert.match(bootstrap, /Start Menu shortcut missing after install/);
+  // Cap'n: Setup must launch Tools and print exact Start/Desktop names.
+  assert.match(bootstrap, /Launching Black Forest Tools/);
+  assert.match(bootstrap, /App name: Black Forest Tools/);
+  assert.match(bootstrap, /All apps -> Black Forest Automotive/);
+  assert.match(bootstrap, /explorer\.exe/);
+  assert.match(bootstrap, /-PassThru/);
   const installWin = fs.readFileSync(path.join(root, "scripts", "install-windows.ps1"), "utf8");
   assert.match(installWin, /Git not on PATH/);
   assert.doesNotMatch(installWin, /throw "Install Git for Windows/);
