@@ -466,6 +466,7 @@ function fakeUpdateRun({ changed, platform, packagesReady = true }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "bft-apply-"));
   const calls = [];
   let npmRuns = 0;
+  let shortcutRuns = 0;
   const steps = [];
   const sha = (ch) => ch.repeat(40);
   const tip = sha("b");
@@ -486,9 +487,21 @@ function fakeUpdateRun({ changed, platform, packagesReady = true }) {
       npmRuns += 1;
     },
     packagesReadyFn: () => packagesReady,
+    refreshShortcutsFn: async () => {
+      shortcutRuns += 1;
+      return { ran: true, ok: true };
+    },
     onStep: (step) => steps.push(step),
   });
-  return result.then((value) => ({ value, calls, npmRuns: () => npmRuns, steps, root, tip }));
+  return result.then((value) => ({
+    value,
+    calls,
+    npmRuns: () => npmRuns,
+    shortcutRuns: () => shortcutRuns,
+    steps,
+    root,
+    tip,
+  }));
 }
 
 test("applying an update never blocks: it awaits git and skips npm for code-only changes", async () => {
@@ -502,9 +515,33 @@ test("applying an update never blocks: it awaits git and skips npm for code-only
     `diff --name-only ${"a".repeat(40)} HEAD`,
   ]);
   assert.equal(run.npmRuns(), 0);
+  assert.equal(run.shortcutRuns(), 1);
   assert.equal(run.value.applied, true);
   assert.equal(run.value.npmInstalled, false);
-  assert.deepEqual(run.steps, ["download"]);
+  assert.deepEqual(run.steps, ["download", "shortcuts"]);
+});
+
+test("refreshWindowsShortcuts runs install-windows.ps1 -NoAutostart on win32", () => {
+  const { refreshWindowsShortcuts } = require("../src/shell-update");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "bft-refresh-"));
+  const script = path.join(root, "scripts", "install-windows.ps1");
+  fs.mkdirSync(path.dirname(script), { recursive: true });
+  fs.writeFileSync(script, "# test");
+  const calls = [];
+  const result = refreshWindowsShortcuts(root, {
+    platform: "win32",
+    exists: (p) => p === script,
+    spawnSyncFn: (file, args, opts) => {
+      calls.push({ file, args, cwd: opts && opts.cwd });
+      return { status: 0, stderr: "" };
+    },
+  });
+  assert.equal(result.ran, true);
+  assert.equal(result.ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].file, "powershell.exe");
+  assert.ok(calls[0].args.includes("-NoAutostart"));
+  assert.ok(calls[0].args.some((a) => String(a).endsWith("install-windows.ps1")));
 });
 
 test("applyGitUpdate lands origin/main even from a feature branch tip", async () => {
@@ -540,8 +577,9 @@ test("applyGitUpdate lands origin/main even from a feature branch tip", async ()
 test("applying an update on Windows installs packages when the manifests changed", async () => {
   const run = await fakeUpdateRun({ changed: ["package-lock.json"], platform: "win32" });
   assert.equal(run.npmRuns(), 1);
+  assert.equal(run.shortcutRuns(), 1);
   assert.equal(run.value.npmInstalled, true);
-  assert.deepEqual(run.steps, ["download", "install"]);
+  assert.deepEqual(run.steps, ["download", "install", "shortcuts"]);
 });
 
 test("applying an update on Linux leaves the package install to the launcher", async () => {

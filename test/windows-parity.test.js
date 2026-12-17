@@ -320,7 +320,12 @@ test("Windows install scripts launch via VBS (electron .) and include the widget
   assert.match(updatePs1, /install-windows\.ps1/);
   assert.match(fs.readFileSync(path.join(root, "scripts", "uninstall-windows.ps1"), "utf8"), /BlackForestShopDesktopUpdate/);
   assert.match(fs.readFileSync(path.join(root, "scripts", "remove-reinstall-windows.ps1"), "utf8"), /Black\.Forest\.Tools-Setup\.exe/);
-  assert.match(fs.readFileSync(path.join(root, "src", "shell-update.js"), "utf8"), /windowsRelaunchSpec/);
+  const shellUpdate = fs.readFileSync(path.join(root, "src", "shell-update.js"), "utf8");
+  assert.match(shellUpdate, /windowsRelaunchSpec/);
+  // Check for updates → Update and restart must refresh Start Menu (same as Setup / task).
+  assert.match(shellUpdate, /function refreshWindowsShortcuts/);
+  assert.match(shellUpdate, /onStep\("shortcuts"\)/);
+  assert.match(shellUpdate, /install-windows\.ps1/);
   assert.match(fs.readFileSync(path.join(root, "src", "main.js"), "utf8"), /setAppUserModelId\("com\.blackforestautomotive\.tools"\)/);
   const updateVbs = fs.readFileSync(path.join(root, "scripts", "background-update.vbs"), "utf8");
   assert.match(updateVbs, /sh\.Run cmd, 0, True/);
