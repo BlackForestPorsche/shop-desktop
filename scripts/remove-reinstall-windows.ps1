@@ -16,7 +16,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-Write-Host "Black Forest Tools — Remove and reinstall"
+Write-Host "Black Forest Tools - Remove and reinstall"
 Write-Host "This removes the current install, then runs Setup again."
 Write-Host ""
 
