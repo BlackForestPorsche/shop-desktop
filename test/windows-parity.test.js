@@ -304,7 +304,7 @@ test("Windows install scripts launch via VBS (electron .) and include the widget
   assert.match(bootstrap, /archive\/refs\/heads\/main\.zip/);
   assert.match(bootstrap, /Sync-FromZipball/);
   assert.match(bootstrap, /Optional/);
-  // Elevated Setup lands shortcuts in the wrong profile — warn before install.
+  // Elevated Setup lands shortcuts in the wrong profile - warn before install.
   assert.match(bootstrap, /WARNING: Setup is running as Administrator/);
   assert.match(bootstrap, /Start Menu shortcut missing after install/);
   // Cap'n: Setup must launch Tools and print exact Start/Desktop names.
@@ -313,6 +313,15 @@ test("Windows install scripts launch via VBS (electron .) and include the widget
   assert.match(bootstrap, /All apps -> Black Forest Automotive/);
   assert.match(bootstrap, /explorer\.exe/);
   assert.match(bootstrap, /-PassThru/);
+  // After zip progress bar, keep going: npm + shortcuts + pause on failure.
+  assert.match(bootstrap, /ProgressPreference\s*=\s*"SilentlyContinue"/);
+  assert.match(bootstrap, /npm install \(this can take several minutes\)/);
+  assert.match(bootstrap, /SETUP FAILED/);
+  assert.match(bootstrap, /Wait-SetupClose/);
+  assert.match(bootstrap, /Invoke-NpmInstall/);
+  assert.doesNotMatch(bootstrap, /[^\x00-\x7F]/);
+  const compileSetup = fs.readFileSync(path.join(root, "scripts", "compile-windows-setup.ps1"), "utf8");
+  assert.match(compileSetup, /UTF8Encoding\(true\)/);
   const installWin = fs.readFileSync(path.join(root, "scripts", "install-windows.ps1"), "utf8");
   assert.match(installWin, /Git not on PATH/);
   assert.doesNotMatch(installWin, /throw "Install Git for Windows/);

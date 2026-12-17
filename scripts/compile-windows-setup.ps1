@@ -1,5 +1,5 @@
 # Compile scripts/bootstrap-windows.ps1 into dist/Black.Forest.Tools-Setup.exe
-# Uses built-in csc / Add-Type — no NuGet / ps2exe.
+# Uses built-in csc / Add-Type - no NuGet / ps2exe.
 $ErrorActionPreference = "Stop"
 
 $Root = Resolve-Path (Join-Path $PSScriptRoot "..")
@@ -42,7 +42,9 @@ internal static class Program {
     Console.WriteLine("Black Forest Tools Setup");
     string tempPs1 = Path.Combine(Path.GetTempPath(), "BlackForestTools-Setup-" + Guid.NewGuid().ToString("n") + ".ps1");
     try {
-      File.WriteAllText(tempPs1, Encoding.UTF8.GetString(Convert.FromBase64String(BootstrapB64)), new UTF8Encoding(false));
+      // UTF-8 WITH BOM so Windows PowerShell 5.1 does not misread the script as ANSI
+      // (em-dashes / arrows in UTF-8-without-BOM can break parse or strings).
+      File.WriteAllText(tempPs1, Encoding.UTF8.GetString(Convert.FromBase64String(BootstrapB64)), new UTF8Encoding(true));
       var psi = new ProcessStartInfo {
         FileName = "powershell.exe",
         Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + tempPs1 + "\"",
@@ -54,10 +56,18 @@ internal static class Program {
           return 1;
         }
         p.WaitForExit();
-        return p.ExitCode;
+        int code = p.ExitCode;
+        if (code != 0) {
+          Console.Error.WriteLine("Setup script exited with code " + code + ".");
+          Console.WriteLine("Press Enter to close.");
+          try { Console.ReadLine(); } catch { System.Threading.Thread.Sleep(12000); }
+        }
+        return code;
       }
     } catch (Exception ex) {
       Console.Error.WriteLine(ex.Message);
+      Console.WriteLine("Press Enter to close.");
+      try { Console.ReadLine(); } catch { System.Threading.Thread.Sleep(12000); }
       return 1;
     } finally {
       try { if (File.Exists(tempPs1)) File.Delete(tempPs1); } catch { }

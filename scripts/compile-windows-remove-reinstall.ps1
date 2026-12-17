@@ -39,10 +39,10 @@ internal static class Program {
   private const string ScriptB64 = "$b64";
 
   private static int Main() {
-    Console.WriteLine("Black Forest Tools — Remove and reinstall");
+    Console.WriteLine("Black Forest Tools - Remove and reinstall");
     string tempPs1 = Path.Combine(Path.GetTempPath(), "BlackForestTools-RemoveReinstall-" + Guid.NewGuid().ToString("n") + ".ps1");
     try {
-      File.WriteAllText(tempPs1, Encoding.UTF8.GetString(Convert.FromBase64String(ScriptB64)), new UTF8Encoding(false));
+      File.WriteAllText(tempPs1, Encoding.UTF8.GetString(Convert.FromBase64String(ScriptB64)), new UTF8Encoding(true));
       var psi = new ProcessStartInfo {
         FileName = "powershell.exe",
         Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + tempPs1 + "\"",
@@ -54,10 +54,18 @@ internal static class Program {
           return 1;
         }
         p.WaitForExit();
-        return p.ExitCode;
+        int code = p.ExitCode;
+        if (code != 0) {
+          Console.Error.WriteLine("Remove-reinstall script exited with code " + code + ".");
+          Console.WriteLine("Press Enter to close.");
+          try { Console.ReadLine(); } catch { System.Threading.Thread.Sleep(12000); }
+        }
+        return code;
       }
     } catch (Exception ex) {
       Console.Error.WriteLine(ex.Message);
+      Console.WriteLine("Press Enter to close.");
+      try { Console.ReadLine(); } catch { System.Threading.Thread.Sleep(12000); }
       return 1;
     } finally {
       try { if (File.Exists(tempPs1)) File.Delete(tempPs1); } catch { }
