@@ -182,26 +182,58 @@ try {
 
   Write-Host ""
   Write-Host "Setup finished."
-  Write-Host "  Tools:  Start Menu -> Black Forest Automotive -> Black Forest Tools"
-  Write-Host "  Widget: Start Menu -> Black Forest Automotive -> Black Forest Shop Widget"
-  Write-Host "  Search: type Black Forest Tools (or Black Forest) in Start"
-  Write-Host "  Folder: $Target"
-  Write-Host "  Updates: run Setup again anytime (no git required), or task BlackForestShopDesktopUpdate when git works"
-  Write-Host "  Login:  Startup folder + Run key (BlackForestTools)"
+  Write-Host "  App name: Black Forest Tools"
+  Write-Host "  Widget:   Black Forest Shop Widget"
+  Write-Host "  Start:    All apps -> Black Forest Automotive -> Black Forest Tools"
+  Write-Host "  Desktop:  Black Forest Tools"
+  Write-Host "  Search:   Black Forest Tools (or Black Forest)"
+  Write-Host "  Folder:   $Target"
+  Write-Host "  Updates:  run Setup again anytime (no git required), or task BlackForestShopDesktopUpdate when git works"
+  Write-Host "  Login:    Startup folder + Run key (BlackForestTools)"
   Write-Host "  Disable login start: scripts\disable-tools-autostart.ps1"
   Write-Host ""
+
+  # Open the Start Menu folder so Cap'n can see the exact shortcut names.
+  $startMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Black Forest Automotive"
+  if (Test-Path -LiteralPath $startMenuDir) {
+    try {
+      Start-Process -FilePath "explorer.exe" -ArgumentList $startMenuDir
+    } catch { }
+  }
+
   Write-Host "Launching Black Forest Tools..."
   $launchTools = Join-Path $Target "scripts\launch-tools.vbs"
   $electronExe = Join-Path $Target "node_modules\electron\dist\electron.exe"
-  if (Test-Path $launchTools) {
-    # Same path as Start Menu shortcuts: VBS runs electron with "." as the app.
-    Start-Process -FilePath "wscript.exe" -ArgumentList "//nologo `"$launchTools`"" -WorkingDirectory $Target
-  } elseif (Test-Path $electronExe) {
-    Start-Process -FilePath $electronExe -ArgumentList "." -WorkingDirectory $Target
-  } else {
+  $launched = $false
+  if ((Test-Path $launchTools) -and (Test-Path (Join-Path $env:SystemRoot "System32\wscript.exe"))) {
+    # Prefer VBS so Setup honors prefer-tauri when that beta marker is set.
+    try {
+      $p = Start-Process -FilePath "wscript.exe" -ArgumentList @("//nologo", $launchTools) -WorkingDirectory $Target -PassThru
+      if ($p) { $launched = $true }
+    } catch {
+      Write-Host "VBS launch failed: $($_.Exception.Message)"
+    }
+  }
+  if (-not $launched -and (Test-Path $electronExe)) {
+    try {
+      $p = Start-Process -FilePath $electronExe -ArgumentList @($Target) -WorkingDirectory $Target -PassThru
+      if ($p) { $launched = $true }
+    } catch {
+      Write-Host "electron.exe launch failed: $($_.Exception.Message)"
+    }
+  }
+  if (-not $launched) {
     $npmCmd = (Get-Command npm.cmd -ErrorAction SilentlyContinue)
-    if (-not $npmCmd) { $npmCmd = Get-Command npm }
-    Start-Process -FilePath $npmCmd.Source -ArgumentList "start" -WorkingDirectory $Target
+    if (-not $npmCmd) { $npmCmd = Get-Command npm -ErrorAction SilentlyContinue }
+    if ($npmCmd) {
+      Start-Process -FilePath $npmCmd.Source -ArgumentList @("start") -WorkingDirectory $Target
+      $launched = $true
+    }
+  }
+  if ($launched) {
+    Write-Host "Tools should open in a moment. If not, double-click Desktop -> Black Forest Tools."
+  } else {
+    Write-Host "Could not auto-launch. Open Desktop -> Black Forest Tools, or All apps -> Black Forest Automotive."
   }
 } finally {
   Pop-Location
