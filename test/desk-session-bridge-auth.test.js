@@ -10,10 +10,16 @@ const { startDeskSessionBridge, PATH_SESSION } = require("../src/desk-session-br
 const {
   allowedCorsOrigin,
   bridgeSecretPath,
+  deskExtensionOrigins,
   ensureBridgeSecret,
   isLoopbackHostHeader,
+  DESK_CHROME_WEBSTORE_ID,
+  DESK_GECKO_ID,
   SECRET_FILE_NAME,
 } = require("../src/desk-bridge-auth");
+
+const DESK_ORIGIN = `chrome-extension://${DESK_CHROME_WEBSTORE_ID}`;
+const DESK_FIREFOX_UUID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
 const TEST_BRIDGE_SECRET = "test-bridge-secret-value-not-for-production";
 const SESSION = {
@@ -88,16 +94,71 @@ test("GET /v1/widget-session with the local secret returns the session to an all
   await withBridge(async (port) => {
     const res = await request(port, {
       headers: {
-        origin: "moz-extension://11111111-2222-3333-4444-555555555555",
+        origin: DESK_ORIGIN,
         "x-blackforest-bridge-secret": TEST_BRIDGE_SECRET,
       },
     });
     assert.equal(res.status, 200);
-    assert.equal(res.body.token, SESSION.token);
-    assert.equal(
-      res.headers["access-control-allow-origin"],
-      "moz-extension://11111111-2222-3333-4444-555555555555",
-    );
+    assert.equal(res.body.ok, true);
+    assert.equal(typeof res.body.token, "string");
+    assert.equal(res.body.token.length > 0, true);
+    assert.equal(res.headers["access-control-allow-origin"], DESK_ORIGIN);
+  });
+});
+
+test("Desk extension origin can import the session without the local secret", async () => {
+  await withBridge(async (port) => {
+    const res = await request(port, {
+      headers: { origin: DESK_ORIGIN },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.ok, true);
+    assert.equal(typeof res.body.token, "string");
+    assert.equal(res.body.token.length > 0, true);
+    assert.equal(res.headers["access-control-allow-origin"], DESK_ORIGIN);
+    assert.notEqual(res.headers["access-control-allow-origin"], "*");
+  });
+});
+
+test("this profile's Firefox Desk origin can import the session without the local secret", async () => {
+  const firefoxOrigin = `moz-extension://${DESK_FIREFOX_UUID}`;
+  await withBridge(
+    async (port) => {
+      const res = await request(port, { headers: { origin: firefoxOrigin } });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.ok, true);
+      assert.equal(typeof res.body.token, "string");
+      assert.equal(res.headers["access-control-allow-origin"], firefoxOrigin);
+    },
+    { deskExtensionOrigins: [firefoxOrigin] },
+  );
+});
+
+test("a website origin cannot import the session without the local secret", async () => {
+  await withBridge(async (port) => {
+    const res = await request(port, {
+      headers: { origin: "https://evil.example" },
+    });
+    assert.equal(res.status, 401);
+    assert.equal(res.body.error, "unauthorized");
+    assert.equal(res.body.token, undefined);
+    assert.equal(res.headers["access-control-allow-origin"], undefined);
+    assert.notEqual(res.headers["access-control-allow-origin"], "*");
+  });
+});
+
+test("an unpinned extension origin and a missing Origin still need the local secret", async () => {
+  await withBridge(async (port) => {
+    const other = await request(port, {
+      headers: { origin: "chrome-extension://abcdefghijklmnopqrstuvwxyzabcdef" },
+    });
+    assert.equal(other.status, 401);
+    assert.equal(other.body.token, undefined);
+    assert.equal(other.headers["access-control-allow-origin"], undefined);
+
+    const missing = await request(port);
+    assert.equal(missing.status, 401);
+    assert.equal(missing.body.token, undefined);
   });
 });
 
@@ -145,17 +206,43 @@ test("loopback Host headers are accepted and lookalike hosts are not", () => {
   assert.equal(isLoopbackHostHeader(""), false);
 });
 
-test("CORS allowlist is the shop origin and Desk extension origins", () => {
+test("CORS allowlist is the shop origin and the pinned Desk extension origin", () => {
+  const deskOrigins = new Set([DESK_ORIGIN]);
   assert.equal(
-    allowedCorsOrigin("https://shop.blackforestautomotive.com"),
+    allowedCorsOrigin("https://shop.blackforestautomotive.com", deskOrigins),
     "https://shop.blackforestautomotive.com",
   );
+  assert.equal(allowedCorsOrigin(DESK_ORIGIN, deskOrigins), DESK_ORIGIN);
   assert.equal(
-    allowedCorsOrigin("chrome-extension://abcdefghijklmnopqrstuvwxyzabcdef"),
-    "chrome-extension://abcdefghijklmnopqrstuvwxyzabcdef",
+    allowedCorsOrigin("chrome-extension://abcdefghijklmnopqrstuvwxyzabcdef", deskOrigins),
+    "",
   );
-  assert.equal(allowedCorsOrigin("https://evil.example"), "");
-  assert.equal(allowedCorsOrigin("*"), "");
+  assert.equal(allowedCorsOrigin("https://evil.example", deskOrigins), "");
+  assert.equal(allowedCorsOrigin("*", deskOrigins), "");
+});
+
+test("Desk origins are the Chrome Web Store id and this profile's Firefox Desk UUID", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "bf-desk-origin-"));
+  const profile = path.join(home, ".mozilla", "firefox", "desk.default");
+  fs.mkdirSync(profile, { recursive: true });
+  const uuids = JSON.stringify({ [DESK_GECKO_ID]: DESK_FIREFOX_UUID });
+  fs.writeFileSync(
+    path.join(profile, "prefs.js"),
+    `user_pref("extensions.webextensions.uuids", ${JSON.stringify(uuids)});\n`,
+  );
+  fs.writeFileSync(
+    path.join(profile, "extensions.json"),
+    JSON.stringify({ addons: [{ id: DESK_GECKO_ID, active: true }] }),
+  );
+  try {
+    const origins = deskExtensionOrigins({ HOME: home }, "linux", home);
+    assert.equal(origins.has(DESK_ORIGIN), true);
+    assert.equal(origins.has(`moz-extension://${DESK_FIREFOX_UUID}`), true);
+    assert.equal(origins.has("moz-extension://11111111-2222-3333-4444-555555555555"), false);
+    assert.equal(origins.has("chrome-extension://abcdefghijklmnopqrstuvwxyzabcdef"), false);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("bridge secret is generated on this machine and reused", () => {

@@ -139,21 +139,241 @@ fn request_header(req: &Request<Incoming>, name: &str) -> String {
         .to_string()
 }
 
-fn allowed_cors_origin(origin: &str) -> Option<String> {
+const DESK_GECKO_ID: &str = "black-forest-desk@blackforestautomotive.com";
+const DESK_CHROME_WEBSTORE_ID: &str = "dghgdpkokecjeffbkghjahhhipdhlnkk";
+const DESK_EXTENSION_NAME: &str = "Black Forest Desk";
+
+fn chrome_extension_id_for_path(extension_path: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    #[cfg(windows)]
+    let mut normalized = extension_path.as_os_str().to_string_lossy().into_owned();
+    #[cfg(not(windows))]
+    let normalized = extension_path.as_os_str().to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        let mut chars = normalized.chars();
+        if let (Some(drive), Some(':')) = (chars.next(), chars.next()) {
+            if drive.is_ascii_lowercase() {
+                normalized.replace_range(0..1, &drive.to_ascii_uppercase().to_string());
+            }
+        }
+    }
+    let bytes = {
+        #[cfg(windows)]
+        {
+            normalized
+                .encode_utf16()
+                .flat_map(|unit| unit.to_le_bytes())
+                .collect::<Vec<u8>>()
+        }
+        #[cfg(not(windows))]
+        {
+            normalized.into_bytes()
+        }
+    };
+    let hash = Sha256::digest(&bytes);
+    let mut id = String::with_capacity(32);
+    for byte in hash.iter().take(16) {
+        id.push(char::from(b'a' + (byte >> 4)));
+        id.push(char::from(b'a' + (byte & 0x0f)));
+    }
+    id
+}
+
+fn firefox_profile_dirs() -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    if cfg!(windows) {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            roots.push(std::path::PathBuf::from(appdata).join("Mozilla/Firefox/Profiles"));
+        }
+    } else if let Some(home) = dirs::home_dir() {
+        roots.push(home.join(".mozilla/firefox"));
+        roots.push(home.join("snap/firefox/common/.mozilla/firefox"));
+        roots.push(home.join(".var/app/org.mozilla.firefox/.mozilla/firefox"));
+    }
+    let mut dirs = Vec::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    dirs
+}
+
+fn firefox_desk_uuid(profile_dir: &std::path::Path) -> Option<String> {
+    let prefs = std::fs::read_to_string(profile_dir.join("prefs.js")).ok()?;
+    let marker = "user_pref(\"extensions.webextensions.uuids\", \"";
+    let start = prefs.find(marker)? + marker.len();
+    let rest = &prefs[start..];
+    let end = rest.find("\");")?;
+    let encoded = rest[..end].replace("\\\"", "\"").replace("\\\\", "\\");
+    let parsed: Value = serde_json::from_str(&encoded).ok()?;
+    let uuid = parsed.get(DESK_GECKO_ID)?.as_str()?.to_ascii_lowercase();
+    if uuid.len() != 36 || !uuid.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-') {
+        return None;
+    }
+    if let Ok(raw) = std::fs::read_to_string(profile_dir.join("extensions.json")) {
+        if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
+            let active = doc
+                .get("addons")
+                .and_then(|addons| addons.as_array())
+                .map(|addons| {
+                    addons.iter().any(|addon| {
+                        addon.get("id").and_then(|id| id.as_str()) == Some(DESK_GECKO_ID)
+                            && addon.get("active").and_then(|flag| flag.as_bool()) != Some(false)
+                    })
+                })
+                .unwrap_or(false);
+            if !active {
+                return None;
+            }
+        }
+    }
+    Some(uuid)
+}
+
+fn chromium_user_data_dirs() -> Vec<std::path::PathBuf> {
+    if cfg!(windows) {
+        let local = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .or_else(dirs::data_local_dir);
+        let Some(local) = local else {
+            return Vec::new();
+        };
+        vec![
+            local.join("Google/Chrome/User Data"),
+            local.join("Microsoft/Edge/User Data"),
+            local.join("Chromium/User Data"),
+        ]
+    } else {
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|home| home.join(".config")));
+        let Some(config) = config else {
+            return Vec::new();
+        };
+        vec![
+            config.join("google-chrome"),
+            config.join("chromium"),
+            config.join("microsoft-edge"),
+        ]
+    }
+}
+
+fn known_desk_extension_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join("label-connect/extension/chromium"));
+    }
+    if cfg!(windows) {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) {
+            dirs.push(local.join("BlackForest/Desk-chromium"));
+        }
+    }
+    dirs
+}
+
+fn chromium_desk_ids(
+    profile_dir: &std::path::Path,
+    known_dirs: &[std::path::PathBuf],
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    for file in ["Preferences", "Secure Preferences"] {
+        let Ok(raw) = std::fs::read_to_string(profile_dir.join(file)) else {
+            continue;
+        };
+        let Ok(prefs) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(settings) = prefs
+            .pointer("/extensions/settings")
+            .and_then(|value| value.as_object())
+        else {
+            continue;
+        };
+        for (id, info) in settings {
+            if id.len() != 32 || !id.chars().all(|ch| ('a'..='p').contains(&ch)) {
+                continue;
+            }
+            if info.get("state").and_then(|state| state.as_i64()) == Some(0) {
+                continue;
+            }
+            let manifest_name = info
+                .pointer("/manifest/name")
+                .and_then(|name| name.as_str())
+                .unwrap_or("");
+            let extension_path = info
+                .get("path")
+                .and_then(|path| path.as_str())
+                .map(std::path::PathBuf::from);
+            let known = extension_path
+                .as_ref()
+                .map(|path| known_dirs.iter().any(|known| known == path))
+                .unwrap_or(false);
+            if id == DESK_CHROME_WEBSTORE_ID || manifest_name == DESK_EXTENSION_NAME || known {
+                ids.push(id.clone());
+            }
+        }
+    }
+    ids
+}
+
+fn desk_extension_origins() -> std::collections::HashSet<String> {
+    let mut origins = std::collections::HashSet::new();
+    origins.insert(format!("chrome-extension://{DESK_CHROME_WEBSTORE_ID}"));
+    for profile in firefox_profile_dirs() {
+        if let Some(uuid) = firefox_desk_uuid(&profile) {
+            origins.insert(format!("moz-extension://{uuid}"));
+        }
+    }
+    let known_dirs = known_desk_extension_dirs();
+    for dir in &known_dirs {
+        let id = chrome_extension_id_for_path(dir);
+        if !id.is_empty() {
+            origins.insert(format!("chrome-extension://{id}"));
+        }
+    }
+    for user_data in chromium_user_data_dirs() {
+        let Ok(entries) = std::fs::read_dir(&user_data) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name != "Default" && !name.starts_with("Profile ") {
+                continue;
+            }
+            for id in chromium_desk_ids(&entry.path(), &known_dirs) {
+                origins.insert(format!("chrome-extension://{id}"));
+            }
+        }
+    }
+    origins
+}
+
+fn is_desk_extension_origin(
+    origin: &str,
+    desk_origins: &std::collections::HashSet<String>,
+) -> bool {
+    let value = origin.trim();
+    !value.is_empty() && desk_origins.contains(value)
+}
+
+fn allowed_cors_origin(
+    origin: &str,
+    desk_origins: &std::collections::HashSet<String>,
+) -> Option<String> {
     let value = origin.trim();
     if value == "https://shop.blackforestautomotive.com"
         || value == "https://www.shop.blackforestautomotive.com"
+        || is_desk_extension_origin(value, desk_origins)
     {
         return Some(value.to_string());
-    }
-    let lower = value.to_ascii_lowercase();
-    let rest = lower
-        .strip_prefix("chrome-extension://")
-        .or_else(|| lower.strip_prefix("moz-extension://"));
-    if let Some(id) = rest {
-        if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-            return Some(value.to_string());
-        }
     }
     None
 }
@@ -263,6 +483,7 @@ pub fn ensure_bridge_secret() -> String {
 fn cors_headers(
     builder: hyper::http::response::Builder,
     origin: &str,
+    desk_origins: &std::collections::HashSet<String>,
 ) -> hyper::http::response::Builder {
     let mut builder = builder
         .header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
@@ -273,15 +494,20 @@ fn cors_headers(
         .header("Access-Control-Allow-Private-Network", "true")
         .header("Cache-Control", "no-store")
         .header("Vary", "Origin");
-    if let Some(allowed) = allowed_cors_origin(origin) {
+    if let Some(allowed) = allowed_cors_origin(origin, desk_origins) {
         builder = builder.header("Access-Control-Allow-Origin", allowed);
     }
     builder
 }
 
-fn json_response(status: StatusCode, origin: &str, body: Value) -> Response<Full<Bytes>> {
+fn json_response(
+    status: StatusCode,
+    origin: &str,
+    desk_origins: &std::collections::HashSet<String>,
+    body: Value,
+) -> Response<Full<Bytes>> {
     let payload = body.to_string();
-    cors_headers(Response::builder(), origin)
+    cors_headers(Response::builder(), origin, desk_origins)
         .status(status)
         .header("Content-Type", "application/json; charset=utf-8")
         .body(Full::new(Bytes::from(payload)))
@@ -388,17 +614,24 @@ async fn handle(
     let origin = request_header(&req, "origin");
     let host = request_header(&req, "host");
     let presented_secret = presented_bridge_secret(&req);
+    let desk_origins = desk_extension_origins();
 
     if !is_loopback_host_header(&host) {
         return Ok(json_response(
             StatusCode::FORBIDDEN,
             &origin,
+            &desk_origins,
             json!({"ok": false, "error": "forbidden_host"}),
         ));
     }
 
     if method == Method::OPTIONS {
-        return Ok(json_response(StatusCode::NO_CONTENT, &origin, json!({})));
+        return Ok(json_response(
+            StatusCode::NO_CONTENT,
+            &origin,
+            &desk_origins,
+            json!({}),
+        ));
     }
 
     if path == PATH_HEALTH || path == "/" {
@@ -406,6 +639,7 @@ async fn handle(
             return Ok(json_response(
                 StatusCode::METHOD_NOT_ALLOWED,
                 &origin,
+                &desk_origins,
                 json!({"ok": false, "error": "method_not_allowed"}),
             ));
         }
@@ -447,7 +681,7 @@ async fn handle(
                 }
             }
         }
-        return Ok(json_response(StatusCode::OK, &origin, body));
+        return Ok(json_response(StatusCode::OK, &origin, &desk_origins, body));
     }
 
     if path == PATH_LOCK {
@@ -455,12 +689,14 @@ async fn handle(
             return Ok(json_response(
                 StatusCode::METHOD_NOT_ALLOWED,
                 &origin,
+                &desk_origins,
                 json!({"ok": false, "error": "method_not_allowed"}),
             ));
         }
         return Ok(json_response(
             StatusCode::OK,
             &origin,
+            &desk_origins,
             apply_lock(&state, "v1-lock"),
         ));
     }
@@ -470,6 +706,7 @@ async fn handle(
             return Ok(json_response(
                 StatusCode::METHOD_NOT_ALLOWED,
                 &origin,
+                &desk_origins,
                 json!({"ok": false, "error": "method_not_allowed"}),
             ));
         }
@@ -479,6 +716,7 @@ async fn handle(
                 return Ok(json_response(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     &origin,
+                    &desk_origins,
                     json!({"ok": false, "error": "body_too_large", "followed": false}),
                 ));
             }
@@ -486,6 +724,7 @@ async fn handle(
                 return Ok(json_response(
                     StatusCode::OK,
                     &origin,
+                    &desk_origins,
                     json!({"ok": true, "followed": false, "reason": "follow_error"}),
                 ));
             }
@@ -507,31 +746,37 @@ async fn handle(
         } else {
             StatusCode::OK
         };
-        return Ok(json_response(status, &origin, result));
+        return Ok(json_response(status, &origin, &desk_origins, result));
     }
 
     if path == PATH_SESSION {
         match method {
             Method::GET => {
-                let expected = state.bridge_secret.read().clone();
-                if expected.is_empty() {
-                    return Ok(json_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        &origin,
-                        json!({"ok": false, "error": "bridge_secret_unavailable"}),
-                    ));
-                }
-                if !secrets_match(&presented_secret, &expected) {
-                    return Ok(json_response(
-                        StatusCode::UNAUTHORIZED,
-                        &origin,
-                        json!({"ok": false, "error": "unauthorized"}),
-                    ));
+                let desk_caller = is_desk_extension_origin(&origin, &desk_origins);
+                if !desk_caller {
+                    let expected = state.bridge_secret.read().clone();
+                    if expected.is_empty() {
+                        return Ok(json_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            &origin,
+                            &desk_origins,
+                            json!({"ok": false, "error": "bridge_secret_unavailable"}),
+                        ));
+                    }
+                    if !secrets_match(&presented_secret, &expected) {
+                        return Ok(json_response(
+                            StatusCode::UNAUTHORIZED,
+                            &origin,
+                            &desk_origins,
+                            json!({"ok": false, "error": "unauthorized"}),
+                        ));
+                    }
                 }
                 if let Some(session) = read_session() {
                     return Ok(json_response(
                         StatusCode::OK,
                         &origin,
+                        &desk_origins,
                         session_payload(&session),
                     ));
                 }
@@ -543,6 +788,7 @@ async fn handle(
                     return Ok(json_response(
                         StatusCode::OK,
                         &origin,
+                        &desk_origins,
                         session_payload(&session),
                     ));
                 }
@@ -552,6 +798,7 @@ async fn handle(
                 return Ok(json_response(
                     StatusCode::NOT_FOUND,
                     &origin,
+                    &desk_origins,
                     json!({
                         "ok": false,
                         "error": "no_session",
@@ -568,6 +815,7 @@ async fn handle(
                         return Ok(json_response(
                             StatusCode::BAD_REQUEST,
                             &origin,
+                            &desk_origins,
                             json!({"ok": false, "error": "bad_request"}),
                         ));
                     }
@@ -576,6 +824,7 @@ async fn handle(
                     return Ok(json_response(
                         StatusCode::BAD_REQUEST,
                         &origin,
+                        &desk_origins,
                         json!({
                             "ok": false,
                             "error": "bad_request",
@@ -587,6 +836,7 @@ async fn handle(
                     return Ok(json_response(
                         StatusCode::CONFLICT,
                         &origin,
+                        &desk_origins,
                         json!({
                             "ok": false,
                             "error": "locked",
@@ -603,6 +853,7 @@ async fn handle(
                         Ok(json_response(
                             StatusCode::OK,
                             &origin,
+                            &desk_origins,
                             json!({
                                 "ok": true,
                                 "person": next.person,
@@ -614,6 +865,7 @@ async fn handle(
                     Err(_) => Ok(json_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         &origin,
+                        &desk_origins,
                         json!({"ok": false, "error": "write_failed"}),
                     )),
                 }
@@ -621,11 +873,13 @@ async fn handle(
             Method::DELETE => Ok(json_response(
                 StatusCode::OK,
                 &origin,
+                &desk_origins,
                 apply_lock(&state, "delete-session"),
             )),
             _ => Ok(json_response(
                 StatusCode::METHOD_NOT_ALLOWED,
                 &origin,
+                &desk_origins,
                 json!({"ok": false, "error": "method_not_allowed"}),
             )),
         }
@@ -633,6 +887,7 @@ async fn handle(
         Ok(json_response(
             StatusCode::NOT_FOUND,
             &origin,
+            &desk_origins,
             json!({"ok": false, "error": "not_found"}),
         ))
     }
@@ -989,6 +1244,50 @@ mod tests {
                 .unwrap(),
             "https://shop.blackforestautomotive.com"
         );
+
+        let desk = client
+            .get(format!("{base}/v1/widget-session"))
+            .header(
+                "Origin",
+                format!("chrome-extension://{DESK_CHROME_WEBSTORE_ID}"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(desk.status(), 200);
+        assert_eq!(
+            desk.headers()
+                .get("access-control-allow-origin")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            format!("chrome-extension://{DESK_CHROME_WEBSTORE_ID}")
+        );
+        let desk_body: Value = desk.json().await.unwrap();
+        assert_eq!(desk_body["ok"], true);
+        assert!(
+            desk_body
+                .get("token")
+                .and_then(|token| token.as_str())
+                .unwrap_or("")
+                .len()
+                > 0
+        );
+
+        let website = client
+            .get(format!("{base}/v1/widget-session"))
+            .header("Origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(website.status(), 401);
+        assert!(website
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none());
+        let website_body: Value = website.json().await.unwrap();
+        assert_eq!(website_body["error"], "unauthorized");
+        assert!(website_body.get("token").is_none());
 
         let _ = clear_session();
         bridge.stop().await;
