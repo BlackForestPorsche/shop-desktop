@@ -12,8 +12,15 @@ const {
   PATH_FOLLOW,
 } = require("../src/desk-session-bridge");
 
+const TEST_BRIDGE_SECRET = "test-bridge-secret-value-not-for-production";
+const SESSION_AUTH = { "X-Blackforest-Bridge-Secret": TEST_BRIDGE_SECRET };
+
+function startBridge(opts = {}) {
+  return startDeskSessionBridge({ bridgeSecret: TEST_BRIDGE_SECRET, ...opts });
+}
+
 test("loopback bridge answers on ::1 and allows private-network preflight", async () => {
-  const bridge = startDeskSessionBridge({
+  const bridge = startBridge({
     port: 0,
     readSession: () => null,
     peekSession: () => null,
@@ -26,10 +33,19 @@ test("loopback bridge answers on ::1 and allows private-network preflight", asyn
     assert.equal(health.headers.get("access-control-allow-private-network"), "true");
     const preflight = await fetch(`http://127.0.0.1:${port}/v1/widget-session`, {
       method: "OPTIONS",
-      headers: { "access-control-request-private-network": "true" },
+      headers: {
+        origin: "https://shop.blackforestautomotive.com",
+        "access-control-request-private-network": "true",
+        "access-control-request-headers": "x-blackforest-bridge-secret",
+      },
     });
     assert.equal(preflight.status, 204);
     assert.equal(preflight.headers.get("access-control-allow-private-network"), "true");
+    assert.equal(
+      preflight.headers.get("access-control-allow-origin"),
+      "https://shop.blackforestautomotive.com",
+    );
+    assert.notEqual(preflight.headers.get("access-control-allow-origin"), "*");
     try {
       const v6 = await fetch(`http://[::1]:${port}/health`);
       assert.equal(v6.status, 200);
@@ -59,7 +75,7 @@ test("bridgePort reads env with fallback", () => {
 });
 
 test("GET /v1/widget-session returns token when session exists", async () => {
-  const bridge = startDeskSessionBridge({
+  const bridge = startBridge({
     port: 0,
     readSession: () => ({
       token: "desk-tok",
@@ -80,7 +96,7 @@ test("GET /v1/widget-session returns token when session exists", async () => {
     assert.equal(healthBody.hasSession, true);
     assert.equal(healthBody.person, "logan");
 
-    const res = await fetch(`http://127.0.0.1:${port}${PATH_SESSION}`);
+    const res = await fetch(`http://127.0.0.1:${port}${PATH_SESSION}`, { headers: SESSION_AUTH });
     assert.equal(res.status, 200);
     const body = await res.json();
     assert.equal(body.ok, true);
@@ -93,7 +109,7 @@ test("GET /v1/widget-session returns token when session exists", async () => {
 });
 
 test("GET /v1/widget-session is 404 without session", async () => {
-  const bridge = startDeskSessionBridge({
+  const bridge = startBridge({
     port: 0,
     readSession: () => null,
     peekSession: () => null,
@@ -104,7 +120,7 @@ test("GET /v1/widget-session is 404 without session", async () => {
   });
   const { port } = bridge.server.address();
   try {
-    const res = await fetch(`http://127.0.0.1:${port}${PATH_SESSION}`);
+    const res = await fetch(`http://127.0.0.1:${port}${PATH_SESSION}`, { headers: SESSION_AUTH });
     assert.equal(res.status, 404);
     const body = await res.json();
     assert.equal(body.error, "no_session");
@@ -117,7 +133,7 @@ test("GET /v1/widget-session is 404 without session", async () => {
 
 test("GET /health re-mints an expired session before telling Desk Tools is signed out", async () => {
   let live = null;
-  const bridge = startDeskSessionBridge({
+  const bridge = startBridge({
     port: 0,
     readSession: () => live,
     peekSession: () =>
@@ -141,7 +157,7 @@ test("GET /health re-mints an expired session before telling Desk Tools is signe
 });
 
 test("GET /health still reports expired when the re-mint cannot recover", async () => {
-  const bridge = startDeskSessionBridge({
+  const bridge = startBridge({
     port: 0,
     readSession: () => null,
     peekSession: () => ({ token: "stale", expiresAt: "2000-01-01T00:00:00.000Z" }),
@@ -164,7 +180,7 @@ test("GET /health still reports expired when the re-mint cannot recover", async 
 test("GET /v1/widget-session reports expired and refreshes via onSessionMiss", async () => {
   let live = null;
   let missCalls = 0;
-  const bridge = startDeskSessionBridge({
+  const bridge = startBridge({
     port: 0,
     readSession: () => live,
     peekSession: () =>
@@ -192,7 +208,7 @@ test("GET /v1/widget-session reports expired and refreshes via onSessionMiss", a
   });
   const { port } = bridge.server.address();
   try {
-    const res = await fetch(`http://127.0.0.1:${port}${PATH_SESSION}`);
+    const res = await fetch(`http://127.0.0.1:${port}${PATH_SESSION}`, { headers: SESSION_AUTH });
     assert.equal(res.status, 200);
     assert.equal(missCalls, 1);
     const body = await res.json();
@@ -205,7 +221,7 @@ test("GET /v1/widget-session reports expired and refreshes via onSessionMiss", a
 test("POST /v1/widget-session publishes token into shared store", async () => {
   let written = null;
   let published = null;
-  const bridge = startDeskSessionBridge({
+  const bridge = startBridge({
     port: 0,
     readSession: () => written,
     writeSession: (session) => {
@@ -238,7 +254,7 @@ test("POST /v1/widget-session publishes token into shared store", async () => {
     assert.equal(written.token, "from-desk");
     assert.equal(published.token, "from-desk");
 
-    const got = await fetch(`http://127.0.0.1:${port}${PATH_SESSION}`);
+    const got = await fetch(`http://127.0.0.1:${port}${PATH_SESSION}`, { headers: SESSION_AUTH });
     assert.equal(got.status, 200);
     assert.equal((await got.json()).token, "from-desk");
   } finally {
@@ -254,7 +270,7 @@ test("DELETE /v1/widget-session calls onLock with live session", async () => {
   };
   let lockCalls = 0;
   let seenToken = "";
-  const bridge = startDeskSessionBridge({
+  const bridge = startBridge({
     port: 0,
     readSession: () => written,
     clearSession: () => {
@@ -299,7 +315,7 @@ test("POST /v1/lock locks Tools session via alias", async () => {
     person: "logan",
   };
   let lockSource = "";
-  const bridge = startDeskSessionBridge({
+  const bridge = startBridge({
     port: 0,
     readSession: () => written,
     clearSession: () => {
@@ -331,7 +347,7 @@ test("POST /v1/lock locks Tools session via alias", async () => {
 
 test("POST /v1/follow calls onFollow and returns followed", async () => {
   let seen = "";
-  const bridge = startDeskSessionBridge({
+  const bridge = startBridge({
     port: 0,
     readSession: () => null,
     onFollow: (text) => {
@@ -363,7 +379,7 @@ test("POST /v1/follow calls onFollow and returns followed", async () => {
 });
 
 test("POST /v1/follow without handler is followed:false", async () => {
-  const bridge = startDeskSessionBridge({
+  const bridge = startBridge({
     port: 0,
     readSession: () => null,
   });
@@ -393,7 +409,7 @@ test("DELETE without onLock still clears shared file", async () => {
     expiresAt: "2099-01-01T00:00:00.000Z",
     person: "logan",
   };
-  const bridge = startDeskSessionBridge({
+  const bridge = startBridge({
     port: 0,
     readSession: () => written,
     clearSession: () => {

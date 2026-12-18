@@ -4,11 +4,14 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { startDeskSessionBridge, PATH_SESSION } = require("../src/desk-session-bridge");
 
+const TEST_BRIDGE_SECRET = "test-bridge-secret-value-not-for-production";
+
 test("locked Tools refuses a revoked Bearer publish and reports locked on /health", async () => {
   let locked = true;
   let written = null;
   const bridge = startDeskSessionBridge({
     port: 0,
+    bridgeSecret: TEST_BRIDGE_SECRET,
     readSession: () => written,
     peekSession: () => null,
     writeSession: (next) => {
