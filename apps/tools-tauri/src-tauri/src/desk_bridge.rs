@@ -1,6 +1,7 @@
 //! Loopback Desk session bridge — API compatible with Electron `desk-session-bridge.js`.
 //! Binds 127.0.0.1 (+ ::1). Never logs the Bearer token.
 
+use crate::follow_pref::{self, FollowRuntime};
 use crate::lock_latch::{self, accepts_publish};
 use crate::session::{
     clear_session, peek_session, purge_expired_session, read_session, session_id, write_session,
@@ -13,7 +14,6 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use crate::follow_pref::{self, FollowRuntime};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -44,6 +44,8 @@ pub struct BridgeState {
     pub on_lock: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
     pub on_published: Arc<RwLock<Option<Arc<dyn Fn(WidgetSession) + Send + Sync>>>>,
     pub on_session_miss: Arc<RwLock<Option<Arc<dyn Fn(bool) + Send + Sync>>>>,
+    /// Machine-local secret required on GET /v1/widget-session. Never logged.
+    pub bridge_secret: Arc<RwLock<String>>,
 }
 
 /// Cap’n: “just like Electron.” Solo Tauri uses Electron ports `:8788` / Labels `:8080`
@@ -126,24 +128,386 @@ pub fn bridge_host() -> String {
     }
 }
 
-fn cors_headers(builder: hyper::http::response::Builder) -> hyper::http::response::Builder {
-    builder
-        .header("Access-Control-Allow-Origin", "*")
-        .header(
-            "Access-Control-Allow-Methods",
-            "GET, POST, DELETE, OPTIONS",
-        )
+const SECRET_FILE_NAME: &str = "desk-bridge-secret";
+const SECRET_HEADER: &str = "x-blackforest-bridge-secret";
+
+fn request_header(req: &Request<Incoming>, name: &str) -> String {
+    req.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string()
+}
+
+const DESK_GECKO_ID: &str = "black-forest-desk@blackforestautomotive.com";
+const DESK_CHROME_WEBSTORE_ID: &str = "dghgdpkokecjeffbkghjahhhipdhlnkk";
+const DESK_EXTENSION_NAME: &str = "Black Forest Desk";
+
+fn chrome_extension_id_for_path(extension_path: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    #[cfg(windows)]
+    let mut normalized = extension_path.as_os_str().to_string_lossy().into_owned();
+    #[cfg(not(windows))]
+    let normalized = extension_path.as_os_str().to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        let mut chars = normalized.chars();
+        if let (Some(drive), Some(':')) = (chars.next(), chars.next()) {
+            if drive.is_ascii_lowercase() {
+                normalized.replace_range(0..1, &drive.to_ascii_uppercase().to_string());
+            }
+        }
+    }
+    let bytes = {
+        #[cfg(windows)]
+        {
+            normalized
+                .encode_utf16()
+                .flat_map(|unit| unit.to_le_bytes())
+                .collect::<Vec<u8>>()
+        }
+        #[cfg(not(windows))]
+        {
+            normalized.into_bytes()
+        }
+    };
+    let hash = Sha256::digest(&bytes);
+    let mut id = String::with_capacity(32);
+    for byte in hash.iter().take(16) {
+        id.push(char::from(b'a' + (byte >> 4)));
+        id.push(char::from(b'a' + (byte & 0x0f)));
+    }
+    id
+}
+
+fn firefox_profile_dirs() -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    if cfg!(windows) {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            roots.push(std::path::PathBuf::from(appdata).join("Mozilla/Firefox/Profiles"));
+        }
+    } else if let Some(home) = dirs::home_dir() {
+        roots.push(home.join(".mozilla/firefox"));
+        roots.push(home.join("snap/firefox/common/.mozilla/firefox"));
+        roots.push(home.join(".var/app/org.mozilla.firefox/.mozilla/firefox"));
+    }
+    let mut dirs = Vec::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    dirs
+}
+
+fn firefox_desk_uuid(profile_dir: &std::path::Path) -> Option<String> {
+    let prefs = std::fs::read_to_string(profile_dir.join("prefs.js")).ok()?;
+    let marker = "user_pref(\"extensions.webextensions.uuids\", \"";
+    let start = prefs.find(marker)? + marker.len();
+    let rest = &prefs[start..];
+    let end = rest.find("\");")?;
+    let encoded = rest[..end].replace("\\\"", "\"").replace("\\\\", "\\");
+    let parsed: Value = serde_json::from_str(&encoded).ok()?;
+    let uuid = parsed.get(DESK_GECKO_ID)?.as_str()?.to_ascii_lowercase();
+    if uuid.len() != 36 || !uuid.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-') {
+        return None;
+    }
+    if let Ok(raw) = std::fs::read_to_string(profile_dir.join("extensions.json")) {
+        if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
+            let active = doc
+                .get("addons")
+                .and_then(|addons| addons.as_array())
+                .map(|addons| {
+                    addons.iter().any(|addon| {
+                        addon.get("id").and_then(|id| id.as_str()) == Some(DESK_GECKO_ID)
+                            && addon.get("active").and_then(|flag| flag.as_bool()) != Some(false)
+                    })
+                })
+                .unwrap_or(false);
+            if !active {
+                return None;
+            }
+        }
+    }
+    Some(uuid)
+}
+
+fn chromium_user_data_dirs() -> Vec<std::path::PathBuf> {
+    if cfg!(windows) {
+        let local = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .or_else(dirs::data_local_dir);
+        let Some(local) = local else {
+            return Vec::new();
+        };
+        vec![
+            local.join("Google/Chrome/User Data"),
+            local.join("Microsoft/Edge/User Data"),
+            local.join("Chromium/User Data"),
+        ]
+    } else {
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|home| home.join(".config")));
+        let Some(config) = config else {
+            return Vec::new();
+        };
+        vec![
+            config.join("google-chrome"),
+            config.join("chromium"),
+            config.join("microsoft-edge"),
+        ]
+    }
+}
+
+fn known_desk_extension_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join("label-connect/extension/chromium"));
+    }
+    if cfg!(windows) {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) {
+            dirs.push(local.join("BlackForest/Desk-chromium"));
+        }
+    }
+    dirs
+}
+
+fn chromium_desk_ids(
+    profile_dir: &std::path::Path,
+    known_dirs: &[std::path::PathBuf],
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    for file in ["Preferences", "Secure Preferences"] {
+        let Ok(raw) = std::fs::read_to_string(profile_dir.join(file)) else {
+            continue;
+        };
+        let Ok(prefs) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(settings) = prefs
+            .pointer("/extensions/settings")
+            .and_then(|value| value.as_object())
+        else {
+            continue;
+        };
+        for (id, info) in settings {
+            if id.len() != 32 || !id.chars().all(|ch| ('a'..='p').contains(&ch)) {
+                continue;
+            }
+            if info.get("state").and_then(|state| state.as_i64()) == Some(0) {
+                continue;
+            }
+            let manifest_name = info
+                .pointer("/manifest/name")
+                .and_then(|name| name.as_str())
+                .unwrap_or("");
+            let extension_path = info
+                .get("path")
+                .and_then(|path| path.as_str())
+                .map(std::path::PathBuf::from);
+            let known = extension_path
+                .as_ref()
+                .map(|path| known_dirs.iter().any(|known| known == path))
+                .unwrap_or(false);
+            if id == DESK_CHROME_WEBSTORE_ID || manifest_name == DESK_EXTENSION_NAME || known {
+                ids.push(id.clone());
+            }
+        }
+    }
+    ids
+}
+
+fn desk_extension_origins() -> std::collections::HashSet<String> {
+    let mut origins = std::collections::HashSet::new();
+    origins.insert(format!("chrome-extension://{DESK_CHROME_WEBSTORE_ID}"));
+    for profile in firefox_profile_dirs() {
+        if let Some(uuid) = firefox_desk_uuid(&profile) {
+            origins.insert(format!("moz-extension://{uuid}"));
+        }
+    }
+    let known_dirs = known_desk_extension_dirs();
+    for dir in &known_dirs {
+        let id = chrome_extension_id_for_path(dir);
+        if !id.is_empty() {
+            origins.insert(format!("chrome-extension://{id}"));
+        }
+    }
+    for user_data in chromium_user_data_dirs() {
+        let Ok(entries) = std::fs::read_dir(&user_data) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name != "Default" && !name.starts_with("Profile ") {
+                continue;
+            }
+            for id in chromium_desk_ids(&entry.path(), &known_dirs) {
+                origins.insert(format!("chrome-extension://{id}"));
+            }
+        }
+    }
+    origins
+}
+
+fn is_desk_extension_origin(
+    origin: &str,
+    desk_origins: &std::collections::HashSet<String>,
+) -> bool {
+    let value = origin.trim();
+    !value.is_empty() && desk_origins.contains(value)
+}
+
+fn allowed_cors_origin(
+    origin: &str,
+    desk_origins: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let value = origin.trim();
+    if value == "https://shop.blackforestautomotive.com"
+        || value == "https://www.shop.blackforestautomotive.com"
+        || is_desk_extension_origin(value, desk_origins)
+    {
+        return Some(value.to_string());
+    }
+    None
+}
+
+/// Loopback Host only. `[::1]:port` must be accepted — Desk on Linux uses IPv6 localhost.
+pub fn is_loopback_host_header(host_header: &str) -> bool {
+    let raw = host_header.trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return false;
+    }
+    let host = if raw.starts_with('[') {
+        let Some(end) = raw.find(']') else {
+            return false;
+        };
+        let rest = &raw[end + 1..];
+        if !rest.is_empty()
+            && !(rest.starts_with(':') && rest[1..].chars().all(|c| c.is_ascii_digit()))
+        {
+            return false;
+        }
+        raw[1..end].to_string()
+    } else if raw.matches(':').count() == 1 {
+        let (name, port) = raw.split_once(':').unwrap_or((&raw, ""));
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        name.to_string()
+    } else {
+        raw
+    };
+    host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+fn presented_bridge_secret(req: &Request<Incoming>) -> String {
+    let direct = request_header(req, SECRET_HEADER);
+    if !direct.trim().is_empty() {
+        return direct.trim().to_string();
+    }
+    let auth = request_header(req, "authorization");
+    let trimmed = auth.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("bearer ") {
+        let start = trimmed.len() - rest.len();
+        return trimmed[start..].trim().to_string();
+    }
+    String::new()
+}
+
+fn secrets_match(presented: &str, expected: &str) -> bool {
+    let left = presented.as_bytes();
+    let right = expected.as_bytes();
+    if left.is_empty() || right.is_empty() || left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn read_bridge_secret_file(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() >= 32)
+        .unwrap_or_default()
+}
+
+/// Create or reuse the machine-local bridge secret. Never logs the value.
+pub fn ensure_bridge_secret() -> String {
+    let dir = match crate::session::ensure_session_dir() {
+        Ok(dir) => dir,
+        Err(_) => return String::new(),
+    };
+    let path = dir.join(SECRET_FILE_NAME);
+    let existing = read_bridge_secret_file(&path);
+    if !existing.is_empty() {
+        return existing;
+    }
+    let mut bytes = [0u8; 32];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        return String::new();
+    }
+    let secret = hex::encode(bytes);
+    let tmp = dir.join(format!("{SECRET_FILE_NAME}.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, format!("{secret}\n")).is_err() {
+        return read_bridge_secret_file(&path);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return read_bridge_secret_file(&path);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    secret
+}
+
+fn cors_headers(
+    builder: hyper::http::response::Builder,
+    origin: &str,
+    desk_origins: &std::collections::HashSet<String>,
+) -> hyper::http::response::Builder {
+    let mut builder = builder
+        .header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         .header(
             "Access-Control-Allow-Headers",
-            "Accept, Content-Type",
+            "Accept, Content-Type, Authorization, X-Blackforest-Bridge-Secret",
         )
         .header("Access-Control-Allow-Private-Network", "true")
         .header("Cache-Control", "no-store")
+        .header("Vary", "Origin");
+    if let Some(allowed) = allowed_cors_origin(origin, desk_origins) {
+        builder = builder.header("Access-Control-Allow-Origin", allowed);
+    }
+    builder
 }
 
-fn json_response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
+fn json_response(
+    status: StatusCode,
+    origin: &str,
+    desk_origins: &std::collections::HashSet<String>,
+    body: Value,
+) -> Response<Full<Bytes>> {
     let payload = body.to_string();
-    cors_headers(Response::builder())
+    cors_headers(Response::builder(), origin, desk_origins)
         .status(status)
         .header("Content-Type", "application/json; charset=utf-8")
         .body(Full::new(Bytes::from(payload)))
@@ -167,10 +531,7 @@ fn miss_meta() -> (bool, String, String, String) {
         .as_ref()
         .map(|s| s.is_expired(chrono::Utc::now()))
         .unwrap_or(false);
-    let person = stale
-        .as_ref()
-        .map(|s| s.person.clone())
-        .unwrap_or_default();
+    let person = stale.as_ref().map(|s| s.person.clone()).unwrap_or_default();
     let hint = if expired {
         "bridge_up_session_expired"
     } else {
@@ -216,11 +577,7 @@ fn parse_publish_body_fixed(text: &str) -> Option<WidgetSession> {
 }
 
 async fn read_body(req: Request<Incoming>) -> Result<String, String> {
-    let collected = req
-        .collect()
-        .await
-        .map_err(|e| e.to_string())?
-        .to_bytes();
+    let collected = req.collect().await.map_err(|e| e.to_string())?.to_bytes();
     if collected.len() > 32_768 {
         return Err("body_too_large".into());
     }
@@ -229,7 +586,10 @@ async fn read_body(req: Request<Incoming>) -> Result<String, String> {
 
 fn apply_lock(state: &BridgeState, source: &str) -> Value {
     let existing = read_session();
-    let had = existing.as_ref().map(|s| !s.token.is_empty()).unwrap_or(false);
+    let had = existing
+        .as_ref()
+        .map(|s| !s.token.is_empty())
+        .unwrap_or(false);
     let revoked = existing.as_ref().map(session_id).unwrap_or_default();
     lock_latch::set_latch(source, &revoked);
     if let Some(cb) = state.on_lock.read().as_ref() {
@@ -251,15 +611,35 @@ async fn handle(
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    let origin = request_header(&req, "origin");
+    let host = request_header(&req, "host");
+    let presented_secret = presented_bridge_secret(&req);
+    let desk_origins = desk_extension_origins();
+
+    if !is_loopback_host_header(&host) {
+        return Ok(json_response(
+            StatusCode::FORBIDDEN,
+            &origin,
+            &desk_origins,
+            json!({"ok": false, "error": "forbidden_host"}),
+        ));
+    }
 
     if method == Method::OPTIONS {
-        return Ok(json_response(StatusCode::NO_CONTENT, json!({})));
+        return Ok(json_response(
+            StatusCode::NO_CONTENT,
+            &origin,
+            &desk_origins,
+            json!({}),
+        ));
     }
 
     if path == PATH_HEALTH || path == "/" {
         if method != Method::GET {
             return Ok(json_response(
                 StatusCode::METHOD_NOT_ALLOWED,
+                &origin,
+                &desk_origins,
                 json!({"ok": false, "error": "method_not_allowed"}),
             ));
         }
@@ -301,23 +681,32 @@ async fn handle(
                 }
             }
         }
-        return Ok(json_response(StatusCode::OK, body));
+        return Ok(json_response(StatusCode::OK, &origin, &desk_origins, body));
     }
 
     if path == PATH_LOCK {
         if method != Method::POST && method != Method::DELETE {
             return Ok(json_response(
                 StatusCode::METHOD_NOT_ALLOWED,
+                &origin,
+                &desk_origins,
                 json!({"ok": false, "error": "method_not_allowed"}),
             ));
         }
-        return Ok(json_response(StatusCode::OK, apply_lock(&state, "v1-lock")));
+        return Ok(json_response(
+            StatusCode::OK,
+            &origin,
+            &desk_origins,
+            apply_lock(&state, "v1-lock"),
+        ));
     }
 
     if path == PATH_FOLLOW {
         if method != Method::POST {
             return Ok(json_response(
                 StatusCode::METHOD_NOT_ALLOWED,
+                &origin,
+                &desk_origins,
                 json!({"ok": false, "error": "method_not_allowed"}),
             ));
         }
@@ -326,12 +715,16 @@ async fn handle(
             Err(e) if e == "body_too_large" => {
                 return Ok(json_response(
                     StatusCode::PAYLOAD_TOO_LARGE,
+                    &origin,
+                    &desk_origins,
                     json!({"ok": false, "error": "body_too_large", "followed": false}),
                 ));
             }
             Err(_) => {
                 return Ok(json_response(
                     StatusCode::OK,
+                    &origin,
+                    &desk_origins,
                     json!({"ok": true, "followed": false, "reason": "follow_error"}),
                 ));
             }
@@ -353,27 +746,59 @@ async fn handle(
         } else {
             StatusCode::OK
         };
-        return Ok(json_response(status, result));
+        return Ok(json_response(status, &origin, &desk_origins, result));
     }
 
     if path == PATH_SESSION {
         match method {
             Method::GET => {
+                let desk_caller = is_desk_extension_origin(&origin, &desk_origins);
+                if !desk_caller {
+                    let expected = state.bridge_secret.read().clone();
+                    if expected.is_empty() {
+                        return Ok(json_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            &origin,
+                            &desk_origins,
+                            json!({"ok": false, "error": "bridge_secret_unavailable"}),
+                        ));
+                    }
+                    if !secrets_match(&presented_secret, &expected) {
+                        return Ok(json_response(
+                            StatusCode::UNAUTHORIZED,
+                            &origin,
+                            &desk_origins,
+                            json!({"ok": false, "error": "unauthorized"}),
+                        ));
+                    }
+                }
                 if let Some(session) = read_session() {
-                    return Ok(json_response(StatusCode::OK, session_payload(&session)));
+                    return Ok(json_response(
+                        StatusCode::OK,
+                        &origin,
+                        &desk_origins,
+                        session_payload(&session),
+                    ));
                 }
                 let (expired, _, hint, message) = miss_meta();
                 if let Some(cb) = state.on_session_miss.read().as_ref() {
                     cb(expired);
                 }
                 if let Some(session) = read_session() {
-                    return Ok(json_response(StatusCode::OK, session_payload(&session)));
+                    return Ok(json_response(
+                        StatusCode::OK,
+                        &origin,
+                        &desk_origins,
+                        session_payload(&session),
+                    ));
                 }
                 if expired {
                     let _ = purge_expired_session();
                 }
                 return Ok(json_response(
                     StatusCode::NOT_FOUND,
+                    &origin,
+                    &desk_origins,
                     json!({
                         "ok": false,
                         "error": "no_session",
@@ -389,6 +814,8 @@ async fn handle(
                     Err(_) => {
                         return Ok(json_response(
                             StatusCode::BAD_REQUEST,
+                            &origin,
+                            &desk_origins,
                             json!({"ok": false, "error": "bad_request"}),
                         ));
                     }
@@ -396,6 +823,8 @@ async fn handle(
                 let Some(next) = parse_publish_body_fixed(&text) else {
                     return Ok(json_response(
                         StatusCode::BAD_REQUEST,
+                        &origin,
+                        &desk_origins,
                         json!({
                             "ok": false,
                             "error": "bad_request",
@@ -406,6 +835,8 @@ async fn handle(
                 if !accepts_publish(&next) {
                     return Ok(json_response(
                         StatusCode::CONFLICT,
+                        &origin,
+                        &desk_origins,
                         json!({
                             "ok": false,
                             "error": "locked",
@@ -421,6 +852,8 @@ async fn handle(
                         }
                         Ok(json_response(
                             StatusCode::OK,
+                            &origin,
+                            &desk_origins,
                             json!({
                                 "ok": true,
                                 "person": next.person,
@@ -431,22 +864,30 @@ async fn handle(
                     }
                     Err(_) => Ok(json_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
+                        &origin,
+                        &desk_origins,
                         json!({"ok": false, "error": "write_failed"}),
                     )),
                 }
             }
             Method::DELETE => Ok(json_response(
                 StatusCode::OK,
+                &origin,
+                &desk_origins,
                 apply_lock(&state, "delete-session"),
             )),
             _ => Ok(json_response(
                 StatusCode::METHOD_NOT_ALLOWED,
+                &origin,
+                &desk_origins,
                 json!({"ok": false, "error": "method_not_allowed"}),
             )),
         }
     } else {
         Ok(json_response(
             StatusCode::NOT_FOUND,
+            &origin,
+            &desk_origins,
             json!({"ok": false, "error": "not_found"}),
         ))
     }
@@ -494,6 +935,7 @@ async fn serve_listener(
 
 /// Start the Desk bridge on IPv4 and best-effort IPv6 (::1).
 pub async fn start_desk_session_bridge(state: Arc<BridgeState>) -> anyhow::Result<BridgeHandle> {
+    *state.bridge_secret.write() = ensure_bridge_secret();
     let host = bridge_host();
     let port = bridge_port();
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
@@ -563,6 +1005,7 @@ mod tests {
     }
 
     async fn start_on_port(state: Arc<BridgeState>, port: u16) -> anyhow::Result<BridgeHandle> {
+        *state.bridge_secret.write() = ensure_bridge_secret();
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse()?;
         let listener = TcpListener::bind(addr).await?;
         let bound = listener.local_addr()?;
@@ -600,7 +1043,10 @@ mod tests {
         assert_eq!(health["service"], "blackforest-tools-desk-bridge");
         assert_eq!(
             reqwest::Client::new()
-                .request(reqwest::Method::OPTIONS, format!("{base}/v1/widget-session"))
+                .request(
+                    reqwest::Method::OPTIONS,
+                    format!("{base}/v1/widget-session")
+                )
                 .header("Access-Control-Request-Private-Network", "true")
                 .send()
                 .await
@@ -613,7 +1059,20 @@ mod tests {
             "true"
         );
 
-        let miss = reqwest::get(format!("{base}/v1/widget-session"))
+        let unauth = reqwest::get(format!("{base}/v1/widget-session"))
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), 401);
+        let unauth_body: Value = unauth.json().await.unwrap();
+        assert_eq!(unauth_body["error"], "unauthorized");
+        assert!(unauth_body.get("token").is_none());
+
+        let secret = bridge.state.bridge_secret.read().clone();
+        assert!(secret.len() >= 32);
+        let miss = reqwest::Client::new()
+            .get(format!("{base}/v1/widget-session"))
+            .header("X-Blackforest-Bridge-Secret", &secret)
+            .send()
             .await
             .unwrap();
         assert_eq!(miss.status(), 404);
@@ -627,7 +1086,10 @@ mod tests {
         };
         write_session(&session).unwrap();
 
-        let got: Value = reqwest::get(format!("{base}/v1/widget-session"))
+        let got: Value = reqwest::Client::new()
+            .get(format!("{base}/v1/widget-session"))
+            .header("X-Blackforest-Bridge-Secret", secret)
+            .send()
             .await
             .unwrap()
             .json()
@@ -660,11 +1122,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), 200);
 
-        let lock = client
-            .post(format!("{base}/v1/lock"))
-            .send()
-            .await
-            .unwrap();
+        let lock = client.post(format!("{base}/v1/lock")).send().await.unwrap();
         assert_eq!(lock.status(), 200);
         let body: Value = lock.json().await.unwrap();
         assert_eq!(body["locked"], true);
@@ -726,6 +1184,122 @@ mod tests {
         assert_eq!(body4["reason"], "follow_off");
 
         bridge.stop().await;
+    }
+
+    #[tokio::test]
+    async fn session_get_rejects_foreign_origin_cors_and_rebinding_host() {
+        let _guard = test_lock();
+        let bridge = boot_test_bridge().await;
+        let base = format!("http://127.0.0.1:{}", bridge.port);
+        let client = reqwest::Client::new();
+        let secret = bridge.state.bridge_secret.read().clone();
+
+        let session = WidgetSession {
+            token: "desk-tok".into(),
+            expires_at: "2099-01-01T00:00:00.000Z".into(),
+            person: "logan".into(),
+            role: "desk".into(),
+            login_at: "2099-01-01T00:00:00.000Z".into(),
+        };
+        write_session(&session).unwrap();
+
+        let foreign = client
+            .get(format!("{base}/v1/widget-session"))
+            .header("Origin", "https://evil.example")
+            .header("X-Blackforest-Bridge-Secret", &secret)
+            .send()
+            .await
+            .unwrap();
+        // Secret is present, so the body is returned to a non-browser client.
+        // A browser page on that origin still cannot read it: ACAO is not *.
+        assert_eq!(foreign.status(), 200);
+        assert!(foreign
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none());
+
+        let rebound = client
+            .get(format!("{base}/v1/widget-session"))
+            .header("Host", "evil.example")
+            .header("X-Blackforest-Bridge-Secret", &secret)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rebound.status(), 403);
+        let rebound_body: Value = rebound.json().await.unwrap();
+        assert_eq!(rebound_body["error"], "forbidden_host");
+        assert!(rebound_body.get("token").is_none());
+
+        let shop = client
+            .get(format!("{base}/health"))
+            .header("Origin", "https://shop.blackforestautomotive.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            shop.headers()
+                .get("access-control-allow-origin")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "https://shop.blackforestautomotive.com"
+        );
+
+        let desk = client
+            .get(format!("{base}/v1/widget-session"))
+            .header(
+                "Origin",
+                format!("chrome-extension://{DESK_CHROME_WEBSTORE_ID}"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(desk.status(), 200);
+        assert_eq!(
+            desk.headers()
+                .get("access-control-allow-origin")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            format!("chrome-extension://{DESK_CHROME_WEBSTORE_ID}")
+        );
+        let desk_body: Value = desk.json().await.unwrap();
+        assert_eq!(desk_body["ok"], true);
+        assert!(
+            desk_body
+                .get("token")
+                .and_then(|token| token.as_str())
+                .unwrap_or("")
+                .len()
+                > 0
+        );
+
+        let website = client
+            .get(format!("{base}/v1/widget-session"))
+            .header("Origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(website.status(), 401);
+        assert!(website
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none());
+        let website_body: Value = website.json().await.unwrap();
+        assert_eq!(website_body["error"], "unauthorized");
+        assert!(website_body.get("token").is_none());
+
+        let _ = clear_session();
+        bridge.stop().await;
+    }
+
+    #[test]
+    fn loopback_host_header_accepts_ipv6_localhost() {
+        assert!(is_loopback_host_header("127.0.0.1:8788"));
+        assert!(is_loopback_host_header("[::1]:8788"));
+        assert!(is_loopback_host_header("localhost"));
+        assert!(!is_loopback_host_header("evil.example:8788"));
+        assert!(!is_loopback_host_header(""));
     }
 
     #[test]

@@ -4,9 +4,11 @@
  * Loopback HTTP bridge so Black Forest Desk (Firefox/Chromium extension) can
  * share the widget Bearer with Tools / Plasma without re-typing the desk PIN.
  *
- * Binds 127.0.0.1 only. Never logs the token.
+ * Binds 127.0.0.1 only. Never logs the token or the bridge secret.
  *
- * GET    /v1/widget-session  — Desk imports Tools/Plasma session
+ * GET    /v1/widget-session  — Desk imports Tools/Plasma session.
+ *                             The installed Desk extension Origin may read it.
+ *                             Every other caller needs X-Blackforest-Bridge-Secret.
  * POST   /v1/widget-session  — Desk (or site capture) publishes token into the shared file
  * DELETE /v1/widget-session  — website/Desk lock → clear shared Bearer (+ Tools SPA via onLock)
  * POST   /v1/lock            — same as DELETE (explicit lock alias)
@@ -23,6 +25,16 @@ const {
   clearSession,
 } = require("./shared-session");
 const { sessionId } = require("./lock-latch");
+const {
+  ensureBridgeSecret,
+  deskExtensionOrigins,
+  isDeskExtensionOrigin,
+  isLoopbackHostHeader,
+  presentedBridgeSecret,
+  secretsMatch,
+  bridgeCorsHeaders,
+  SECRET_HEADER,
+} = require("./desk-bridge-auth");
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 8788;
@@ -47,19 +59,12 @@ function bridgeHost(env = process.env) {
   return host === "localhost" ? "127.0.0.1" : host;
 }
 
-function json(res, status, body) {
+function json(req, res, status, body, deskOrigins) {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": Buffer.byteLength(payload),
-    "Cache-Control": "no-store",
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Accept, Content-Type",
-    // Shop is HTTPS. Chromium on Linux will not call this loopback bridge
-    // without Private Network Access on the preflight. Gate/lock stay here,
-    // never on the Labels print service.
-    "Access-Control-Allow-Private-Network": "true",
+    ...bridgeCorsHeaders(req, deskOrigins),
   });
   res.end(payload);
 }
@@ -148,6 +153,9 @@ function parsePublishBody(text) {
  *   clearSession?: typeof clearSession,
  *   acceptPublish?: (session: object) => boolean,
  *   lockInfo?: () => { locked: boolean, lockedAt: number },
+ *   bridgeSecret?: string,
+ *   deskExtensionOrigins?: Iterable<string>,
+ *   env?: NodeJS.ProcessEnv,
  * }} [opts]
  */
 function startDeskSessionBridge(opts = {}) {
@@ -157,6 +165,18 @@ function startDeskSessionBridge(opts = {}) {
   const clear = opts.clearSession || clearSession;
   const host = opts.host || bridgeHost();
   const port = opts.port != null ? opts.port : bridgePort();
+  const env = opts.env || process.env;
+  const bridgeSecret =
+    typeof opts.bridgeSecret === "string" && opts.bridgeSecret
+      ? opts.bridgeSecret
+      : ensureBridgeSecret(env);
+  const fixedDeskOrigins = opts.deskExtensionOrigins
+    ? new Set(opts.deskExtensionOrigins)
+    : null;
+
+  function currentDeskOrigins() {
+    return fixedDeskOrigins || deskExtensionOrigins(env);
+  }
 
   function applyLock(source) {
     const existing = read();
@@ -198,7 +218,7 @@ function startDeskSessionBridge(opts = {}) {
       } catch (error) {
         try {
           if (!res.headersSent) {
-            json(res, 500, { ok: false, error: "bridge_error" });
+            json(req, res, 500, { ok: false, error: "bridge_error" }, currentDeskOrigins());
           } else {
             res.end();
           }
@@ -232,8 +252,14 @@ function startDeskSessionBridge(opts = {}) {
 
   function handleRequest(req, res) {
     const method = req.method || "GET";
+    const deskOrigins = currentDeskOrigins();
+    const reply = (status, body) => json(req, res, status, body, deskOrigins);
+    if (!isLoopbackHostHeader(req.headers.host)) {
+      reply(403, { ok: false, error: "forbidden_host" });
+      return;
+    }
     if (method === "OPTIONS") {
-      json(res, 204, {});
+      reply(204, {});
       return;
     }
 
@@ -241,13 +267,13 @@ function startDeskSessionBridge(opts = {}) {
     try {
       pathname = new URL(req.url || "/", `http://${host}:${port}`).pathname;
     } catch {
-      json(res, 400, { ok: false, error: "bad_request" });
+      reply(400, { ok: false, error: "bad_request" });
       return;
     }
 
     if (pathname === PATH_HEALTH || pathname === "/") {
       if (method !== "GET") {
-        json(res, 405, { ok: false, error: "method_not_allowed" });
+        reply(405, { ok: false, error: "method_not_allowed" });
         return;
       }
       const respondHealth = (session) => {
@@ -262,7 +288,7 @@ function startDeskSessionBridge(opts = {}) {
               hasSession: false,
               ...missMeta(peek),
             };
-        json(res, 200, {
+        reply(200, {
           ok: true,
           service: "blackforest-tools-desk-bridge",
           hasSession: meta.hasSession,
@@ -298,13 +324,13 @@ function startDeskSessionBridge(opts = {}) {
 
     if (pathname === PATH_LOCK) {
       if (method !== "POST" && method !== "DELETE") {
-        json(res, 405, { ok: false, error: "method_not_allowed" });
+        reply(405, { ok: false, error: "method_not_allowed" });
         return;
       }
       applyLock("v1-lock")
-        .then((body) => json(res, 200, body))
+        .then((body) => reply(200, body))
         .catch((error) => {
-          json(res, 500, {
+          reply(500, {
             ok: false,
             error: "lock_failed",
             message: error instanceof Error ? error.message : "lock failed",
@@ -315,13 +341,13 @@ function startDeskSessionBridge(opts = {}) {
 
     if (pathname === PATH_FOLLOW) {
       if (method !== "POST") {
-        json(res, 405, { ok: false, error: "method_not_allowed" });
+        reply(405, { ok: false, error: "method_not_allowed" });
         return;
       }
       readBody(req)
         .then((text) => {
           if (typeof opts.onFollow !== "function") {
-            json(res, 200, { ok: true, followed: false, reason: "no_handler" });
+            reply(200, { ok: true, followed: false, reason: "no_handler" });
             return;
           }
           return Promise.resolve(opts.onFollow(text)).then((result) => {
@@ -329,7 +355,7 @@ function startDeskSessionBridge(opts = {}) {
               result && typeof result === "object"
                 ? result
                 : { ok: true, followed: Boolean(result) };
-            json(res, body.ok === false && body.error === "missing_ro" ? 400 : 200, {
+            reply(body.ok === false && body.error === "missing_ro" ? 400 : 200, {
               ok: body.ok !== false,
               followed: Boolean(body.followed),
               reason: body.reason || (body.followed ? "open_job" : "follow_off"),
@@ -340,10 +366,10 @@ function startDeskSessionBridge(opts = {}) {
         })
         .catch((error) => {
           if (error && error.message === "body_too_large") {
-            json(res, 413, { ok: false, error: "body_too_large", followed: false });
+            reply(413, { ok: false, error: "body_too_large", followed: false });
             return;
           }
-          json(res, 200, {
+          reply(200, {
             ok: true,
             followed: false,
             reason: "follow_error",
@@ -354,6 +380,17 @@ function startDeskSessionBridge(opts = {}) {
 
     if (pathname === PATH_SESSION) {
       if (method === "GET") {
+        const deskCaller = isDeskExtensionOrigin(req.headers.origin, deskOrigins);
+        if (!deskCaller) {
+          if (!bridgeSecret) {
+            reply(503, { ok: false, error: "bridge_secret_unavailable" });
+            return;
+          }
+          if (!secretsMatch(presentedBridgeSecret(req), bridgeSecret)) {
+            reply(401, { ok: false, error: "unauthorized" });
+            return;
+          }
+        }
         const respondMiss = () => {
           const meta = missMeta(peek);
           // Drop stale file so health matches Desk (optional purge).
@@ -364,7 +401,7 @@ function startDeskSessionBridge(opts = {}) {
               // ignore
             }
           }
-          json(res, 404, {
+          reply(404, {
             ok: false,
             error: "no_session",
             hint: meta.hint,
@@ -375,7 +412,7 @@ function startDeskSessionBridge(opts = {}) {
 
         const payload = sessionPayload(read());
         if (payload) {
-          json(res, 200, payload);
+          reply(200, payload);
           return;
         }
 
@@ -385,7 +422,7 @@ function startDeskSessionBridge(opts = {}) {
             .then(() => {
               const retry = sessionPayload(read());
               if (retry) {
-                json(res, 200, retry);
+                reply(200, retry);
                 return;
               }
               respondMiss();
@@ -405,7 +442,7 @@ function startDeskSessionBridge(opts = {}) {
           .then((text) => {
             const next = parsePublishBody(text);
             if (!next) {
-              json(res, 400, {
+              reply(400, {
                 ok: false,
                 error: "bad_request",
                 message: "Body needs token + expiresAt (or widgetToken + widgetExpiresAt).",
@@ -413,7 +450,7 @@ function startDeskSessionBridge(opts = {}) {
               return;
             }
             if (typeof opts.acceptPublish === "function" && !opts.acceptPublish(next)) {
-              json(res, 409, {
+              reply(409, {
                 ok: false,
                 error: "locked",
                 message: "Tools is locked. Unlock with the PIN first.",
@@ -425,14 +462,14 @@ function startDeskSessionBridge(opts = {}) {
               if (typeof opts.onPublished === "function") {
                 opts.onPublished(next);
               }
-              json(res, 200, {
+              reply(200, {
                 ok: true,
                 person: next.person,
                 role: next.role,
                 expiresAt: next.expiresAt,
               });
             } catch (error) {
-              json(res, 500, {
+              reply(500, {
                 ok: false,
                 error: "write_failed",
                 message: error instanceof Error ? error.message : "write failed",
@@ -440,16 +477,16 @@ function startDeskSessionBridge(opts = {}) {
             }
           })
           .catch(() => {
-            json(res, 400, { ok: false, error: "bad_request" });
+            reply(400, { ok: false, error: "bad_request" });
           });
         return;
       }
 
       if (method === "DELETE") {
         applyLock("delete-session")
-          .then((body) => json(res, 200, body))
+          .then((body) => reply(200, body))
           .catch((error) => {
-            json(res, 500, {
+            reply(500, {
               ok: false,
               error: "lock_failed",
               message: error instanceof Error ? error.message : "lock failed",
@@ -458,11 +495,11 @@ function startDeskSessionBridge(opts = {}) {
         return;
       }
 
-      json(res, 405, { ok: false, error: "method_not_allowed" });
+      reply(405, { ok: false, error: "method_not_allowed" });
       return;
     }
 
-    json(res, 404, { ok: false, error: "not_found" });
+    reply(404, { ok: false, error: "not_found" });
   }
 
   const ready = new Promise((resolve) => {
@@ -522,4 +559,5 @@ module.exports = {
   sessionPayload,
   parsePublishBody,
   missMeta,
+  SECRET_HEADER,
 };
