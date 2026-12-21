@@ -6,7 +6,8 @@ import QRCode from "qrcode";
 import { describePrinter } from "./shared/detect.mjs";
 import { sendPdfToQueue, sendToQueue } from "./shared/print.mjs";
 import { safePageKey } from "./shared/media.mjs";
-import { corsAllowed, shopPrintCorsEnabled } from "./shared/cors.mjs";
+import { corsAllowed, shopPrintCorsEnabled, writeOriginAllowed } from "./shared/cors.mjs";
+import { labelsHost } from "./shared/bind.mjs";
 import { createRoPrintStore } from "./shared/ro-idempotency.mjs";
 import { normalizeRoPayload, planRoPrint, renderRoLabelPdf, roLabelLines } from "./shared/ro-label.mjs";
 import {
@@ -23,8 +24,8 @@ const labelsFile = path.join(dataDir, "labels.json");
 const roPrintsFile = path.join(dataDir, "ro-prints.json");
 const roPrintStore = createRoPrintStore(roPrintsFile);
 const port = Number(process.env.PORT || 8080);
-// Windows asks for a firewall exception when a process listens on every interface.
-const host = process.env.LABELS_HOST || (process.platform === "win32" ? "127.0.0.1" : "0.0.0.0");
+// Loopback on every platform. Override with LABELS_HOST only when a desk asks for it.
+const host = labelsHost();
 
 const types = {
   ".html": "text/html; charset=utf-8",
@@ -138,6 +139,13 @@ const server = createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
   try {
     if (applyCors(req, res, url)) return;
+    if (!writeOriginAllowed(req.headers.origin, req.method, url.pathname, url.searchParams)) {
+      send(res, 403, {
+        error: "origin_not_allowed",
+        message: "This Labels service does not allow that web origin.",
+      });
+      return;
+    }
     if (req.method === "GET" && url.pathname === "/api/qr") {
       const text = (url.searchParams.get("text") || " ").slice(0, 80);
       const qr = QRCode.create(text, { errorCorrectionLevel: "M" });
@@ -306,5 +314,7 @@ const server = createServer(async (req, res) => {
 });
 
 server.listen(port, host, () => {
-  console.log(`Labels listening on ${host}:${port}`);
+  const bound = server.address();
+  const boundPort = bound && typeof bound === "object" ? bound.port : port;
+  console.log(`Labels listening on ${host}:${boundPort}`);
 });

@@ -7,8 +7,9 @@
  * - Local secret: generated on this machine, stored mode 0600 next to the
  *   widget session file. Never logged. Never a repo constant.
  * - CORS: shop origin and the installed Desk extension origin only.
- * - GET /v1/widget-session: that Desk origin may read the session. Every
- *   other caller, including a request with no Origin, needs the local secret.
+ * - GET /v1/widget-session, lock, follow, session publish, and session delete:
+ *   that Desk origin may call them. Every other caller, including a request
+ *   with no Origin, needs the local secret.
  * - Host: loopback only, so a DNS-rebinding page cannot treat the bridge as
  *   same-origin.
  */
@@ -347,6 +348,24 @@ function secretsMatch(presented, expected) {
   return crypto.timingSafeEqual(left, right);
 }
 
+/**
+ * Same rule as GET /v1/widget-session: the installed Desk extension Origin,
+ * or the machine-local secret. A shop page or a request with no Origin still
+ * needs the secret. Does not widen the token read.
+ */
+function bridgeCallerAuthorized(req, bridgeSecret, deskOrigins = deskExtensionOrigins()) {
+  if (isDeskExtensionOrigin(req && req.headers ? req.headers.origin : "", deskOrigins)) {
+    return { ok: true };
+  }
+  if (!bridgeSecret) {
+    return { ok: false, status: 503, error: "bridge_secret_unavailable" };
+  }
+  if (!secretsMatch(presentedBridgeSecret(req), bridgeSecret)) {
+    return { ok: false, status: 401, error: "unauthorized" };
+  }
+  return { ok: true };
+}
+
 function bridgeCorsHeaders(req, deskOrigins = deskExtensionOrigins()) {
   const origin = allowedCorsOrigin(req && req.headers ? req.headers.origin : "", deskOrigins);
   const headers = {
@@ -380,5 +399,6 @@ module.exports = {
   isLoopbackHostHeader,
   presentedBridgeSecret,
   secretsMatch,
+  bridgeCallerAuthorized,
   bridgeCorsHeaders,
 };

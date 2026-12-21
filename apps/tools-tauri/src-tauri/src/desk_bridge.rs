@@ -323,7 +323,7 @@ fn chromium_desk_ids(
     ids
 }
 
-fn desk_extension_origins() -> std::collections::HashSet<String> {
+pub(crate) fn desk_extension_origins() -> std::collections::HashSet<String> {
     let mut origins = std::collections::HashSet::new();
     origins.insert(format!("chrome-extension://{DESK_CHROME_WEBSTORE_ID}"));
     for profile in firefox_profile_dirs() {
@@ -420,6 +420,25 @@ fn presented_bridge_secret(req: &Request<Incoming>) -> String {
         return trimmed[start..].trim().to_string();
     }
     String::new()
+}
+
+/// Same rule as GET /v1/widget-session: installed Desk Origin, or the local secret.
+fn bridge_caller_authorized(
+    origin: &str,
+    presented_secret: &str,
+    expected_secret: &str,
+    desk_origins: &std::collections::HashSet<String>,
+) -> Result<(), (StatusCode, &'static str)> {
+    if is_desk_extension_origin(origin, desk_origins) {
+        return Ok(());
+    }
+    if expected_secret.is_empty() {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "bridge_secret_unavailable"));
+    }
+    if !secrets_match(presented_secret, expected_secret) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    Ok(())
 }
 
 fn secrets_match(presented: &str, expected: &str) -> bool {
@@ -693,6 +712,17 @@ async fn handle(
                 json!({"ok": false, "error": "method_not_allowed"}),
             ));
         }
+        let expected = state.bridge_secret.read().clone();
+        if let Err((status, error)) =
+            bridge_caller_authorized(&origin, &presented_secret, &expected, &desk_origins)
+        {
+            return Ok(json_response(
+                status,
+                &origin,
+                &desk_origins,
+                json!({"ok": false, "error": error}),
+            ));
+        }
         return Ok(json_response(
             StatusCode::OK,
             &origin,
@@ -708,6 +738,17 @@ async fn handle(
                 &origin,
                 &desk_origins,
                 json!({"ok": false, "error": "method_not_allowed"}),
+            ));
+        }
+        let expected = state.bridge_secret.read().clone();
+        if let Err((status, error)) =
+            bridge_caller_authorized(&origin, &presented_secret, &expected, &desk_origins)
+        {
+            return Ok(json_response(
+                status,
+                &origin,
+                &desk_origins,
+                json!({"ok": false, "error": error, "followed": false}),
             ));
         }
         let text = match read_body(req).await {
@@ -752,25 +793,16 @@ async fn handle(
     if path == PATH_SESSION {
         match method {
             Method::GET => {
-                let desk_caller = is_desk_extension_origin(&origin, &desk_origins);
-                if !desk_caller {
-                    let expected = state.bridge_secret.read().clone();
-                    if expected.is_empty() {
-                        return Ok(json_response(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            &origin,
-                            &desk_origins,
-                            json!({"ok": false, "error": "bridge_secret_unavailable"}),
-                        ));
-                    }
-                    if !secrets_match(&presented_secret, &expected) {
-                        return Ok(json_response(
-                            StatusCode::UNAUTHORIZED,
-                            &origin,
-                            &desk_origins,
-                            json!({"ok": false, "error": "unauthorized"}),
-                        ));
-                    }
+                let expected = state.bridge_secret.read().clone();
+                if let Err((status, error)) =
+                    bridge_caller_authorized(&origin, &presented_secret, &expected, &desk_origins)
+                {
+                    return Ok(json_response(
+                        status,
+                        &origin,
+                        &desk_origins,
+                        json!({"ok": false, "error": error}),
+                    ));
                 }
                 if let Some(session) = read_session() {
                     return Ok(json_response(
@@ -809,6 +841,17 @@ async fn handle(
                 ));
             }
             Method::POST => {
+                let expected = state.bridge_secret.read().clone();
+                if let Err((status, error)) =
+                    bridge_caller_authorized(&origin, &presented_secret, &expected, &desk_origins)
+                {
+                    return Ok(json_response(
+                        status,
+                        &origin,
+                        &desk_origins,
+                        json!({"ok": false, "error": error}),
+                    ));
+                }
                 let text = match read_body(req).await {
                     Ok(t) => t,
                     Err(_) => {
@@ -870,12 +913,25 @@ async fn handle(
                     )),
                 }
             }
-            Method::DELETE => Ok(json_response(
-                StatusCode::OK,
-                &origin,
-                &desk_origins,
-                apply_lock(&state, "delete-session"),
-            )),
+            Method::DELETE => {
+                let expected = state.bridge_secret.read().clone();
+                if let Err((status, error)) =
+                    bridge_caller_authorized(&origin, &presented_secret, &expected, &desk_origins)
+                {
+                    return Ok(json_response(
+                        status,
+                        &origin,
+                        &desk_origins,
+                        json!({"ok": false, "error": error}),
+                    ));
+                }
+                Ok(json_response(
+                    StatusCode::OK,
+                    &origin,
+                    &desk_origins,
+                    apply_lock(&state, "delete-session"),
+                ))
+            }
             _ => Ok(json_response(
                 StatusCode::METHOD_NOT_ALLOWED,
                 &origin,
@@ -1109,8 +1165,10 @@ mod tests {
         let base = format!("http://127.0.0.1:{}", bridge.port);
         let client = reqwest::Client::new();
 
+        let secret = bridge.state.bridge_secret.read().clone();
         let res = client
             .post(format!("{base}/v1/widget-session"))
+            .header("X-Blackforest-Bridge-Secret", &secret)
             .json(&json!({
                 "token": "pub-tok",
                 "expiresAt": "2099-06-01T00:00:00.000Z",
@@ -1122,7 +1180,12 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), 200);
 
-        let lock = client.post(format!("{base}/v1/lock")).send().await.unwrap();
+        let lock = client
+            .post(format!("{base}/v1/lock"))
+            .header("X-Blackforest-Bridge-Secret", &secret)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(lock.status(), 200);
         let body: Value = lock.json().await.unwrap();
         assert_eq!(body["locked"], true);
@@ -1138,10 +1201,12 @@ mod tests {
         let bridge = boot_test_bridge().await;
         let base = format!("http://127.0.0.1:{}", bridge.port);
         let client = reqwest::Client::new();
+        let secret = bridge.state.bridge_secret.read().clone();
         *bridge.state.follow_enabled.write() = true;
 
         let off = client
             .post(format!("{base}/v1/follow"))
+            .header("X-Blackforest-Bridge-Secret", &secret)
             .json(&json!({"ro": "RO-1", "event": "open"}))
             .send()
             .await
@@ -1154,6 +1219,7 @@ mod tests {
 
         let again = client
             .post(format!("{base}/v1/follow"))
+            .header("X-Blackforest-Bridge-Secret", &secret)
             .json(&json!({"ro": "RO-1", "event": "open"}))
             .send()
             .await
@@ -1164,6 +1230,7 @@ mod tests {
 
         let ignored = client
             .post(format!("{base}/v1/follow"))
+            .header("X-Blackforest-Bridge-Secret", &secret)
             .json(&json!({"ro": "RO-9", "event": "estimate"}))
             .send()
             .await
@@ -1175,6 +1242,7 @@ mod tests {
         *bridge.state.follow_enabled.write() = false;
         let disabled = client
             .post(format!("{base}/v1/follow"))
+            .header("X-Blackforest-Bridge-Secret", &secret)
             .json(&json!({"ro": "RO-2", "event": "open"}))
             .send()
             .await
@@ -1289,7 +1357,40 @@ mod tests {
         assert_eq!(website_body["error"], "unauthorized");
         assert!(website_body.get("token").is_none());
 
+        let unauth_lock = client.post(format!("{base}/v1/lock")).send().await.unwrap();
+        assert_eq!(unauth_lock.status(), 401);
+        let unauth_follow = client
+            .post(format!("{base}/v1/follow"))
+            .json(&json!({"ro": "RO-1", "event": "open"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_follow.status(), 401);
+        let unauth_publish = client
+            .post(format!("{base}/v1/widget-session"))
+            .json(&json!({
+                "token": "stolen",
+                "expiresAt": "2099-01-01T00:00:00.000Z",
+                "person": "logan"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_publish.status(), 401);
+
+        let desk_lock = client
+            .post(format!("{base}/v1/lock"))
+            .header(
+                "Origin",
+                format!("chrome-extension://{DESK_CHROME_WEBSTORE_ID}"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(desk_lock.status(), 200);
+
         let _ = clear_session();
+        lock_latch::clear_latch();
         bridge.stop().await;
     }
 

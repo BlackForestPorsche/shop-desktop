@@ -6,9 +6,15 @@ const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
-const { startDeskSessionBridge, PATH_SESSION } = require("../src/desk-session-bridge");
+const {
+  startDeskSessionBridge,
+  PATH_SESSION,
+  PATH_LOCK,
+  PATH_FOLLOW,
+} = require("../src/desk-session-bridge");
 const {
   allowedCorsOrigin,
+  bridgeCallerAuthorized,
   bridgeSecretPath,
   deskExtensionOrigins,
   ensureBridgeSecret,
@@ -29,33 +35,40 @@ const SESSION = {
   role: "desk",
 };
 
-function request(port, { method = "GET", path: reqPath = PATH_SESSION, headers = {} } = {}) {
+function request(port, { method = "GET", path: reqPath = PATH_SESSION, headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
+    const payload = body == null ? null : Buffer.from(typeof body === "string" ? body : JSON.stringify(body));
     const req = http.request(
       {
         hostname: "127.0.0.1",
         port,
         path: reqPath,
         method,
-        headers,
+        headers: payload
+          ? { "content-type": "application/json", "content-length": payload.length, ...headers }
+          : headers,
       },
       (res) => {
         const chunks = [];
         res.on("data", (chunk) => chunks.push(chunk));
         res.on("end", () => {
           const text = Buffer.concat(chunks).toString("utf8");
-          let body = null;
+          let parsed = null;
           try {
-            body = text ? JSON.parse(text) : null;
+            parsed = text ? JSON.parse(text) : null;
           } catch {
-            body = text;
+            parsed = text;
           }
-          resolve({ status: res.statusCode, headers: res.headers, body, text });
+          resolve({ status: res.statusCode, headers: res.headers, body: parsed, text });
         });
       },
     );
     req.on("error", reject);
-    req.end();
+    if (payload) {
+      req.end(payload);
+    } else {
+      req.end();
+    }
   });
 }
 
@@ -243,6 +256,192 @@ test("Desk origins are the Chrome Web Store id and this profile's Firefox Desk U
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("lock, follow, publish, and delete refuse a caller with no secret and no Desk origin", async () => {
+  let written = { ...SESSION };
+  let lockCalls = 0;
+  let followCalls = 0;
+  await withBridge(
+    async (port) => {
+      const publish = await request(port, {
+        method: "POST",
+        body: { token: "stolen", expiresAt: "2099-01-01T00:00:00.000Z", person: "logan" },
+      });
+      assert.equal(publish.status, 401);
+      assert.equal(publish.body.error, "unauthorized");
+      assert.equal(written.token, SESSION.token);
+
+      const lock = await request(port, { method: "POST", path: PATH_LOCK });
+      assert.equal(lock.status, 401);
+      assert.equal(lockCalls, 0);
+
+      const del = await request(port, { method: "DELETE" });
+      assert.equal(del.status, 401);
+      assert.equal(written.token, SESSION.token);
+
+      const follow = await request(port, {
+        method: "POST",
+        path: PATH_FOLLOW,
+        body: { ro: "1042", event: "open" },
+      });
+      assert.equal(follow.status, 401);
+      assert.equal(followCalls, 0);
+
+      const shop = await request(port, {
+        method: "POST",
+        path: PATH_LOCK,
+        headers: { origin: "https://shop.blackforestautomotive.com" },
+      });
+      assert.equal(shop.status, 401);
+      assert.equal(lockCalls, 0);
+
+      const foreignExt = await request(port, {
+        method: "POST",
+        path: PATH_FOLLOW,
+        headers: { origin: "chrome-extension://abcdefghijklmnopqrstuvwxyzabcdef" },
+        body: { ro: "1042", event: "open" },
+      });
+      assert.equal(foreignExt.status, 401);
+      assert.equal(followCalls, 0);
+    },
+    {
+      readSession: () => written,
+      writeSession: (next) => {
+        written = next;
+      },
+      onLock: async () => {
+        lockCalls += 1;
+        written = null;
+      },
+      onFollow: () => {
+        followCalls += 1;
+        return { ok: true, followed: true, reason: "open_job" };
+      },
+    },
+  );
+});
+
+test("the local secret still allows lock, follow, publish, and delete", async () => {
+  let written = null;
+  let lockCalls = 0;
+  let followCalls = 0;
+  await withBridge(
+    async (port) => {
+      const publish = await request(port, {
+        method: "POST",
+        headers: { "x-blackforest-bridge-secret": TEST_BRIDGE_SECRET },
+        body: { token: "from-dashboard", expiresAt: "2099-01-01T00:00:00.000Z", person: "logan" },
+      });
+      assert.equal(publish.status, 200);
+      assert.equal(written.token, "from-dashboard");
+
+      const follow = await request(port, {
+        method: "POST",
+        path: PATH_FOLLOW,
+        headers: { "x-blackforest-bridge-secret": TEST_BRIDGE_SECRET },
+        body: { ro: "1042", event: "open" },
+      });
+      assert.equal(follow.status, 200);
+      assert.equal(followCalls, 1);
+
+      const lock = await request(port, {
+        method: "POST",
+        path: PATH_LOCK,
+        headers: { "x-blackforest-bridge-secret": TEST_BRIDGE_SECRET },
+      });
+      assert.equal(lock.status, 200);
+      assert.equal(lockCalls, 1);
+    },
+    {
+      readSession: () => written,
+      writeSession: (next) => {
+        written = next;
+      },
+      onLock: async () => {
+        lockCalls += 1;
+        written = null;
+      },
+      onFollow: () => {
+        followCalls += 1;
+        return { ok: true, followed: true, reason: "open_job" };
+      },
+    },
+  );
+});
+
+test("the installed Desk origin can lock, follow, publish, and delete without the secret", async () => {
+  let written = { ...SESSION };
+  let lockCalls = 0;
+  let followCalls = 0;
+  await withBridge(
+    async (port) => {
+      const publish = await request(port, {
+        method: "POST",
+        headers: { origin: DESK_ORIGIN },
+        body: { token: "from-desk", expiresAt: "2099-01-01T00:00:00.000Z", person: "logan" },
+      });
+      assert.equal(publish.status, 200);
+      assert.equal(written.token, "from-desk");
+      assert.equal(publish.headers["access-control-allow-origin"], DESK_ORIGIN);
+
+      const follow = await request(port, {
+        method: "POST",
+        path: PATH_FOLLOW,
+        headers: { origin: DESK_ORIGIN },
+        body: { ro: "1042", event: "open" },
+      });
+      assert.equal(follow.status, 200);
+      assert.equal(followCalls, 1);
+
+      const del = await request(port, {
+        method: "DELETE",
+        headers: { origin: DESK_ORIGIN },
+      });
+      assert.equal(del.status, 200);
+      assert.equal(lockCalls, 1);
+    },
+    {
+      deskExtensionOrigins: [DESK_ORIGIN],
+      readSession: () => written,
+      writeSession: (next) => {
+        written = next;
+      },
+      onLock: async () => {
+        lockCalls += 1;
+        written = null;
+      },
+      onFollow: () => {
+        followCalls += 1;
+        return { ok: true, followed: true, reason: "open_job" };
+      },
+    },
+  );
+});
+
+test("bridgeCallerAuthorized matches the Desk origin or the secret", () => {
+  const deskOrigins = new Set([DESK_ORIGIN]);
+  assert.equal(
+    bridgeCallerAuthorized({ headers: { origin: DESK_ORIGIN } }, TEST_BRIDGE_SECRET, deskOrigins).ok,
+    true,
+  );
+  assert.equal(
+    bridgeCallerAuthorized(
+      { headers: { "x-blackforest-bridge-secret": TEST_BRIDGE_SECRET } },
+      TEST_BRIDGE_SECRET,
+      deskOrigins,
+    ).ok,
+    true,
+  );
+  assert.equal(bridgeCallerAuthorized({ headers: {} }, TEST_BRIDGE_SECRET, deskOrigins).status, 401);
+  assert.equal(
+    bridgeCallerAuthorized(
+      { headers: { origin: "https://evil.example" } },
+      TEST_BRIDGE_SECRET,
+      deskOrigins,
+    ).status,
+    401,
+  );
 });
 
 test("bridge secret is generated on this machine and reused", () => {
