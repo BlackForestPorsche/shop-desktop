@@ -239,7 +239,7 @@ test("POST /v1/widget-session publishes token into shared store", async () => {
   try {
     const res = await fetch(`http://127.0.0.1:${port}${PATH_SESSION}`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...SESSION_AUTH },
       body: JSON.stringify({
         widgetToken: "from-desk",
         widgetExpiresAt: "2099-01-01T00:00:00.000Z",
@@ -291,6 +291,7 @@ test("DELETE /v1/widget-session calls onLock with live session", async () => {
   try {
     const res = await fetch(`http://127.0.0.1:${port}${PATH_SESSION}`, {
       method: "DELETE",
+      headers: SESSION_AUTH,
     });
     assert.equal(res.status, 200);
     const body = await res.json();
@@ -334,6 +335,7 @@ test("POST /v1/lock locks Tools session via alias", async () => {
   try {
     const res = await fetch(`http://127.0.0.1:${port}${PATH_LOCK}`, {
       method: "POST",
+      headers: SESSION_AUTH,
     });
     assert.equal(res.status, 200);
     const body = await res.json();
@@ -363,7 +365,7 @@ test("POST /v1/follow calls onFollow and returns followed", async () => {
   try {
     const res = await fetch(`http://127.0.0.1:${port}${PATH_FOLLOW}`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...SESSION_AUTH },
       body: JSON.stringify({ ro: "1042", event: "open" }),
     });
     assert.equal(res.status, 200);
@@ -391,7 +393,7 @@ test("POST /v1/follow without handler is followed:false", async () => {
   try {
     const res = await fetch(`http://127.0.0.1:${port}${PATH_FOLLOW}`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...SESSION_AUTH },
       body: JSON.stringify({ ro: "1042" }),
     });
     assert.equal(res.status, 200);
@@ -424,6 +426,7 @@ test("DELETE without onLock still clears shared file", async () => {
   try {
     const res = await fetch(`http://127.0.0.1:${port}${PATH_SESSION}`, {
       method: "DELETE",
+      headers: SESSION_AUTH,
     });
     assert.equal(res.status, 200);
     assert.equal(written, null);

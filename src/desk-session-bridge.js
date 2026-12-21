@@ -9,10 +9,13 @@
  * GET    /v1/widget-session  — Desk imports Tools/Plasma session.
  *                             The installed Desk extension Origin may read it.
  *                             Every other caller needs X-Blackforest-Bridge-Secret.
- * POST   /v1/widget-session  — Desk (or site capture) publishes token into the shared file
- * DELETE /v1/widget-session  — website/Desk lock → clear shared Bearer (+ Tools SPA via onLock)
- * POST   /v1/lock            — same as DELETE (explicit lock alias)
- * POST   /v1/follow          — AllData RO scrape → open /job in Tools when Follow is on
+ * POST   /v1/widget-session  — Desk (or site capture) publishes token into the shared file.
+ *                             Same Desk Origin or secret as GET.
+ * DELETE /v1/widget-session  — website/Desk lock → clear shared Bearer (+ Tools SPA via onLock).
+ *                             Same Desk Origin or secret as GET.
+ * POST   /v1/lock            — same as DELETE (explicit lock alias). Same auth.
+ * POST   /v1/follow          — AllData RO scrape → open /job in Tools when Follow is on.
+ *                             Same Desk Origin or secret as GET.
  */
 
 const http = require("node:http");
@@ -28,10 +31,8 @@ const { sessionId } = require("./lock-latch");
 const {
   ensureBridgeSecret,
   deskExtensionOrigins,
-  isDeskExtensionOrigin,
   isLoopbackHostHeader,
-  presentedBridgeSecret,
-  secretsMatch,
+  bridgeCallerAuthorized,
   bridgeCorsHeaders,
   SECRET_HEADER,
 } = require("./desk-bridge-auth");
@@ -322,9 +323,21 @@ function startDeskSessionBridge(opts = {}) {
       return;
     }
 
+    function rejectUnauthorized() {
+      const auth = bridgeCallerAuthorized(req, bridgeSecret, deskOrigins);
+      if (auth.ok) {
+        return false;
+      }
+      reply(auth.status, { ok: false, error: auth.error });
+      return true;
+    }
+
     if (pathname === PATH_LOCK) {
       if (method !== "POST" && method !== "DELETE") {
         reply(405, { ok: false, error: "method_not_allowed" });
+        return;
+      }
+      if (rejectUnauthorized()) {
         return;
       }
       applyLock("v1-lock")
@@ -342,6 +355,9 @@ function startDeskSessionBridge(opts = {}) {
     if (pathname === PATH_FOLLOW) {
       if (method !== "POST") {
         reply(405, { ok: false, error: "method_not_allowed" });
+        return;
+      }
+      if (rejectUnauthorized()) {
         return;
       }
       readBody(req)
@@ -380,16 +396,8 @@ function startDeskSessionBridge(opts = {}) {
 
     if (pathname === PATH_SESSION) {
       if (method === "GET") {
-        const deskCaller = isDeskExtensionOrigin(req.headers.origin, deskOrigins);
-        if (!deskCaller) {
-          if (!bridgeSecret) {
-            reply(503, { ok: false, error: "bridge_secret_unavailable" });
-            return;
-          }
-          if (!secretsMatch(presentedBridgeSecret(req), bridgeSecret)) {
-            reply(401, { ok: false, error: "unauthorized" });
-            return;
-          }
+        if (rejectUnauthorized()) {
+          return;
         }
         const respondMiss = () => {
           const meta = missMeta(peek);
@@ -438,6 +446,9 @@ function startDeskSessionBridge(opts = {}) {
       }
 
       if (method === "POST") {
+        if (rejectUnauthorized()) {
+          return;
+        }
         readBody(req)
           .then((text) => {
             const next = parsePublishBody(text);
@@ -483,6 +494,9 @@ function startDeskSessionBridge(opts = {}) {
       }
 
       if (method === "DELETE") {
+        if (rejectUnauthorized()) {
+          return;
+        }
         applyLock("delete-session")
           .then((body) => reply(200, body))
           .catch((error) => {

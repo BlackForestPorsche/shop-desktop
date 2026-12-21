@@ -110,15 +110,35 @@ fn shop_origins() -> Vec<String> {
 }
 
 fn is_desk_extension_origin(origin: &str) -> bool {
-    let o = origin.to_ascii_lowercase();
-    o.starts_with("chrome-extension://") || o.starts_with("moz-extension://")
+    let origins = crate::desk_bridge::desk_extension_origins();
+    let value = origin.trim();
+    !value.is_empty() && origins.contains(value)
 }
 
 fn is_loopback_origin(origin: &str) -> bool {
-    let o = origin.to_ascii_lowercase();
-    o.starts_with("http://127.0.0.1")
-        || o.starts_with("http://localhost")
-        || o.starts_with("http://[::1]")
+    let value = origin.trim();
+    let Some(rest) = value.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if let Some(inner) = authority.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
+fn labels_write_origin_allowed(origin: &str, method: &Method, pathname: &str, dry_run: bool) -> bool {
+    let write = (*method == Method::POST || *method == Method::PUT)
+        && (pathname == "/api/print" || pathname == "/api/print-ro" || pathname == "/api/labels");
+    if !write {
+        return true;
+    }
+    !origin.trim().is_empty() && cors_allowed(origin, method, pathname, dry_run)
 }
 
 fn cors_allowed(origin: &str, method: &Method, pathname: &str, dry_run: bool) -> bool {
@@ -129,11 +149,23 @@ fn cors_allowed(origin: &str, method: &Method, pathname: &str, dry_run: bool) ->
         return pathname == "/api/print-ro" && write;
     }
     // Labels editor on loopback may update Desk — Electron serves these on :8080.
-    if is_loopback_origin(origin)
-        && (pathname == "/api/desk-extension" || pathname == "/api/update-desk-extension")
-    {
-        return (pathname == "/api/desk-extension" && read)
-            || (pathname == "/api/update-desk-extension" && write);
+    if is_loopback_origin(origin) {
+        if pathname == "/api/desk-extension" {
+            return read;
+        }
+        if pathname == "/api/update-desk-extension" {
+            return write;
+        }
+        if pathname == "/api/printer" || pathname == "/api/qr" {
+            return read;
+        }
+        if pathname == "/api/labels" {
+            return read || *method == Method::PUT || *method == Method::OPTIONS;
+        }
+        if pathname == "/api/print" {
+            return write;
+        }
+        return false;
     }
     if !shop_origins().iter().any(|o| o == origin) {
         return false;
@@ -577,6 +609,17 @@ async fn handle(
             &origin,
             "text/css; charset=utf-8",
             LABELS_APP_CSS,
+        ));
+    }
+
+    if !labels_write_origin_allowed(&origin, &method, &path, dry_run) {
+        return Ok(json_response(
+            StatusCode::FORBIDDEN,
+            &origin,
+            json!({
+                "error": "origin_not_allowed",
+                "message": "This Labels service does not allow that web origin."
+            }),
         ));
     }
 
@@ -1082,9 +1125,27 @@ mod tests {
             false
         ));
         assert!(cors_allowed(
+            "chrome-extension://dghgdpkokecjeffbkghjahhhipdhlnkk",
+            &Method::POST,
+            "/api/print-ro",
+            false
+        ));
+        assert!(!cors_allowed(
             "chrome-extension://abcdefghijklmnopqrstuvwxyzabcdef",
             &Method::POST,
             "/api/print-ro",
+            false
+        ));
+        assert!(!cors_allowed(
+            "moz-extension://11111111-2222-3333-4444-555555555555",
+            &Method::POST,
+            "/api/print-ro",
+            false
+        ));
+        assert!(cors_allowed(
+            "http://127.0.0.1:8080",
+            &Method::POST,
+            "/api/print",
             false
         ));
         assert!(!cors_allowed(
@@ -1098,6 +1159,28 @@ mod tests {
             &Method::POST,
             "/api/print-ro",
             true
+        ));
+        assert!(!labels_write_origin_allowed("", &Method::POST, "/api/print", false));
+        assert!(!labels_write_origin_allowed("", &Method::PUT, "/api/labels", false));
+        assert!(!labels_write_origin_allowed("", &Method::POST, "/api/print-ro", true));
+        assert!(labels_write_origin_allowed(
+            "https://shop.blackforestautomotive.com",
+            &Method::POST,
+            "/api/print",
+            false
+        ));
+        assert!(labels_write_origin_allowed(
+            "http://127.0.0.1:8080",
+            &Method::POST,
+            "/api/print",
+            false
+        ));
+        assert!(!is_loopback_origin("http://127.0.0.1.example:8080"));
+        assert!(!labels_write_origin_allowed(
+            "chrome-extension://abcdefghijklmnopqrstuvwxyzabcdef",
+            &Method::POST,
+            "/api/print-ro",
+            false
         ));
     }
 

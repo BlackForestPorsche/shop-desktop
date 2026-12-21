@@ -28,7 +28,10 @@ test("locked Tools refuses a revoked Bearer publish and reports locked on /healt
   const post = (token) =>
     fetch(`http://127.0.0.1:${port}${PATH_SESSION}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-Blackforest-Bridge-Secret": TEST_BRIDGE_SECRET,
+      },
       body: JSON.stringify({ token, expiresAt: "2099-01-01T00:00:00.000Z", person: "logan" }),
     });
   try {
