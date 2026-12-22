@@ -7,15 +7,14 @@
  * Binds 127.0.0.1 only. Never logs the token or the bridge secret.
  *
  * GET    /v1/widget-session  — Desk imports Tools/Plasma session.
- *                             The installed Desk extension Origin may read it.
- *                             Every other caller needs X-Blackforest-Bridge-Secret.
+ *                             Every caller needs X-Blackforest-Bridge-Secret.
  * POST   /v1/widget-session  — Desk (or site capture) publishes token into the shared file.
- *                             Same Desk Origin or secret as GET.
+ *                             Same secret as GET.
  * DELETE /v1/widget-session  — website/Desk lock → clear shared Bearer (+ Tools SPA via onLock).
- *                             Same Desk Origin or secret as GET.
+ *                             Same secret as GET.
  * POST   /v1/lock            — same as DELETE (explicit lock alias). Same auth.
  * POST   /v1/follow          — AllData RO scrape → open /job in Tools when Follow is on.
- *                             Same Desk Origin or secret as GET.
+ *                             Same secret as GET.
  */
 
 const http = require("node:http");

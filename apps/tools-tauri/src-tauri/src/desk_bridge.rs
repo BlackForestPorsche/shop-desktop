@@ -422,16 +422,16 @@ fn presented_bridge_secret(req: &Request<Incoming>) -> String {
     String::new()
 }
 
-/// Same rule as GET /v1/widget-session: installed Desk Origin, or the local secret.
+/// GET /v1/widget-session, lock, follow, publish, and delete need the local secret.
+/// A Desk extension Origin is not enough on its own. CORS still uses desk_origins.
 fn bridge_caller_authorized(
     origin: &str,
     presented_secret: &str,
     expected_secret: &str,
     desk_origins: &std::collections::HashSet<String>,
 ) -> Result<(), (StatusCode, &'static str)> {
-    if is_desk_extension_origin(origin, desk_origins) {
-        return Ok(());
-    }
+    let _ = origin;
+    let _ = desk_origins;
     if expected_secret.is_empty() {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "bridge_secret_unavailable"));
     }
@@ -989,6 +989,22 @@ async fn serve_listener(
     }
 }
 
+/// Register the Desk native-messaging host. Fail-soft: a missing Node runtime
+/// must not stop the bridge. Never logs the secret.
+pub fn install_native_host(app_root: &std::path::Path) {
+    let script = app_root.join("src").join("desk-bridge-native-install.js");
+    if !script.is_file() {
+        return;
+    }
+    let _ = std::process::Command::new("node")
+        .arg(&script)
+        .arg(app_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 /// Start the Desk bridge on IPv4 and best-effort IPv6 (::1).
 pub async fn start_desk_session_bridge(state: Arc<BridgeState>) -> anyhow::Result<BridgeHandle> {
     *state.bridge_secret.write() = ensure_bridge_secret();
@@ -1313,7 +1329,7 @@ mod tests {
             "https://shop.blackforestautomotive.com"
         );
 
-        let desk = client
+        let desk_origin_only = client
             .get(format!("{base}/v1/widget-session"))
             .header(
                 "Origin",
@@ -1322,15 +1338,31 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(desk.status(), 200);
+        assert_eq!(desk_origin_only.status(), 401);
         assert_eq!(
-            desk.headers()
+            desk_origin_only
+                .headers()
                 .get("access-control-allow-origin")
                 .unwrap()
                 .to_str()
                 .unwrap(),
             format!("chrome-extension://{DESK_CHROME_WEBSTORE_ID}")
         );
+        let desk_origin_body: Value = desk_origin_only.json().await.unwrap();
+        assert_eq!(desk_origin_body["error"], "unauthorized");
+        assert!(desk_origin_body.get("token").is_none());
+
+        let desk = client
+            .get(format!("{base}/v1/widget-session"))
+            .header(
+                "Origin",
+                format!("chrome-extension://{DESK_CHROME_WEBSTORE_ID}"),
+            )
+            .header("X-Blackforest-Bridge-Secret", &secret)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(desk.status(), 200);
         let desk_body: Value = desk.json().await.unwrap();
         assert_eq!(desk_body["ok"], true);
         assert!(
@@ -1378,12 +1410,24 @@ mod tests {
             .unwrap();
         assert_eq!(unauth_publish.status(), 401);
 
+        let desk_lock_origin_only = client
+            .post(format!("{base}/v1/lock"))
+            .header(
+                "Origin",
+                format!("chrome-extension://{DESK_CHROME_WEBSTORE_ID}"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(desk_lock_origin_only.status(), 401);
+
         let desk_lock = client
             .post(format!("{base}/v1/lock"))
             .header(
                 "Origin",
                 format!("chrome-extension://{DESK_CHROME_WEBSTORE_ID}"),
             )
+            .header("X-Blackforest-Bridge-Secret", &secret)
             .send()
             .await
             .unwrap();

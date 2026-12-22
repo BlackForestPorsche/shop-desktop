@@ -119,32 +119,45 @@ test("GET /v1/widget-session with the local secret returns the session to an all
   });
 });
 
-test("Desk extension origin can import the session without the local secret", async () => {
+test("Desk extension origin cannot import the session without the local secret", async () => {
   await withBridge(async (port) => {
     const res = await request(port, {
       headers: { origin: DESK_ORIGIN },
     });
-    assert.equal(res.status, 200);
-    assert.equal(res.body.ok, true);
-    assert.equal(typeof res.body.token, "string");
-    assert.equal(res.body.token.length > 0, true);
+    assert.equal(res.status, 401);
+    assert.equal(res.body.error, "unauthorized");
+    assert.equal(res.body.token, undefined);
     assert.equal(res.headers["access-control-allow-origin"], DESK_ORIGIN);
     assert.notEqual(res.headers["access-control-allow-origin"], "*");
   });
 });
 
-test("this profile's Firefox Desk origin can import the session without the local secret", async () => {
+test("this profile's Firefox Desk origin cannot import the session without the local secret", async () => {
   const firefoxOrigin = `moz-extension://${DESK_FIREFOX_UUID}`;
   await withBridge(
     async (port) => {
       const res = await request(port, { headers: { origin: firefoxOrigin } });
-      assert.equal(res.status, 200);
-      assert.equal(res.body.ok, true);
-      assert.equal(typeof res.body.token, "string");
+      assert.equal(res.status, 401);
+      assert.equal(res.body.token, undefined);
       assert.equal(res.headers["access-control-allow-origin"], firefoxOrigin);
     },
     { deskExtensionOrigins: [firefoxOrigin] },
   );
+});
+
+test("Desk extension origin can import the session when it sends the local secret", async () => {
+  await withBridge(async (port) => {
+    const res = await request(port, {
+      headers: {
+        origin: DESK_ORIGIN,
+        "x-blackforest-bridge-secret": TEST_BRIDGE_SECRET,
+      },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.ok, true);
+    assert.equal(typeof res.body.token, "string");
+    assert.equal(res.headers["access-control-allow-origin"], DESK_ORIGIN);
+  });
 });
 
 test("a website origin cannot import the session without the local secret", async () => {
@@ -370,7 +383,7 @@ test("the local secret still allows lock, follow, publish, and delete", async ()
   );
 });
 
-test("the installed Desk origin can lock, follow, publish, and delete without the secret", async () => {
+test("the installed Desk origin cannot lock, follow, publish, or delete without the secret", async () => {
   let written = { ...SESSION };
   let lockCalls = 0;
   let followCalls = 0;
@@ -381,9 +394,8 @@ test("the installed Desk origin can lock, follow, publish, and delete without th
         headers: { origin: DESK_ORIGIN },
         body: { token: "from-desk", expiresAt: "2099-01-01T00:00:00.000Z", person: "logan" },
       });
-      assert.equal(publish.status, 200);
-      assert.equal(written.token, "from-desk");
-      assert.equal(publish.headers["access-control-allow-origin"], DESK_ORIGIN);
+      assert.equal(publish.status, 401);
+      assert.equal(written.token, SESSION.token);
 
       const follow = await request(port, {
         method: "POST",
@@ -391,15 +403,15 @@ test("the installed Desk origin can lock, follow, publish, and delete without th
         headers: { origin: DESK_ORIGIN },
         body: { ro: "1042", event: "open" },
       });
-      assert.equal(follow.status, 200);
-      assert.equal(followCalls, 1);
+      assert.equal(follow.status, 401);
+      assert.equal(followCalls, 0);
 
       const del = await request(port, {
         method: "DELETE",
         headers: { origin: DESK_ORIGIN },
       });
-      assert.equal(del.status, 200);
-      assert.equal(lockCalls, 1);
+      assert.equal(del.status, 401);
+      assert.equal(lockCalls, 0);
     },
     {
       deskExtensionOrigins: [DESK_ORIGIN],
@@ -419,10 +431,18 @@ test("the installed Desk origin can lock, follow, publish, and delete without th
   );
 });
 
-test("bridgeCallerAuthorized matches the Desk origin or the secret", () => {
+test("bridgeCallerAuthorized requires the secret even for the Desk origin", () => {
   const deskOrigins = new Set([DESK_ORIGIN]);
   assert.equal(
     bridgeCallerAuthorized({ headers: { origin: DESK_ORIGIN } }, TEST_BRIDGE_SECRET, deskOrigins).ok,
+    false,
+  );
+  assert.equal(
+    bridgeCallerAuthorized(
+      { headers: { origin: DESK_ORIGIN, "x-blackforest-bridge-secret": TEST_BRIDGE_SECRET } },
+      TEST_BRIDGE_SECRET,
+      deskOrigins,
+    ).ok,
     true,
   );
   assert.equal(
