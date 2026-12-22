@@ -81,6 +81,7 @@ const {
   SHOP_BASE,
 } = require("./shared-session");
 const { startDeskSessionBridge } = require("./desk-session-bridge");
+const { installDeskBridgeNativeHost } = require("./desk-bridge-native-install");
 const {
   createFollowState,
   parseFollowBody,
@@ -2626,6 +2627,11 @@ if (gotLock) {
         console.error("Desk session bridge failed to bind (Desk session share unavailable):", error);
         deskSessionBridge = null;
       });
+      try {
+        installDeskBridgeNativeHost({ appRoot: path.join(__dirname, "..") });
+      } catch (error) {
+        console.error("Desk native messaging host registration failed:", error);
+      }
     } catch (error) {
       console.error("Desk session bridge failed to start:", error);
       deskSessionBridge = null;

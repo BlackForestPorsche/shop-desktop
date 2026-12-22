@@ -8,8 +8,7 @@
  *   widget session file. Never logged. Never a repo constant.
  * - CORS: shop origin and the installed Desk extension origin only.
  * - GET /v1/widget-session, lock, follow, session publish, and session delete:
- *   that Desk origin may call them. Every other caller, including a request
- *   with no Origin, needs the local secret.
+ *   every caller, including the installed Desk extension, needs the local secret.
  * - Host: loopback only, so a DNS-rebinding page cannot treat the bridge as
  *   same-origin.
  */
@@ -349,14 +348,12 @@ function secretsMatch(presented, expected) {
 }
 
 /**
- * Same rule as GET /v1/widget-session: the installed Desk extension Origin,
- * or the machine-local secret. A shop page or a request with no Origin still
- * needs the secret. Does not widen the token read.
+ * GET /v1/widget-session, lock, follow, publish, and delete all need the
+ * machine-local secret. A Desk extension Origin is not enough on its own.
+ * deskOrigins stays in the signature so callers can keep passing the CORS set.
  */
 function bridgeCallerAuthorized(req, bridgeSecret, deskOrigins = deskExtensionOrigins()) {
-  if (isDeskExtensionOrigin(req && req.headers ? req.headers.origin : "", deskOrigins)) {
-    return { ok: true };
-  }
+  void deskOrigins;
   if (!bridgeSecret) {
     return { ok: false, status: 503, error: "bridge_secret_unavailable" };
   }

@@ -69,6 +69,7 @@ pub async fn start_core_services() -> anyhow::Result<RuntimeServices> {
     }
 
     hang_watchdog::mark("desk_bridge bind");
+    desk_bridge::install_native_host(&app_root);
     let bridge = match desk_bridge::start_desk_session_bridge(bridge_state.clone()).await {
         Ok(h) => {
             hang_watchdog::mark(format!("desk_bridge ok :{}", h.port));
