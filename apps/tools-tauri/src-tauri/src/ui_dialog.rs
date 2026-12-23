@@ -35,6 +35,27 @@ pub fn warn(app: &AppHandle, title: &str, message: impl Into<String>) {
     builder.show(|_| {});
 }
 
+/// About box with Electron's second button. `on_check`: the person wants to look for updates.
+pub fn about(app: &AppHandle, detail: String, on_check: impl FnOnce() + Send + 'static) {
+    let mut builder = app
+        .dialog()
+        .message(detail)
+        .kind(MessageDialogKind::Info)
+        .title("About Black Forest Tools")
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "OK".into(),
+            "Check for updates".into(),
+        ));
+    if let Some(win) = app.get_webview_window("main") {
+        builder = builder.parent(&win);
+    }
+    builder.show(move |ok| {
+        if !ok {
+            on_check();
+        }
+    });
+}
+
 /// Electron site-update prompt: Reload now / Later. `on_choice(true)` = reload.
 pub fn site_update_reload_or_later<F>(app: &AppHandle, detail: impl Into<String>, on_choice: F)
 where

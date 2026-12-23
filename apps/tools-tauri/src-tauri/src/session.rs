@@ -96,6 +96,18 @@ pub fn read_session() -> Option<WidgetSession> {
     }
 }
 
+/// The session this program last wrote or saw. `session_watch` compares the file with
+/// it, so it reacts to other programs only.
+static TRACKED: parking_lot::Mutex<Option<WidgetSession>> = parking_lot::const_mutex(None);
+
+pub fn track(session: Option<WidgetSession>) {
+    *TRACKED.lock() = session;
+}
+
+pub fn tracked() -> Option<WidgetSession> {
+    TRACKED.lock().clone()
+}
+
 pub fn write_session(session: &WidgetSession) -> io::Result<PathBuf> {
     if session.token.is_empty() || session.expires_at.is_empty() {
         return Err(io::Error::new(
@@ -115,10 +127,12 @@ pub fn write_session(session: &WidgetSession) -> io::Result<PathBuf> {
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
     fs::rename(&tmp, &file)?;
+    track(Some(session.clone()));
     Ok(file)
 }
 
 pub fn clear_session() -> io::Result<()> {
+    track(None);
     let file = session_file_path();
     match fs::remove_file(&file) {
         Ok(()) => Ok(()),
