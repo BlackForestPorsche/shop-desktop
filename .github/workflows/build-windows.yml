@@ -7,24 +7,37 @@ on:
     branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: write
-  issues: write
+permissions: {}
 
 jobs:
+  # Runs dependency install scripts, so it holds no token that can publish.
   windows:
     runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.build.outcome }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
+      # Fixed versions with integrity hashes. The lockfile is kept here and not in
+      # the repo root: git installs already have an untracked root
+      # package-lock.json, and `git checkout` in their updater would refuse to
+      # overwrite it. After changing package.json, refresh this file with
+      # `npm install --package-lock-only --ignore-scripts` in an empty folder.
       - name: Install
-        run: npm install
+        shell: bash
+        run: |
+          cp .github/windows-build/package-lock.json package-lock.json
+          npm ci
 
       # Binary icons are not in git. Pull/upscale the live shop mark so
       # electron-builder has a >=256x256 PNG before packaging.
@@ -36,7 +49,6 @@ jobs:
       # GH_TOKEN even when package.json has no publish config. Release is the next step.
       - name: Build Windows portable exe
         id: build
-        continue-on-error: true
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         shell: pwsh
@@ -88,8 +100,36 @@ jobs:
             Write-Host "Staged stable $($portable.Name) -> Black.Forest.Tools-Portable.exe"
           }
 
+      - name: Keep the build log for the failure report
+        if: failure() && steps.build.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-builder-log
+          path: electron-builder.log
+          if-no-files-found: ignore
+
+      - name: Upload build artifacts
+        if: steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: blackforest-tools-windows
+          path: dist/*.exe
+          if-no-files-found: error
+
+  report-failure:
+    needs: windows
+    if: failure() && needs.windows.outputs.build == 'failure'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Download build log
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: electron-builder-log
+
       - name: Report build failure
-        if: steps.build.outcome == 'failure'
         uses: actions/github-script@v7
         with:
           script: |
@@ -114,36 +154,52 @@ jobs:
                 '```',
               ].join('\n'),
             });
-            core.setFailed('electron-builder failed; see issue for log tail');
 
-      - name: Upload build artifacts
-        if: steps.build.outcome == 'success'
-        uses: actions/upload-artifact@v4
+  # The only job that can publish. It runs no code from the repo or from npm.
+  publish:
+    needs: windows
+    # Desks install what this publishes, so never from another branch.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
         with:
           name: blackforest-tools-windows
-          path: dist/*.exe
-          if-no-files-found: error
+          path: dist
+
+      # Off until the secret exists. The key never leaves this job. See SIGNING.md.
+      - name: Sign the installers
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RELEASE_SIGNING_KEY" ]; then
+            echo "RELEASE_SIGNING_KEY is not set. Publishing without signatures."
+            exit 0
+          fi
+          umask 077
+          key="$RUNNER_TEMP/release-signing.pem"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key"
+          shopt -s nullglob
+          for file in dist/*.exe; do
+            printf 'blackforest-tools-installer-v1\n%s\n%s\n' "$(basename "$file")" "$(sha256sum "$file" | cut -d ' ' -f 1)" > "$RUNNER_TEMP/signed.txt"
+            openssl pkeyutl -sign -rawin -inkey "$key" -in "$RUNNER_TEMP/signed.txt" -out "$RUNNER_TEMP/signature"
+            base64 -w 0 "$RUNNER_TEMP/signature" > "$file.sig"
+          done
 
       # Draft first so /releases/latest never points at a tag missing Setup or
       # Remove-Reinstall mid-upload (Cap'n 404 window).
       - name: Publish GitHub Release (draft)
-        if: steps.build.outcome == 'success'
-        id: release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: windows-${{ github.run_number }}
-          name: Black Forest Tools for Windows (${{ github.run_number }})
-          draft: true
-          make_latest: false
-          generate_release_notes: false
-          files: |
-            dist/Black.Forest.Tools-Setup.exe
-            dist/Black.Forest.Tools-Remove-Reinstall.exe
-            dist/Black.Forest.Tools-Portable.exe
-            dist/Black.Forest.Tools-Portable-*.exe
-            dist/Black.Forest.Tools-Packaged-Installer.exe
-            dist/Black.Forest.Tools-Packaged-Installer-*.exe
-          body: |
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: windows-${{ github.run_number }}
+          TITLE: Black Forest Tools for Windows (${{ github.run_number }})
+          NOTES: |
             Windows build of **Black Forest Tools** — a desktop window for https://shop.blackforestautomotive.com
 
             ### Download
@@ -155,13 +211,28 @@ jobs:
             Shop data stays on the live site. Publishing the site updates this window.
 
             Windows may warn about an unknown publisher (unsigned build). Choose More info → Run anyway.
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          printf '%s' "$NOTES" > "$RUNNER_TEMP/notes.md"
+          files=(
+            dist/Black.Forest.Tools-Setup.exe
+            dist/Black.Forest.Tools-Remove-Reinstall.exe
+            dist/Black.Forest.Tools-Portable*.exe
+            dist/Black.Forest.Tools-Packaged-Installer*.exe
+            dist/*.sig
+          )
+          # A second attempt of the same run finds its own draft.
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+          else
+            gh release create "$TAG" "${files[@]}" --draft --latest=false --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" --target "$GITHUB_SHA"
+          fi
 
       - name: Verify draft assets then publish as latest
-        if: steps.build.outcome == 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: windows-${{ github.run_number }}
         shell: bash
         run: |

@@ -7,6 +7,8 @@ const { sessionDir } = require("./shared-session");
 const { renameWithRetry } = require("./fs-atomic");
 
 const FILE_NAME = "lock-latch.json";
+/** When somebody last unlocked Tools. Desk compares it with a Lock on the website. */
+const UNLOCK_FILE = "last-unlock.json";
 const MAX_REVOKED = 8;
 
 /**
@@ -49,11 +51,34 @@ function readLatch(env = process.env) {
   }
 }
 
+/** 0 when no unlock is known. */
+function readUnlockedAt(env = process.env) {
+  try {
+    return Number(JSON.parse(fs.readFileSync(path.join(sessionDir(env), UNLOCK_FILE), "utf8")).at) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function noteUnlock(at = Date.now(), env = process.env) {
+  if (!(at > 0)) {
+    return;
+  }
+  try {
+    writePrivate(path.join(sessionDir(env), UNLOCK_FILE), { at });
+  } catch {
+    // Desk then asks for one more unlock after a website Lock.
+  }
+}
+
 function writeLatch(latch, env = process.env) {
-  const file = latchPath(env);
+  writePrivate(latchPath(env), latch);
+}
+
+function writePrivate(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(latch), { mode: 0o600 });
+  fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
   renameWithRetry(tmp, file);
 }
 
@@ -112,5 +137,7 @@ module.exports = {
   readLatch,
   setLatch,
   clearLatch,
+  readUnlockedAt,
+  noteUnlock,
   acceptsPublish,
 };

@@ -323,9 +323,19 @@
         return text ? text.charAt(0).toUpperCase() + text.slice(1) : "";
       }
 
+      /** Who typed the note that is in the box. Kept while locked, so they find it again. */
+      let draftOwner = "";
+
       function render(next) {
         state = next;
         const signedIn = !!next.session;
+        const owner = signedIn ? String(next.session.person || "").toLowerCase() : draftOwner;
+        if (owner !== draftOwner) {
+          draftOwner = owner;
+          $("note-text").value = "";
+          // Makes the list below start at this person again.
+          delete $("recipient").dataset.ids;
+        }
         const payload = next.viewPayload;
 
         $("title").textContent =

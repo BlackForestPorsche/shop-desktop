@@ -20,6 +20,7 @@ const {
   peekSession,
   purgeExpiredSession,
   mintWidgetSessionFromGate,
+  revokeWidgetSession,
   parseGateSetCookie,
   gateCookieHeader,
   SHOP_BASE,
@@ -94,7 +95,7 @@ test("readSession treats expired sessions as missing", () => {
   fs.rmSync(env.root, { recursive: true, force: true });
 });
 
-test("mintWidgetSessionFromGate writes shared session from shop gate", async () => {
+test("mintWidgetSessionFromGate returns the session and leaves writing to the caller", async () => {
   const env = tempEnv();
   const prev = process.env.XDG_DATA_HOME;
   process.env.XDG_DATA_HOME = env.XDG_DATA_HOME;
@@ -115,7 +116,8 @@ test("mintWidgetSessionFromGate writes shared session from shop gate", async () 
       };
     });
     assert.equal(next.token, "from-gate-tok");
-    assert.equal(readSession()?.person, "logan");
+    assert.equal(next.person, "logan");
+    assert.equal(readSession(), null, "a lock during the request must win");
   } finally {
     if (prev === undefined) delete process.env.XDG_DATA_HOME;
     else process.env.XDG_DATA_HOME = prev;
@@ -294,4 +296,28 @@ test("requestFirefoxHandoff returns shop URL and rejects off-host urls", async (
       })),
     (err) => err && err.code === "rate_limited",
   );
+});
+
+test("revokeWidgetSession retries until the shop ends the session, and leaves the file alone", async () => {
+  const run = async (answers) => {
+    const waits = [];
+    let calls = 0;
+    const revoked = await revokeWidgetSession(
+      "tok",
+      async (url, init) => {
+        assert.equal(url, `${SHOP_BASE}/api/widget/logout`);
+        assert.equal(init.headers.Authorization, "Bearer tok");
+        const status = answers[Math.min(calls, answers.length - 1)];
+        calls += 1;
+        if (!status) throw new Error("offline");
+        return { ok: status < 300, status };
+      },
+      { retryDelaysMs: [1, 2], sleep: async (ms) => waits.push(ms) },
+    );
+    return { revoked, calls, waits };
+  };
+  assert.deepEqual(await run([200]), { revoked: true, calls: 1, waits: [] });
+  assert.deepEqual(await run([0, 503, 200]), { revoked: true, calls: 3, waits: [1, 2] });
+  assert.deepEqual(await run([401]), { revoked: true, calls: 1, waits: [] });
+  assert.deepEqual(await run([500]), { revoked: false, calls: 3, waits: [1, 2] });
 });

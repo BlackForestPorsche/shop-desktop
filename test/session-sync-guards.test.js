@@ -113,6 +113,11 @@ test("shouldMintAfterLeavingUnlock mints Bearer after a PIN unlock, even inside 
   assert.equal(shouldMintAfterLeavingUnlock({ ...base, applyingRemoteLock: true }), false);
   assert.equal(shouldMintAfterLeavingUnlock({ ...base, exchangingGate: true }), false);
   assert.equal(shouldMintAfterLeavingUnlock({ ...base, mintingWidgetSession: true }), false);
+  assert.equal(
+    shouldMintAfterLeavingUnlock({ ...base, leftoverGate: true }),
+    false,
+    "a cookie the lock could not remove is not an unlock",
+  );
 });
 
 test("shouldPollSharedSession covers Linux inotify misses and a failed watch", () => {

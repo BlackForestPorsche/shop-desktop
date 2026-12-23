@@ -10,7 +10,7 @@ function request(method, path, opts) {
     opts = opts || {};
     return new Promise(function (resolve, reject) {
         var xhr = new XMLHttpRequest();
-        xhr.open(method, BASE + path);
+        xhr.open(method, (opts.base || BASE) + path);
         xhr.timeout = opts.timeout || 15000;
         xhr.setRequestHeader("Accept", "application/json");
         if (opts.token) {
@@ -89,4 +89,16 @@ function createNote(token, recipient, text) {
             text: String(text || "")
         }
     });
+}
+
+/**
+ * Hand a session to the waiting helper ("blackforest-widget-session receive").
+ * `address` is what the helper printed: 127.0.0.1:<port>/<secret>.
+ */
+function sendToHelper(address, payload) {
+    var parts = /^(127\.0\.0\.1:\d+)(\/[0-9a-f]+)$/.exec(String(address || "").trim());
+    if (!parts) {
+        return Promise.reject(new Error("The session helper did not answer"));
+    }
+    return request("POST", parts[2], { base: "http://" + parts[1], body: payload, timeout: 5000 });
 }

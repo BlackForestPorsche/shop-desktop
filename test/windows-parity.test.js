@@ -195,6 +195,7 @@ test("startLabelsServer runs Electron as Node and sets the data dir when no syst
     env: { ...WIN_ENV, ELECTRON_RUN_AS_NODE: "" },
     probeFn: async () => false,
     waitFn: async () => true,
+    identifyFn: async () => true,
     ensureDepsFn: () => ({ ok: true }),
     resolveRuntimeFn: () => ({ bin: "C:\\electron.exe", asNode: true }),
     spawnFn: (bin, args, opts) => {
@@ -215,6 +216,7 @@ test("startLabelsServer never leaks ELECTRON_RUN_AS_NODE to a real Node", async 
     env: { PATH: process.env.PATH, ELECTRON_RUN_AS_NODE: "1" },
     probeFn: async () => false,
     waitFn: async () => true,
+    identifyFn: async () => true,
     ensureDepsFn: () => ({ ok: true }),
     resolveRuntimeFn: () => ({ bin: "node", asNode: false }),
     spawnFn: (bin, args, opts) => {
@@ -343,7 +345,7 @@ test("Windows install scripts launch via VBS (electron .) and include the widget
   assert.doesNotMatch(installWin, /throw "Install Git for Windows/);
   const buildWin = fs.readFileSync(path.join(root, ".github", "workflows", "build-windows.yml"), "utf8");
   assert.match(buildWin, /Black\.Forest\.Tools-Remove-Reinstall\.exe/);
-  assert.match(buildWin, /draft:\s*true/);
+  assert.match(buildWin, /gh release create [^\n]*--draft/);
   assert.match(buildWin, /Verify draft assets then publish as latest/);
   const updatePs1 = fs.readFileSync(path.join(root, "scripts", "update-git-checkout.ps1"), "utf8");
   assert.match(updatePs1, /CreateNoWindow\s*=\s*\$true/);
@@ -412,4 +414,26 @@ test("widget session round-trips through the shared file (atomic write)", () => 
   assert.equal(fs.existsSync(`${file}.tmp`), false);
   clearSession(file);
   assert.equal(readSession(file), null);
+});
+
+test("Setup programs start PowerShell by full path", () => {
+  for (const name of ["compile-windows-setup.ps1", "compile-windows-remove-reinstall.ps1"]) {
+    const text = fs.readFileSync(path.join(__dirname, "..", "scripts", name), "utf8");
+    assert.match(text, /FileName = Path\.Combine\(Environment\.SystemDirectory, @"WindowsPowerShell\\v1\.0\\powershell\.exe"\)/);
+    assert.doesNotMatch(text, /FileName = "powershell\.exe"/);
+  }
+});
+
+test("both Windows removal scripts share one sign-in wipe", () => {
+  const wipe = (name) => {
+    const text = fs.readFileSync(path.join(__dirname, "..", "scripts", name), "utf8").replace(/\r\n/g, "\n");
+    const found = /function Clear-ToolsSignIn \{[\s\S]*?\n\}\n/.exec(text);
+    assert.ok(found, name);
+    assert.match(text, /\$null = Clear-ToolsSignIn/);
+    return found[0];
+  };
+  const body = wipe("uninstall-windows.ps1");
+  assert.equal(body, wipe("remove-reinstall-windows.ps1"));
+  assert.match(body, /Network\\Cookies/);
+  assert.match(body, /EBWebView/);
 });

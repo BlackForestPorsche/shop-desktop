@@ -12,9 +12,12 @@
  */
 
 const { spawn } = require("node:child_process");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
+const { ensureBridgeSecret } = require("./desk-bridge-auth");
+const { labelsProof, sameText } = require("./bridge-proof");
 
 const DEFAULT_PORT = 8080;
 const DEFAULT_HOST = "127.0.0.1";
@@ -246,6 +249,65 @@ function clearOwnerRecord(file = ownerFilePath()) {
   } catch {
     // Already gone, or the folder is read-only. The next start rewrites it.
   }
+}
+
+function getJson(url, timeoutMs = PROBE_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    const request = http.get(url, { timeout: timeoutMs }, (res) => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => {
+        text += chunk;
+        if (text.length > 10_000) request.destroy();
+      });
+      res.on("error", () => resolve(null));
+      res.on("close", () => {
+        try {
+          resolve(res.statusCode === 200 ? JSON.parse(text) : null);
+        } catch {
+          resolve(null);
+        }
+      });
+    });
+    request.on("timeout", () => request.destroy());
+    request.on("error", () => resolve(null));
+  });
+}
+
+/**
+ * Linux: every program that listens where 127.0.0.1:<port> leads belongs to this user.
+ * That also accepts a Labels from before the proof, such as labels.service.
+ */
+function portIsMine(port, { platform = process.platform, uid = process.getuid?.(), readFileFn = fs.readFileSync } = {}) {
+  if (platform !== "linux") return false;
+  const suffix = `:${port.toString(16).toUpperCase().padStart(4, "0")}`;
+  const owners = [];
+  for (const file of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+    let text = "";
+    try {
+      text = String(readFileFn(file, "utf8"));
+    } catch {
+      // No IPv6 here.
+    }
+    for (const line of text.split("\n")) {
+      const [, local = "", , state, , , , owner] = line.trim().split(/\s+/);
+      const onlyV6 = file.endsWith("6") && !/^0+:/.test(local);
+      if (state === "0A" && local.endsWith(suffix) && !onlyV6) owners.push(Number(owner));
+    }
+  }
+  return owners.length > 0 && owners.every((owner) => owner === uid);
+}
+
+/**
+ * True when the Labels at `url` runs for this person. Any program, also one of another
+ * account on this computer, can take the port, and everything printed goes through it.
+ */
+async function isOurLabels(url, { env = process.env, secret = ensureBridgeSecret(env), portIsMineFn = portIsMine } = {}) {
+  const nonce = crypto.randomBytes(16).toString("hex");
+  const answer = await getJson(`${url}api/prove?nonce=${nonce}`);
+  const { host, port } = new URL(url);
+  if (secret && answer && sameText(answer.proof, labelsProof(secret, host, nonce))) return true;
+  return portIsMineFn(Number(port)) && probeLabels(url);
 }
 
 /** Command line of a running process, or "" when it is gone or cannot be read. */
@@ -539,6 +601,7 @@ function ensureLabelsDepsAsync(labelsRoot, { npmBin, spawnFn, platform = process
  *   env?: NodeJS.ProcessEnv,
  *   spawnFn?: typeof spawn,
  *   probeFn?: (url: string) => Promise<boolean>,
+ *   identifyFn?: (url: string) => Promise<boolean>,
  *   waitFn?: (url: string, opts?: object) => Promise<boolean>,
  *   ensureDepsFn?: typeof ensureLabelsDeps,
  *   log?: (...args: any[]) => void,
@@ -561,8 +624,23 @@ async function startLabelsServer(options) {
   const entryForOwned = labelsServerEntry(labelsRoot);
   const corsProbe = options.corsProbeFn || probeLabelsShopPrintCors;
 
+  const identify = options.identifyFn || ((address) => isOurLabels(address, { env }));
+  const portTaken = {
+    ok: false,
+    owned: false,
+    adopted: false,
+    portTaken: true,
+    port,
+    url,
+    child: null,
+    reason:
+      `Another program is using port ${port} on this computer, so Tools does not print through it. ` +
+      "Restart this computer. If another person is still signed in to it, sign them out first.",
+  };
+
   if (await probe(url)) {
-    const corsOk = await corsProbe(url);
+    const genuine = await identify(url);
+    const corsOk = genuine && (await corsProbe(url));
     const findOwned = options.findOwnedFn || findOwnedLabels;
     const ours = ownerFile
       ? await findOwned({
@@ -591,8 +669,8 @@ async function startLabelsServer(options) {
     if (stale?.pid) {
       log(
         ours?.pid
-          ? `Labels on ${url} is too old for shop Print — restarting Tools-owned server.`
-          : `Labels on ${url} is too old for shop Print — replacing foreign Labels process ${stale.pid}.`,
+          ? `Labels on ${url} is too old — restarting Tools-owned server.`
+          : `Labels on ${url} is too old — replacing foreign Labels process ${stale.pid}.`,
       );
       try {
         const stopUnit = options.stopUserLabelsServiceFn || stopUserLabelsService;
@@ -604,6 +682,7 @@ async function startLabelsServer(options) {
       }
       const waitDown = options.waitUntilDownFn || waitUntilDown;
       const down = await waitDown(url, { probeFn: probe });
+      if (!down && !genuine) return portTaken;
       if (!down) {
         return {
           ok: true,
@@ -620,6 +699,8 @@ async function startLabelsServer(options) {
         };
       }
       // Port is free — fall through and start the vendored server.
+    } else if (!genuine) {
+      return portTaken;
     } else {
       return {
         ok: true,
@@ -761,6 +842,16 @@ async function startLabelsServer(options) {
     };
   }
 
+  // Something else can take the port first and answer in place of our server.
+  if (!(await identify(url))) {
+    try {
+      child.kill();
+    } catch {
+      // ignore
+    }
+    return portTaken;
+  }
+
   log(`Labels server owned by Tools at ${url}`);
   if (ownerFile && child.pid) {
     writeOwnerRecord({ pid: child.pid, port, entry, version: options.version || "" }, ownerFile);
@@ -876,6 +967,8 @@ module.exports = {
   npmCommand,
   findOnPath,
   probeLabels,
+  isOurLabels,
+  portIsMine,
   probeLabelsShopPrintCors,
   waitUntilReady,
   waitUntilDown,

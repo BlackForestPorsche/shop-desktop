@@ -17,6 +17,7 @@ const {
   bridgeCallerAuthorized,
   bridgeSecretPath,
   deskExtensionOrigins,
+  createDeskOriginCache,
   ensureBridgeSecret,
   isLoopbackHostHeader,
   DESK_CHROME_WEBSTORE_ID,
@@ -481,5 +482,67 @@ test("bridge secret is generated on this machine and reused", () => {
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the installed Desk list is cached, with an early re-read for an unknown extension", () => {
+  let reads = 0;
+  let clock = 0;
+  let installed = new Set(["chrome-extension://one"]);
+  const origins = createDeskOriginCache({
+    read: () => {
+      reads += 1;
+      return installed;
+    },
+    now: () => clock,
+  });
+  assert.equal(origins("").size, 0);
+  assert.equal(origins("https://evil.example").size, 0);
+  assert.equal(reads, 0, "only extension origins read the profiles");
+  for (let i = 0; i < 50; i += 1) {
+    assert.equal(origins("chrome-extension://one").has("chrome-extension://one"), true);
+    origins("chrome-extension://unknown");
+  }
+  assert.equal(reads, 1);
+  installed = new Set(["moz-extension://two"]);
+  clock = 2_000;
+  assert.equal(origins("moz-extension://two").has("moz-extension://two"), true);
+  assert.equal(reads, 2);
+  clock = 32_000;
+  origins("moz-extension://two");
+  assert.equal(reads, 3);
+});
+
+test("Desk is known by its folder, a listed id, or the current Desk name", async () => {
+  const { pathToFileURL } = require("node:url");
+  const { deskExtensionOrigins } = require("../src/desk-bridge-auth");
+  const labels = await import(
+    pathToFileURL(path.join(__dirname, "..", "labels", "shared", "desk-origins.mjs")).href
+  );
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "bf-desk-id-"));
+  const env = { LOCALAPPDATA: home, APPDATA: home, XDG_CONFIG_HOME: home, XDG_DATA_HOME: home };
+  const win = process.platform === "win32";
+  const profile = path.join(home, ...(win ? ["Google", "Chrome", "User Data"] : ["google-chrome"]), "Default");
+  const id = "abcdefghijklmnopabcdefghijklmnop";
+  const known = (folder) => {
+    fs.mkdirSync(profile, { recursive: true });
+    fs.writeFileSync(
+      path.join(profile, "Preferences"),
+      JSON.stringify({
+        extensions: { settings: { [id]: { path: folder, manifest: { name: "Black Forest Desk" } } } },
+      }),
+    );
+    return [deskExtensionOrigins, labels.deskExtensionOrigins].map((read) =>
+      read(env, process.platform, home).has(`chrome-extension://${id}`),
+    );
+  };
+  try {
+    assert.deepEqual(known(path.join(home, "Downloads", "Desk")), [true, true]);
+    assert.deepEqual(known(path.join(home, "label-connect", "extension", "chromium")), [true, true]);
+    fs.mkdirSync(path.join(home, "blackforest-tools"), { recursive: true });
+    fs.writeFileSync(path.join(home, "blackforest-tools", "desk-extension-ids.txt"), `# Front desk\r\n${id}\r\n`);
+    assert.deepEqual(known(path.join(home, "Downloads", "Desk")), [true, true]);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });

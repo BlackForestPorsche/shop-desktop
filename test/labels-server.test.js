@@ -77,6 +77,7 @@ test("startLabelsServer adopts an already-healthy Labels endpoint", async () => 
     appRoot: "/tmp/unused",
     ownerFile: tmpOwnerFile(),
     probeFn: async () => true,
+    identifyFn: async () => true,
     corsProbeFn: async () => true,
     spawnFn: () => {
       throw new Error("should not spawn when adopted");
@@ -109,6 +110,7 @@ test("startLabelsServer spawns vendored server when probe is cold then hot", asy
     appRoot,
     ownerFile,
     version: "1.5.34",
+    identifyFn: async () => true,
     probeFn: async () => {
       probes += 1;
       return false;
@@ -215,6 +217,7 @@ test("startLabelsServer marks an adopted server as ours when the record matches"
     appRoot: "/tmp/unused",
     ownerFile: file,
     probeFn: async () => true,
+    identifyFn: async () => true,
     corsProbeFn: async () => true,
     findOwnedFn: async ({ port, file: seen, entry }) => {
       assert.equal(port, 8080);
@@ -237,6 +240,7 @@ test("startLabelsServer reports stale CORS when nothing Labels-like owns the por
     appRoot: path.join(__dirname, ".."),
     ownerFile: tmpOwnerFile(),
     probeFn: async () => true,
+    identifyFn: async () => true,
     corsProbeFn: async () => false,
     findOwnedFn: async () => null,
     findLabelsLikeFn: async () => null,
@@ -260,6 +264,7 @@ test("startLabelsServer replaces a foreign Labels process that lacks shop Print 
     ownerFile,
     version: "1.5.43",
     probeFn: async () => true,
+    identifyFn: async () => true,
     corsProbeFn: async () => false,
     findOwnedFn: async () => null,
     findLabelsLikeFn: async () => ({
@@ -301,6 +306,7 @@ test("startLabelsServer respawns when Tools-owned Labels lacks shop Print CORS",
     ownerFile,
     version: "1.5.43",
     probeFn: async () => true,
+    identifyFn: async () => true,
     corsProbeFn: async () => false,
     findOwnedFn: async () => ({
       pid: 9_999_999,
@@ -398,4 +404,121 @@ test("ensureLabelsDeps skips npm when pdf-lib marker exists", () => {
   });
   assert.deepEqual(result, { ok: true, installed: false });
   assert.equal(npmCalls, 0);
+});
+
+test("a program that cannot prove it is our Labels is never used", async () => {
+  const appRoot = path.join(__dirname, "..");
+  const base = {
+    appRoot,
+    ownerFile: tmpOwnerFile(),
+    corsProbeFn: async () => true,
+    findOwnedFn: async () => null,
+    waitUntilDownFn: async () => false,
+    ensureDepsFn: () => ({ ok: true }),
+    stopUserLabelsServiceFn: async () => ({}),
+    log: () => {},
+  };
+  const noSpawn = () => {
+    throw new Error("should not spawn");
+  };
+  for (const findLabelsLikeFn of [async () => null, async () => ({ pid: 8_888_888 })]) {
+    const handle = await startLabelsServer({
+      ...base,
+      probeFn: async () => true,
+      identifyFn: async () => false,
+      findLabelsLikeFn,
+      spawnFn: noSpawn,
+    });
+    assert.equal(handle.ok, false);
+    assert.equal(handle.portTaken, true);
+    assert.match(handle.reason, /Another program is using port 8080/);
+  }
+
+  // It took the port after we looked and before our own server could.
+  let killed = 0;
+  const handle = await startLabelsServer({
+    ...base,
+    probeFn: async () => false,
+    identifyFn: async () => false,
+    waitFn: async () => true,
+    spawnFn: () => ({ pid: 4242, unref() {}, on() {}, kill: () => (killed += 1) }),
+  });
+  assert.equal(handle.portTaken, true);
+  assert.equal(killed, 1);
+});
+
+test("an older Labels of this person is replaced once", async () => {
+  let down = false;
+  const handle = await startLabelsServer({
+    appRoot: path.join(__dirname, ".."),
+    ownerFile: tmpOwnerFile(),
+    probeFn: async () => true,
+    identifyFn: async () => down,
+    findOwnedFn: async () => null,
+    findLabelsLikeFn: async () => ({ pid: 8_888_888 }),
+    stopUserLabelsServiceFn: async () => ({}),
+    waitUntilDownFn: async () => (down = true),
+    waitFn: async () => true,
+    ensureDepsFn: () => ({ ok: true }),
+    spawnFn: () => ({ pid: 4242, unref() {}, on() {}, kill() {} }),
+    log: () => {},
+  });
+  assert.equal(handle.owned, true);
+});
+
+test("only our Labels gives the right proof for this port", async () => {
+  const http = require("node:http");
+  const { pathToFileURL } = require("node:url");
+  const { isOurLabels } = require("../src/labels-server");
+  const { labelsProof } = await import(
+    pathToFileURL(path.join(__dirname, "..", "labels", "shared", "bridge-secret.mjs")).href
+  );
+  const secret = "0123456789abcdef".repeat(4);
+  assert.equal(
+    labelsProof("ab".repeat(16), { localAddress: "127.0.0.1", localPort: 8080 }, secret).proof,
+    "797d5ebf8dfa8734ed3e17413a3c9e8f464081068c1a6d018c27bf3a501fad8c",
+  );
+  assert.equal(labelsProof("a\nb", { localAddress: "127.0.0.1", localPort: 8080 }, secret), null);
+  assert.equal(labelsProof("ab".repeat(16), { localAddress: "127.0.0.1", localPort: 8080 }, ""), null);
+
+  let answer = (nonce, socket) => labelsProof(nonce, socket, secret);
+  const server = http.createServer((req, res) => {
+    const nonce = new URL(req.url, "http://x").searchParams.get("nonce");
+    res.end(JSON.stringify(answer(nonce, req.socket)));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const ours = (portIsMineFn = () => false) =>
+    isOurLabels(`http://127.0.0.1:${port}/`, { secret, portIsMineFn });
+  try {
+    assert.equal(await ours(), true);
+    // Passed on from the real Labels on another port.
+    answer = (nonce) => labelsProof(nonce, { localAddress: "127.0.0.1", localPort: port + 1 }, secret);
+    assert.equal(await ours(), false);
+    answer = () => ({ ok: true });
+    assert.equal(await ours(), false);
+    assert.equal(await ours(() => true), true, "Linux: the program on the port is ours");
+  } finally {
+    server.close();
+  }
+});
+
+test("Linux tells whose program is on the port", () => {
+  const { portIsMine } = require("../src/labels-server");
+  const row = (local, uid, state = "0A") =>
+    `   0: ${local} 00000000:0000 ${state} 00000000:00000000 00:00000000 00000000  ${uid}        0 12345 1`;
+  const mine = (tcp, tcp6 = []) =>
+    portIsMine(8080, {
+      platform: "linux",
+      uid: 1000,
+      readFileFn: (file) => ["  sl  local_address", ...(file.endsWith("6") ? tcp6 : tcp)].join("\n"),
+    });
+  const any6 = "0".repeat(32);
+  assert.equal(mine([row("0100007F:1F90", 1000)]), true);
+  assert.equal(mine([row("0100007F:1F90", 1001)]), false);
+  assert.equal(mine([row("0100007F:1F90", 1000, "06")]), false, "not listening");
+  assert.equal(mine([row("0100007F:1F91", 1000)]), false);
+  assert.equal(mine([row("0100007F:1F90", 1000)], [row(`${any6}:1F90`, 1001)]), false);
+  assert.equal(mine([row("0100007F:1F90", 1000)], [row("00000000000000000000000001000000:1F90", 1001)]), true);
+  assert.equal(portIsMine(8080, { platform: "win32" }), false);
 });
