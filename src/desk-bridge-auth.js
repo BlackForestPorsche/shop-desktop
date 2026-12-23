@@ -8,7 +8,8 @@
  *   widget session file. Never logged. Never a repo constant.
  * - CORS: shop origin and the installed Desk extension origin only.
  * - GET /v1/widget-session, lock, follow, session publish, and session delete:
- *   every caller, including the installed Desk extension, needs the local secret.
+ *   every caller, including the installed Desk extension, needs the local secret, or
+ *   proof that it knows the secret (bridge-proof.js).
  * - Host: loopback only, so a DNS-rebinding page cannot treat the bridge as
  *   same-origin.
  */
@@ -19,6 +20,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { widgetSessionDir } = require("./widget-session-path");
 const { renameWithRetry } = require("./fs-atomic");
+const { PROOF_HEADER } = require("./bridge-proof");
 
 const SECRET_FILE_NAME = "desk-bridge-secret";
 const SECRET_HEADER = "x-blackforest-bridge-secret";
@@ -30,6 +32,7 @@ const SHOP_ORIGINS = new Set([
 const DESK_GECKO_ID = "black-forest-desk@blackforestautomotive.com";
 /** Chrome Web Store item id for Black Forest Desk. */
 const DESK_CHROME_WEBSTORE_ID = "dghgdpkokecjeffbkghjahhhipdhlnkk";
+/** Current unpacked Desk still matches by name until every desk uses a store id or standard folder. */
 const DESK_EXTENSION_NAME = "Black Forest Desk";
 
 function bridgeSecretPath(env = process.env, platform = process.platform) {
@@ -213,7 +216,8 @@ function chromiumProfileDirs(userDataDir) {
 
 function chromiumDeskIdsFromProfile(profileDir, knownDirs) {
   const ids = [];
-  const known = new Set(knownDirs.map((dir) => path.resolve(dir)));
+  const sameCase = (dir) => (process.platform === "win32" ? path.resolve(dir).toLowerCase() : path.resolve(dir));
+  const known = new Set(knownDirs.map(sameCase));
   for (const file of ["Preferences", "Secure Preferences"]) {
     const prefs = readJsonFile(path.join(profileDir, file));
     const settings = prefs && prefs.extensions && prefs.extensions.settings;
@@ -228,7 +232,7 @@ function chromiumDeskIdsFromProfile(profileDir, knownDirs) {
         continue;
       }
       const manifestName = info.manifest && info.manifest.name;
-      const extensionPath = info.path ? path.resolve(String(info.path)) : "";
+      const extensionPath = info.path ? sameCase(String(info.path)) : "";
       if (
         id === DESK_CHROME_WEBSTORE_ID ||
         manifestName === DESK_EXTENSION_NAME ||
@@ -239,6 +243,21 @@ function chromiumDeskIdsFromProfile(profileDir, knownDirs) {
     }
   }
   return ids;
+}
+
+/**
+ * Desks loaded from another folder: a person lists their ids (chrome://extensions shows
+ * them), one per line, in this file next to the Tools session file.
+ */
+const EXTRA_DESK_IDS_FILE = "desk-extension-ids.txt";
+
+function extraDeskExtensionIds(dir) {
+  try {
+    const lines = fs.readFileSync(path.join(dir, EXTRA_DESK_IDS_FILE), "utf8").split(/\r?\n/);
+    return lines.map((line) => line.trim()).filter((line) => /^[a-p]{32}$/.test(line));
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -258,6 +277,9 @@ function deskExtensionOrigins(
       origins.add(`moz-extension://${uuid}`);
     }
   }
+  for (const id of extraDeskExtensionIds(widgetSessionDir(env, platform, homedir))) {
+    origins.add(`chrome-extension://${id}`);
+  }
   const knownDirs = knownDeskExtensionDirs(env, platform, homedir);
   for (const dir of knownDirs) {
     const id = chromeExtensionIdForPath(dir, platform);
@@ -273,6 +295,36 @@ function deskExtensionOrigins(
     }
   }
   return origins;
+}
+
+const NO_ORIGINS = new Set();
+
+/**
+ * Installed Desk origins that matter for one request. The browser profiles are read
+ * again at most every `keepMs`. An extension that is not in the list triggers an early
+ * re-read, at most once per `missMs`, so a Desk installed a moment ago works at once.
+ * Any other origin never touches the disk.
+ */
+function createDeskOriginCache({
+  read = deskExtensionOrigins,
+  now = () => performance.now(),
+  keepMs = 30_000,
+  missMs = 2_000,
+} = {}) {
+  let origins = null;
+  let readAt = 0;
+  return (origin) => {
+    const value = String(origin || "").trim();
+    if (!/^(?:chrome|moz)-extension:\/\//.test(value)) {
+      return NO_ORIGINS;
+    }
+    const age = now() - readAt;
+    if (!origins || age >= keepMs || (age >= missMs && !origins.has(value))) {
+      origins = read();
+      readAt = now();
+    }
+    return origins;
+  };
 }
 
 function isDeskExtensionOrigin(origin, deskOrigins = deskExtensionOrigins()) {
@@ -369,7 +421,8 @@ function bridgeCorsHeaders(req, deskOrigins = deskExtensionOrigins()) {
     "Cache-Control": "no-store",
     "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
     "Access-Control-Allow-Headers":
-      "Accept, Content-Type, Authorization, X-Blackforest-Bridge-Secret",
+      "Accept, Content-Type, Authorization, X-Blackforest-Bridge-Secret, X-Blackforest-Bridge-Auth",
+    "Access-Control-Expose-Headers": PROOF_HEADER,
     // Shop is HTTPS. Chromium on Linux will not call this loopback bridge
     // without Private Network Access on the preflight.
     "Access-Control-Allow-Private-Network": "true",
@@ -391,6 +444,7 @@ module.exports = {
   ensureBridgeSecret,
   chromeExtensionIdForPath,
   deskExtensionOrigins,
+  createDeskOriginCache,
   isDeskExtensionOrigin,
   allowedCorsOrigin,
   isLoopbackHostHeader,

@@ -7,7 +7,7 @@ const {
   isSessionExpired,
 } = require("./widget-helpers");
 const { widgetSessionDir, widgetSessionFile } = require("./widget-session-path");
-const { renameWithRetry } = require("./fs-atomic");
+const { renameWithRetry, unlinkWithRetry } = require("./fs-atomic");
 
 function ensureSessionDir(dir = widgetSessionDir()) {
   fs.mkdirSync(dir, { recursive: true });
@@ -59,11 +59,7 @@ function writeSession(session, file = widgetSessionFile()) {
 }
 
 function clearSession(file = widgetSessionFile()) {
-  try {
-    fs.unlinkSync(file);
-  } catch (error) {
-    if (error && error.code !== "ENOENT") throw error;
-  }
+  unlinkWithRetry(file);
 }
 
 module.exports = {

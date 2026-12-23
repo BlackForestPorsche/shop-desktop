@@ -46,7 +46,8 @@ internal static class Program {
       // (em-dashes / arrows in UTF-8-without-BOM can break parse or strings).
       File.WriteAllText(tempPs1, Encoding.UTF8.GetString(Convert.FromBase64String(BootstrapB64)), new UTF8Encoding(true));
       var psi = new ProcessStartInfo {
-        FileName = "powershell.exe",
+        // Full path: a powershell.exe next to this program (Downloads) must not run instead.
+        FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
         Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + tempPs1 + "\"",
         UseShellExecute = false,
       };

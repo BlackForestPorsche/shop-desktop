@@ -15,6 +15,8 @@
  * POST   /v1/lock            — same as DELETE (explicit lock alias). Same auth.
  * POST   /v1/follow          — AllData RO scrape → open /job in Tools when Follow is on.
  *                             Same secret as GET.
+ * GET    /v1/hello           — Tools proves that it knows the secret (bridge-proof.js). Desk
+ *                             then signs its requests instead of sending the secret.
  */
 
 const http = require("node:http");
@@ -30,11 +32,20 @@ const { sessionId } = require("./lock-latch");
 const {
   ensureBridgeSecret,
   deskExtensionOrigins,
+  createDeskOriginCache,
   isLoopbackHostHeader,
   bridgeCallerAuthorized,
   bridgeCorsHeaders,
   SECRET_HEADER,
 } = require("./desk-bridge-auth");
+const {
+  PATH_HELLO,
+  AUTH_HEADER,
+  PROOF_HEADER,
+  proofRequired,
+  socketAddress,
+  createBridgeProof,
+} = require("./bridge-proof");
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 8788;
@@ -64,6 +75,7 @@ function json(req, res, status, body, deskOrigins) {
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": Buffer.byteLength(payload),
+    ...(req.signReply ? { [PROOF_HEADER]: req.signReply(status, payload) } : {}),
     ...bridgeCorsHeaders(req, deskOrigins),
   });
   res.end(payload);
@@ -97,6 +109,9 @@ function missMeta(peek) {
 }
 
 function readBody(req) {
+  if (typeof req.checkedBody === "string") {
+    return Promise.resolve(req.checkedBody);
+  }
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
@@ -154,6 +169,7 @@ function parsePublishBody(text) {
  *   acceptPublish?: (session: object) => boolean,
  *   lockInfo?: () => { locked: boolean, lockedAt: number },
  *   bridgeSecret?: string,
+ *   requireProof?: boolean,
  *   deskExtensionOrigins?: Iterable<string>,
  *   env?: NodeJS.ProcessEnv,
  * }} [opts]
@@ -170,42 +186,56 @@ function startDeskSessionBridge(opts = {}) {
     typeof opts.bridgeSecret === "string" && opts.bridgeSecret
       ? opts.bridgeSecret
       : ensureBridgeSecret(env);
+  const proof = createBridgeProof(bridgeSecret);
+  const strict = opts.requireProof != null ? opts.requireProof : proofRequired(env);
   const fixedDeskOrigins = opts.deskExtensionOrigins
     ? new Set(opts.deskExtensionOrigins)
     : null;
 
-  function currentDeskOrigins() {
-    return fixedDeskOrigins || deskExtensionOrigins(env);
+  const cachedDeskOrigins = createDeskOriginCache({ read: () => deskExtensionOrigins(env) });
+
+  function currentDeskOrigins(req) {
+    return fixedDeskOrigins || cachedDeskOrigins(req.headers.origin);
   }
 
-  function applyLock(source) {
+  function isLocked() {
+    return typeof opts.lockInfo === "function" && Boolean(opts.lockInfo().locked);
+  }
+
+  /** The session Desk may see: none while locked, unless it is a newer unlock. */
+  function readShared() {
+    const session = read();
+    if (!session || !isLocked()) {
+      return session;
+    }
+    return typeof opts.acceptPublish === "function" && opts.acceptPublish(session) ? session : null;
+  }
+
+  async function applyLock(source) {
     const existing = read();
     const had = Boolean(existing && existing.token);
     // Prefer onLock (Tools clears jar + revokes Bearer). Fallback: drop shared file only.
-    const after =
-      typeof opts.onLock === "function"
-        ? Promise.resolve(opts.onLock({ source: source || "bridge", session: existing || null }))
-        : Promise.resolve().then(() => {
-            try {
-              clear();
-            } catch {
-              // ignore
-            }
-          });
-    return after
-      .catch(() => {
-        try {
-          clear();
-        } catch {
-          // ignore
-        }
-      })
-      .then(() => ({
-        ok: true,
-        locked: true,
-        hadSession: had,
-        source: source || "bridge",
-      }));
+    try {
+      if (typeof opts.onLock === "function") {
+        await opts.onLock({ source: source || "bridge", session: existing || null });
+      } else {
+        clear();
+      }
+    } catch (error) {
+      // Still drop the shared file, but do not tell Desk that the lock worked.
+      try {
+        clear();
+      } catch {
+        // The error below already reports it.
+      }
+      throw error;
+    }
+    return {
+      ok: true,
+      locked: true,
+      hadSession: had,
+      source: source || "bridge",
+    };
   }
 
   const servers = [];
@@ -214,11 +244,19 @@ function startDeskSessionBridge(opts = {}) {
     const server = http.createServer((req, res) => {
       // Any synchronous throw here would be an uncaught exception in Tools' main process.
       try {
+        if (req.headers[AUTH_HEADER] && isLoopbackHostHeader(req.headers.host)) {
+          handleSignedRequest(req, res);
+          return;
+        }
+        if (strict) {
+          delete req.headers[SECRET_HEADER];
+          delete req.headers.authorization;
+        }
         handleRequest(req, res);
       } catch (error) {
         try {
           if (!res.headersSent) {
-            json(req, res, 500, { ok: false, error: "bridge_error" }, currentDeskOrigins());
+            json(req, res, 500, { ok: false, error: "bridge_error" }, currentDeskOrigins(req));
           } else {
             res.end();
           }
@@ -250,24 +288,65 @@ function startDeskSessionBridge(opts = {}) {
     });
   }
 
+  function handleSignedRequest(req, res) {
+    readBody(req)
+      .then((body) => {
+        const address = socketAddress(req.socket);
+        const nonce = proof.accept({
+          header: req.headers[AUTH_HEADER],
+          address,
+          method: req.method || "GET",
+          target: req.url || "/",
+          body,
+        });
+        if (!nonce) {
+          json(req, res, 401, { ok: false, error: "unauthorized" }, currentDeskOrigins(req));
+          return;
+        }
+        req.checkedBody = body;
+        // As good as the secret itself for the checks below.
+        req.headers[SECRET_HEADER] = bridgeSecret;
+        req.signReply = (status, payload) => proof.reply({ address, nonce, status, body: payload });
+        handleRequest(req, res);
+      })
+      .catch(() => {
+        if (!res.headersSent && !res.destroyed) {
+          json(req, res, 400, { ok: false, error: "bad_request" }, currentDeskOrigins(req));
+        }
+      });
+  }
+
   function handleRequest(req, res) {
     const method = req.method || "GET";
-    const deskOrigins = currentDeskOrigins();
-    const reply = (status, body) => json(req, res, status, body, deskOrigins);
     if (!isLoopbackHostHeader(req.headers.host)) {
-      reply(403, { ok: false, error: "forbidden_host" });
+      json(req, res, 403, { ok: false, error: "forbidden_host" }, new Set());
       return;
     }
+    const deskOrigins = currentDeskOrigins(req);
+    const reply = (status, body) => json(req, res, status, body, deskOrigins);
     if (method === "OPTIONS") {
       reply(204, {});
       return;
     }
 
     let pathname = "/";
+    let query;
     try {
-      pathname = new URL(req.url || "/", `http://${host}:${port}`).pathname;
+      const url = new URL(req.url || "/", `http://${host}:${port}`);
+      pathname = url.pathname;
+      query = url.searchParams;
     } catch {
       reply(400, { ok: false, error: "bad_request" });
+      return;
+    }
+
+    if (pathname === PATH_HELLO) {
+      if (method !== "GET") {
+        reply(405, { ok: false, error: "method_not_allowed" });
+        return;
+      }
+      const answer = proof.hello(socketAddress(req.socket), query.get("nonce"));
+      reply(answer ? 200 : 400, answer || { ok: false, error: "bad_request" });
       return;
     }
 
@@ -276,6 +355,8 @@ function startDeskSessionBridge(opts = {}) {
         reply(405, { ok: false, error: "method_not_allowed" });
         return;
       }
+      // Any program on this computer can ask. Only Desk learns who is signed in.
+      const hidden = strict && !bridgeCallerAuthorized(req, bridgeSecret, deskOrigins).ok;
       const respondHealth = (session) => {
         const meta = session && session.token
           ? {
@@ -288,6 +369,14 @@ function startDeskSessionBridge(opts = {}) {
               hasSession: false,
               ...missMeta(peek),
             };
+        if (hidden) {
+          reply(200, {
+            ok: true,
+            service: "blackforest-tools-desk-bridge",
+            hasSession: meta.hasSession,
+          });
+          return;
+        }
         reply(200, {
           ok: true,
           service: "blackforest-tools-desk-bridge",
@@ -299,7 +388,7 @@ function startDeskSessionBridge(opts = {}) {
           ...(typeof opts.lockInfo === "function" ? opts.lockInfo() : {}),
         });
       };
-      const session = read();
+      const session = readShared();
       if (session && session.token) {
         respondHealth(session);
         return;
@@ -307,14 +396,14 @@ function startDeskSessionBridge(opts = {}) {
       // An expired Bearer must not read as "Tools signed out" to Desk (which would
       // clear the site gate). Give Tools one chance to re-mint from the live gate first.
       const stale = missMeta(peek);
-      if (stale.sessionExpired && typeof opts.onSessionMiss === "function") {
+      if (!hidden && !isLocked() && stale.sessionExpired && typeof opts.onSessionMiss === "function") {
         const bounded = Promise.race([
           Promise.resolve(opts.onSessionMiss({ sessionExpired: true })),
           new Promise((resolve) => setTimeout(resolve, HEALTH_REMINT_MS)),
         ]);
         bounded.then(
-          () => respondHealth(read()),
-          () => respondHealth(read()),
+          () => respondHealth(readShared()),
+          () => respondHealth(readShared()),
         );
         return;
       }
@@ -417,9 +506,21 @@ function startDeskSessionBridge(opts = {}) {
           });
         };
 
-        const payload = sessionPayload(read());
+        const payload = sessionPayload(readShared());
         if (payload) {
           reply(200, payload);
+          return;
+        }
+
+        if (isLocked()) {
+          reply(404, {
+            ok: false,
+            error: "no_session",
+            hint: "bridge_up_locked",
+            locked: true,
+            sessionExpired: false,
+            message: "Tools is locked. Unlock with the PIN first.",
+          });
           return;
         }
 
@@ -427,7 +528,7 @@ function startDeskSessionBridge(opts = {}) {
         if (typeof opts.onSessionMiss === "function") {
           Promise.resolve(opts.onSessionMiss({ sessionExpired: Boolean(meta.sessionExpired) }))
             .then(() => {
-              const retry = sessionPayload(read());
+              const retry = sessionPayload(readShared());
               if (retry) {
                 reply(200, retry);
                 return;

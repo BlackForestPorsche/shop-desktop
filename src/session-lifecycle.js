@@ -22,6 +22,17 @@ function classifySessionVanish(previous, nowMs = Date.now()) {
   return "cleared";
 }
 
+/**
+ * A session that was still good is gone from disk: probably a Lock in a widget. Until
+ * that is settled Tools must not create a new session from its own cookie.
+ */
+function lockMayBePending({ settling = false, last = null, live = null, nowMs = Date.now() } = {}) {
+  if (settling) {
+    return true;
+  }
+  return Boolean(last && last.token && !live && classifySessionVanish(last, nowMs) === "cleared");
+}
+
 const LOCK_TIME_ZONE = "America/Los_Angeles";
 const LOCK_HOUR = 20;
 
@@ -79,6 +90,7 @@ function sessionTimerAction({
 module.exports = {
   SESSION_VANISH_SETTLE_MS,
   classifySessionVanish,
+  lockMayBePending,
   classifyGateRemoval,
   isLockHourExpiry,
   sessionTimerAction,

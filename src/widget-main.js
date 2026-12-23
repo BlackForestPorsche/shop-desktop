@@ -35,6 +35,7 @@ const {
   clearSession,
   widgetSessionFile,
 } = require("./widget-session");
+const { readLatch, setLatch, clearLatch, sessionId, acceptsPublish } = require("./lock-latch");
 const Api = require("./widget-api");
 const { electronLaunchSpec } = require("./widget-launch");
 const {
@@ -176,25 +177,37 @@ function setError(text) {
   pushState();
 }
 
+/** The shared session, unless a Lock ended it and its file could not be deleted yet. */
+function sharedSession() {
+  const onDisk = readSession();
+  if (!onDisk || acceptsPublish(readLatch(), onDisk)) return onDisk;
+  try {
+    clearSession();
+  } catch {
+    // Still open somewhere; the next look tries again.
+  }
+  return null;
+}
+
+function samePerson(a, b) {
+  return Boolean(a && b) && a.person === b.person && (a.role || "") === (b.role || "");
+}
+
 function applySession(next) {
+  // The next person may not be allowed to see what is on screen now.
+  if (!samePerson(session, next)) viewPayload = null;
   session = next;
   if (next) {
     loadDeskPeople();
     refreshView();
-  } else {
-    viewPayload = null;
   }
   pushState();
 }
 
 function loadSessionFromDisk() {
-  const next = readSession();
-  if (next) {
-    session = next;
-    loadDeskPeople();
-    refreshView();
-  }
-  pushState();
+  const next = sharedSession();
+  if (next) applySession(next);
+  else pushState();
 }
 
 /**
@@ -203,7 +216,7 @@ function loadSessionFromDisk() {
  */
 function followSharedSession() {
   if (busy) return;
-  const onDisk = readSession();
+  const onDisk = sharedSession();
   const change = sharedSessionChange(session, onDisk);
   if (change === "same") return;
   if (change === "locked") {
@@ -268,31 +281,55 @@ function noteErrorMessage(res) {
   return `Couldn't send the note (${res.status}).`;
 }
 
-async function maybeRefreshToken() {
-  if (!session || !shouldRefreshToken(session)) return false;
-  try {
-    const res = await Api.refresh(session.token);
-    if (res.status !== 200 || !res.body || !res.body.token) {
-      if (res.status === 401) {
-        clearSession();
-        session = null;
-        viewPayload = null;
-      }
-      return false;
-    }
-    const next = {
-      token: res.body.token,
-      expiresAt: res.body.expiresAt,
-      person: res.body.person || session.person,
-      role: res.body.role || session.role,
-      loginAt: session.loginAt || new Date().toISOString(),
-    };
-    session = next;
-    writeSession(next);
-    return true;
-  } catch {
-    return false;
+/** The shop refused this token. Forget it, but leave a newer session on disk alone. */
+function forgetSession(token) {
+  const onDisk = sharedSession();
+  if (!onDisk || onDisk.token === token) clearSession();
+  if (session?.token === token) {
+    session = null;
+    viewPayload = null;
   }
+}
+
+/**
+ * Renew a session that is about to run out. If somebody locked or signed in while the
+ * shop answered, the new token is dropped and the shared file decides.
+ */
+async function maybeRefreshToken() {
+  if (!session || !shouldRefreshToken(session)) return;
+  const sent = session;
+  let res = null;
+  try {
+    res = await Api.refresh(sent.token);
+  } catch {
+    return;
+  }
+  const renewed = res.status === 200 && res.body && res.body.token ? res.body : null;
+  const onDisk = sharedSession();
+  if (session?.token !== sent.token || onDisk?.token !== sent.token) {
+    if (renewed) Api.logout(renewed.token).catch(() => {});
+    if (!samePerson(session, onDisk)) viewPayload = null;
+    session = onDisk;
+    return;
+  }
+  if (!renewed) {
+    if (res.status === 401) forgetSession(sent.token);
+    return;
+  }
+  const next = {
+    token: renewed.token,
+    expiresAt: renewed.expiresAt,
+    person: renewed.person || sent.person,
+    role: renewed.role || sent.role,
+    loginAt: sent.loginAt || new Date().toISOString(),
+  };
+  writeSession(next);
+  session = next;
+}
+
+/** Shown when there is no session left to work with: an expiry, or a lock (no error). */
+function signedOutError() {
+  return readLatch() ? "" : "Session expired. Unlock again.";
 }
 
 async function loadDeskPeople() {
@@ -335,16 +372,22 @@ async function refreshView() {
     await maybeRefreshToken();
     if (!session?.token) {
       busy = false;
-      setError("Session expired. Unlock again.");
+      setError(signedOutError());
       return;
     }
-    const res = await Api.fetchView(session.token, viewId);
+    const { token } = session;
+    const asked = viewId;
+    const res = await Api.fetchView(token, asked);
     busy = false;
+    if (session?.token !== token || viewId !== asked) {
+      // Somebody else signed in, or another view was picked, while the shop answered.
+      pushState();
+      return;
+    }
     if (res.status !== 200 || !res.body) {
+      if (res.status === 403) viewPayload = null;
       if (res.status === 401) {
-        clearSession();
-        session = null;
-        viewPayload = null;
+        forgetSession(token);
       }
       setError(authErrorMessage(res));
       return;
@@ -388,6 +431,7 @@ async function doLogin(person, pin) {
       loginAt: new Date().toISOString(),
     };
     writeSession(next);
+    clearLatch();
     applySession(next);
     return { ok: true };
   } catch (error) {
@@ -398,22 +442,30 @@ async function doLogin(person, pin) {
   }
 }
 
+/** Lock here first; the shop hears about it afterwards. */
 async function doLogout() {
-  const token = session?.token;
-  busy = true;
-  pushState();
-  try {
-    if (token) await Api.logout(token);
-  } catch {
-    // Clear local anyway.
-  }
-  clearSession();
+  const locked = session;
+  // Tools may be closed: leave it the lock, so its saved cookie is not an unlock.
+  setLatch({ source: "widget-lock", revokedSessionId: sessionId(locked) });
   session = null;
   viewPayload = null;
   noteStatus = "";
   errorText = "";
   busy = false;
+  try {
+    clearSession();
+  } catch (error) {
+    // Another program holds the file open. sharedSession() ignores it and tries again.
+    console.error("Could not delete the shared session yet:", error && error.message ? error.message : error);
+  }
   pushState();
+  if (locked?.token) {
+    try {
+      await Api.logout(locked.token);
+    } catch {
+      // This desk is locked either way.
+    }
+  }
 }
 
 async function doSendNote(recipient, text) {
@@ -435,16 +487,20 @@ async function doSendNote(recipient, text) {
     await maybeRefreshToken();
     if (!session?.token) {
       busy = false;
-      setError("Session expired. Unlock again.");
+      setError(signedOutError());
       return { ok: false };
     }
-    const res = await Api.createNote(session.token, recipient, trimmed);
+    const { token } = session;
+    const res = await Api.createNote(token, recipient, trimmed);
     busy = false;
+    if (session?.token !== token) {
+      // Locked, or somebody else signed in, while the shop answered.
+      pushState();
+      return { ok: res.status === 200 || res.status === 201 };
+    }
     if (res.status !== 200 && res.status !== 201) {
       if (res.status === 401) {
-        clearSession();
-        session = null;
-        viewPayload = null;
+        forgetSession(token);
       }
       setError(noteErrorMessage(res));
       return { ok: false };

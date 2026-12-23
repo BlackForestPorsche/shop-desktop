@@ -107,11 +107,17 @@ function shouldMintAfterLeavingUnlock({
   applyingRemoteLock = false,
   hasSession = false,
   gatePresent = false,
+  leftoverGate = false,
 } = {}) {
   if (!url || String(url).includes("/unlock") || !isShopUrl) {
     return false;
   }
   if (exchangingGate || mintingWidgetSession || applyingRemoteLock) {
+    return false;
+  }
+  // The jar could not be cleared for the lock: its cookie proves nothing. A new
+  // unlock still gets through, because its Set-Cookie event ends the lock.
+  if (leftoverGate) {
     return false;
   }
   return !hasSession && gatePresent;

@@ -98,20 +98,36 @@ export async function listCupsQueues(runFn = run) {
   return parseCupsQueueNames(listed.stdout);
 }
 
-function noCupsPrinterMessage(pick) {
+export function noCupsPrinterMessage(pick) {
   if (pick?.reason === "override-missing") {
     return "LABELS_PRINTER does not match an installed CUPS queue. Use the exact name from lpstat -a.";
+  }
+  if (pick?.reason === "not-local") {
+    return `The label printer ${pick.found} is not plugged into this computer. To print to it anyway, set LABELS_PRINTER to its exact name from lpstat -a.`;
   }
   return "No LabelWriter/DYMO CUPS queue is installed on this computer.";
 }
 
 /**
- * Linux CUPS queue: exact LABELS_PRINTER / LabelWriter550, then any LabelWriter/DYMO
- * queue (Manjaro often re-adds as LabelWriter-550).
+ * Linux CUPS queue: exact LABELS_PRINTER / LabelWriter550, then a LabelWriter/DYMO queue
+ * on USB (Manjaro often re-adds as LabelWriter-550). Linux adds network printers by
+ * itself, and anyone on the network can offer one with such a name.
  */
-export async function cupsQueue(runFn = run, env = process.env) {
+export async function pickCupsQueue(runFn = run, env = process.env) {
   const names = await listCupsQueues(runFn);
   const pick = pickWindowsPrinter(names, env);
+  if (pick.reason !== "pattern") return pick;
+  const local = [];
+  for (const name of names) {
+    const device = await runFn("lpstat", ["-v", name]);
+    if (device.code === 0 && /:\s*usb:\//i.test(device.stdout)) local.push(name);
+  }
+  const usb = pickWindowsPrinter(local, env);
+  return usb.name ? usb : { name: "", reason: "not-local", found: pick.name };
+}
+
+export async function cupsQueue(runFn = run, env = process.env) {
+  const pick = await pickCupsQueue(runFn, env);
   if (!pick.name) {
     return {
       present: false,

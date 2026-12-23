@@ -31,6 +31,20 @@ Smoke after first signed publish: fresh shop PC install must not show unknown-pu
 
 `tauri.conf.json` `bundle.windows.certificateThumbprint` is optional when CI signs post-build with `signtool` (preferred here so unsigned demo still builds without the cert).
 
+## Installer signatures checked by Tools
+
+Electron Tools can refuse to start a downloaded Setup or Tauri installer that the owner did not sign (`src/release-signature.js`). **Off until a public key is set there.** This is separate from Authenticode above: it does not remove the unknown-publisher warning.
+
+Owner steps, in this order:
+
+1. On a private computer, not in this repo: `openssl genpkey -algorithm ED25519 -out release-signing.pem`. Keep that file offline, with a copy in a second safe place. Never commit it or paste it in a chat.
+2. In GitHub: Settings, Environments, `release` (create it). Allow only the branch `main` to deploy, then add the environment secret `RELEASE_SIGNING_KEY` with the whole text of `release-signing.pem`.
+3. Run both workflows on `main`. Each installer in the releases must now have a `.sig` file next to it.
+4. Print the public key: `openssl pkey -in release-signing.pem -pubout -outform DER | base64`. Put that line in `RELEASE_PUBLIC_KEY` in `src/release-signature.js`, remove the marked line in `test/release-signature.test.js`, and release Tools.
+5. Test one update on one desk before the others get it.
+
+From then on every installer needs a signature. If the key is lost, desks with this check can only be updated by hand. An older installer that was signed once stays valid. Setup itself still downloads the app from GitHub, and git updates are not covered: the GitHub account needs its own protection (two-factor sign-in, protected `main`).
+
 ## Tauri updater plugin + minisign
 
 CI (`build-tauri.yml` publish job) installs `minisign` and always stages
