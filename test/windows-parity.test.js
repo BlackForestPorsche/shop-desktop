@@ -302,6 +302,8 @@ test("Windows install scripts launch via VBS (electron .) and include the widget
   // Absolute app path — not bare "." (welcome-page trap when cwd is wrong).
   assert.match(launchTools, /electron & """ """ & root/);
   assert.doesNotMatch(launchTools, /""" \./);
+  // Setup must not run on every start once the Tauri app is installed.
+  assert.ok(launchTools.indexOf("tauriExe & ") < launchTools.indexOf("tauriSetup & "));
   const launchWidget = fs.readFileSync(path.join(root, "scripts", "launch-widget.vbs"), "utf8");
   assert.match(launchWidget, /--widget/);
   const bootstrap = fs.readFileSync(path.join(root, "scripts", "bootstrap-windows.ps1"), "utf8");

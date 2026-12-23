@@ -71,9 +71,12 @@ pub async fn renew_shared_session_if_due() -> Result<Option<WidgetSession>, Stri
         }
         let next = match shop_api::refresh_widget_session(&live).await {
             Ok(n) => n,
-            Err(shop_api::ShopApiError::Http(401 | 403, _)) => {
-                crate::crash_log::warn("session refresh unauthorized — leave for gate remint");
-                return Err("unauthorized".into());
+            Err(shop_api::ShopApiError::Http(401, _)) => {
+                // Electron: the page's sign-in may still be good. `gate_watch` sees a
+                // desk without a session and makes a new one from it.
+                crate::crash_log::warn("the shop ended this session; making a new one from the page");
+                shop_api::drop_dead_session(&live.token);
+                return Ok(None);
             }
             Err(err) => {
                 crate::crash_log::warn(format!("session refresh failed: {err}"));
@@ -81,14 +84,19 @@ pub async fn renew_shared_session_if_due() -> Result<Option<WidgetSession>, Stri
             }
         };
         // A lock or different unlock that raced the refresh wins.
-        if lock_latch::read_latch().is_some() {
+        let raced = {
+            let _step = lock_latch::exclusive();
+            let raced = lock_latch::read_latch().is_some()
+                || read_session().map(|s| s.token) != Some(live.token);
+            if !raced {
+                write_session(&next).map_err(|e| e.to_string())?;
+            }
+            raced
+        };
+        if raced {
+            shop_api::revoke_in_background(next.token);
             return Ok(None);
         }
-        let now = read_session();
-        if now.as_ref().map(|s| s.token.as_str()) != Some(live.token.as_str()) {
-            return Ok(None);
-        }
-        write_session(&next).map_err(|e| e.to_string())?;
         Ok(Some(next))
     }
     .await;

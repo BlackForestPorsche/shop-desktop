@@ -20,8 +20,9 @@ on:
       - ".github/workflows/build-tauri.yml"
   workflow_dispatch:
 
+# Only the publish job may write.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: build-tauri-${{ github.ref }}
@@ -36,6 +37,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -43,7 +46,10 @@ jobs:
           node-version: "22"
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
 
       - name: Install Linux WebKit / GTK deps
         run: |
@@ -117,6 +123,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -124,7 +132,10 @@ jobs:
           node-version: "22"
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
 
       - name: Install npm deps
         working-directory: apps/tools-tauri
@@ -193,8 +204,11 @@ jobs:
 
   publish-tauri-demo:
     needs: [tauri-linux, tauri-windows]
-    if: github.event_name != 'pull_request'
+    # Desks install what this publishes, so never from another branch.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download Linux artifacts
         uses: actions/download-artifact@v4
@@ -254,16 +268,33 @@ jobs:
           fi
           ls -la publish
 
+      # Off until the secret exists. The key never leaves this job. See SIGNING.md.
+      - name: Sign the installers
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RELEASE_SIGNING_KEY" ]; then
+            echo "RELEASE_SIGNING_KEY is not set. Publishing without signatures."
+            exit 0
+          fi
+          umask 077
+          key="$RUNNER_TEMP/release-signing.pem"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key"
+          shopt -s nullglob
+          for file in publish/*.exe publish/*.AppImage publish/*.deb; do
+            printf 'blackforest-tools-installer-v1\n%s\n%s\n' "$(basename "$file")" "$(sha256sum "$file" | cut -d ' ' -f 1)" > "$RUNNER_TEMP/signed.txt"
+            openssl pkeyutl -sign -rawin -inkey "$key" -in "$RUNNER_TEMP/signed.txt" -out "$RUNNER_TEMP/signature"
+            base64 -w 0 "$RUNNER_TEMP/signature" > "$file.sig"
+          done
+
       - name: Publish / refresh tauri-demo release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ env.TAURI_DEMO_TAG }}
-          name: Black Forest Tools (Tauri demo)
-          draft: false
-          prerelease: true
-          generate_release_notes: false
-          files: publish/*
-          body: |
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: Black Forest Tools (Tauri demo)
+          NOTES: |
             **Tauri demo** of Black Forest Tools (Electron remains the shipping default).
 
             ### One-click downloads (stable names)
@@ -279,5 +310,12 @@ jobs:
             Do not use `releases/latest` for these — that channel is Electron Windows builds.
             Asset contract: `apps/tools-tauri/RELEASE_ASSETS.md`
             Settings beta toggle: sibling PR #93 (not this PR).
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$NOTES" > "$RUNNER_TEMP/notes.md"
+          if gh release view "$TAURI_DEMO_TAG" > /dev/null 2>&1; then
+            gh release edit "$TAURI_DEMO_TAG" --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" --draft=false --prerelease
+            gh release upload "$TAURI_DEMO_TAG" publish/* --clobber
+          else
+            gh release create "$TAURI_DEMO_TAG" publish/* --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" --prerelease --target "$GITHUB_SHA"
+          fi
