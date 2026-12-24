@@ -302,12 +302,11 @@ function portIsMine(port, { platform = process.platform, uid = process.getuid?.(
  * True when the Labels at `url` runs for this person. Any program, also one of another
  * account on this computer, can take the port, and everything printed goes through it.
  */
-async function isOurLabels(url, { env = process.env, secret = ensureBridgeSecret(env), portIsMineFn = portIsMine } = {}) {
+async function isOurLabels(url, { env = process.env, secret = ensureBridgeSecret(env) } = {}) {
   const nonce = crypto.randomBytes(16).toString("hex");
   const answer = await getJson(`${url}api/prove?nonce=${nonce}`);
-  const { host, port } = new URL(url);
-  if (secret && answer && sameText(answer.proof, labelsProof(secret, host, nonce))) return true;
-  return portIsMineFn(Number(port)) && probeLabels(url);
+  const { host } = new URL(url);
+  return Boolean(secret && answer && sameText(answer.proof, labelsProof(secret, host, nonce)));
 }
 
 /** Command line of a running process, or "" when it is gone or cannot be read. */

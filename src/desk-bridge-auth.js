@@ -32,8 +32,6 @@ const SHOP_ORIGINS = new Set([
 const DESK_GECKO_ID = "black-forest-desk@blackforestautomotive.com";
 /** Chrome Web Store item id for Black Forest Desk. */
 const DESK_CHROME_WEBSTORE_ID = "dghgdpkokecjeffbkghjahhhipdhlnkk";
-/** Current unpacked Desk still matches by name until every desk uses a store id or standard folder. */
-const DESK_EXTENSION_NAME = "Black Forest Desk";
 
 function bridgeSecretPath(env = process.env, platform = process.platform) {
   return path.join(widgetSessionDir(env, platform), SECRET_FILE_NAME);
@@ -231,13 +229,8 @@ function chromiumDeskIdsFromProfile(profileDir, knownDirs) {
       if (info.state === 0) {
         continue;
       }
-      const manifestName = info.manifest && info.manifest.name;
       const extensionPath = info.path ? sameCase(String(info.path)) : "";
-      if (
-        id === DESK_CHROME_WEBSTORE_ID ||
-        manifestName === DESK_EXTENSION_NAME ||
-        (extensionPath && known.has(extensionPath))
-      ) {
+      if (id === DESK_CHROME_WEBSTORE_ID || (extensionPath && known.has(extensionPath))) {
         ids.push(id);
       }
     }

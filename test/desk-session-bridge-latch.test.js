@@ -12,6 +12,7 @@ test("locked Tools refuses a revoked Bearer publish and reports locked on /healt
   const bridge = startDeskSessionBridge({
     port: 0,
     bridgeSecret: TEST_BRIDGE_SECRET,
+    requireProof: false,
     readSession: () => written,
     peekSession: () => null,
     writeSession: (next) => {

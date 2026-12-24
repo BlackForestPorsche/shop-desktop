@@ -82,6 +82,7 @@ const {
 } = require("./shared-session");
 const { startDeskSessionBridge } = require("./desk-session-bridge");
 const { installDeskBridgeNativeHost } = require("./desk-bridge-native-install");
+const { ensureBridgeSecret } = require("./desk-bridge-auth");
 const {
   createFollowState,
   parseFollowBody,
@@ -100,6 +101,7 @@ const {
   acceptsPublish,
 } = require("./lock-latch");
 const {
+  labelsPort,
   labelsUrl,
   isOurLabels,
   probeLabelsShopPrintCors,
@@ -2523,6 +2525,27 @@ function configureSession() {
       if (details.resourceType === "mainFrame") {
         requestHeaders["Cache-Control"] = "no-cache";
         requestHeaders.Pragma = "no-cache";
+      }
+      callback({ requestHeaders });
+    },
+  );
+  // Shop Print talks to Labels from this window. The page never sees the secret.
+  const labels = labelsPort();
+  shopSession.webRequest.onBeforeSendHeaders(
+    {
+      urls: [
+        `http://127.0.0.1:${labels}/*`,
+        `http://localhost:${labels}/*`,
+        `http://[::1]:${labels}/*`,
+      ],
+    },
+    (details, callback) => {
+      const requestHeaders = { ...details.requestHeaders };
+      try {
+        const secret = ensureBridgeSecret();
+        if (secret) requestHeaders["X-Blackforest-Bridge-Secret"] = secret;
+      } catch {
+        // Print then fails closed at Labels.
       }
       callback({ requestHeaders });
     },
