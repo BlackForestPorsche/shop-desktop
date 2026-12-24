@@ -79,6 +79,7 @@ async function withBridge(run, opts = {}) {
     bridgeSecret: TEST_BRIDGE_SECRET,
     readSession: () => SESSION,
     peekSession: () => SESSION,
+    requireProof: false,
     ...opts,
   });
   await bridge.ready;
@@ -513,7 +514,7 @@ test("the installed Desk list is cached, with an early re-read for an unknown ex
   assert.equal(reads, 3);
 });
 
-test("Desk is known by its folder, a listed id, or the current Desk name", async () => {
+test("Desk is known by its folder or a listed id, not by the extension name", async () => {
   const { pathToFileURL } = require("node:url");
   const { deskExtensionOrigins } = require("../src/desk-bridge-auth");
   const labels = await import(
@@ -537,7 +538,7 @@ test("Desk is known by its folder, a listed id, or the current Desk name", async
     );
   };
   try {
-    assert.deepEqual(known(path.join(home, "Downloads", "Desk")), [true, true]);
+    assert.deepEqual(known(path.join(home, "Downloads", "Desk")), [false, false]);
     assert.deepEqual(known(path.join(home, "label-connect", "extension", "chromium")), [true, true]);
     fs.mkdirSync(path.join(home, "blackforest-tools"), { recursive: true });
     fs.writeFileSync(path.join(home, "blackforest-tools", "desk-extension-ids.txt"), `# Front desk\r\n${id}\r\n`);
