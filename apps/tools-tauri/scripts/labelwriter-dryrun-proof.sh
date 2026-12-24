@@ -69,7 +69,8 @@ html="$(curl -fsS "${BASE}/" | head -c 400)"
 echo "$html" | grep -qi '<html\|script\|label' || fail "Labels editor HTML missing on /"
 
 # Desk extension status (Electron parity; may report missing label-connect — still ok:true).
-desk_ext="$(curl -fsS "${BASE}/api/desk-extension" -H "Host: 127.0.0.1:${PORT}" || true)"
+desk_ext="$(curl -fsS "${BASE}/api/desk-extension" -H "Host: 127.0.0.1:${PORT}" \
+  -H "X-Blackforest-Bridge-Secret: ${labels_secret}" || true)"
 echo "$desk_ext" | grep -q '"ok"[[:space:]]*:[[:space:]]*true' || fail "desk-extension not ok: $desk_ext"
 echo "$desk_ext" | grep -q 'updateEndpoint' || fail "desk-extension missing updateEndpoint: $desk_ext"
 
