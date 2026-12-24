@@ -6,6 +6,15 @@ set -euo pipefail
 
 PORT="${BF_LABELS_PORT:-8080}"
 BASE="http://127.0.0.1:${PORT}"
+
+secret_file="${BF_TOOLS_SESSION_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/blackforest-tools}/desk-bridge-secret"
+if [ ! -f "$secret_file" ] && [ -n "${LOCALAPPDATA:-}" ]; then
+  secret_file="$LOCALAPPDATA/blackforest-tools/desk-bridge-secret"
+fi
+labels_secret=""
+if [ -f "$secret_file" ]; then
+  labels_secret="$(tr -d '\n' < "$secret_file")"
+fi
 OUT="${BF_LABELS_PROOF_OUT:-/tmp/bf-labelwriter-dryrun-proof-$(date +%Y%m%d-%H%M%S).json}"
 export BF_LABELS_DRY_RUN=1
 
@@ -18,13 +27,15 @@ fi
 health="$(curl -fsS "${BASE}/health")"
 echo "$health" | grep -q '"ok"[[:space:]]*:[[:space:]]*true' || fail "health not ok: $health"
 # Prefer livePrintEnabled false under BF_LABELS_DRY_RUN when server honors env.
-printer="$(curl -fsS "${BASE}/api/printer" -H "Origin: https://shop.blackforestautomotive.com")"
+printer="$(curl -fsS "${BASE}/api/printer" -H "Origin: https://shop.blackforestautomotive.com" \
+  -H "X-Blackforest-Bridge-Secret: ${labels_secret}")"
 echo "$printer" | grep -Eq '"queue"|"queuePresent"|"sizes"' || fail "printer JSON missing Electron keys: $printer"
 
 ro_payload='{"event":"create-ro","lastName":"ProofTest","model":"911","roNumber":"RO-PROOF-1","dryRun":true}'
 ro="$(curl -fsS -X POST "${BASE}/api/print-ro?dryRun=1" \
   -H "Content-Type: application/json" \
   -H "Origin: https://shop.blackforestautomotive.com" \
+  -H "X-Blackforest-Bridge-Secret: ${labels_secret}" \
   --data "$ro_payload" || true)"
 echo "$ro" | grep -qi '"printed"[[:space:]]*:[[:space:]]*true' && fail "print-ro claimed printed=true: $ro"
 echo "$ro" | grep -q '"ok"[[:space:]]*:[[:space:]]*true' || fail "print-ro not ok: $ro"
@@ -45,6 +56,7 @@ PY
 print_resp="$(curl -fsS -X POST "${BASE}/api/print?dryRun=1" \
   -H "Content-Type: application/octet-stream" \
   -H "Origin: https://shop.blackforestautomotive.com" \
+  -H "X-Blackforest-Bridge-Secret: ${labels_secret}" \
   -H "X-Page-Size: w79h252" \
   --data-binary @"$png_file" || true)"
 rm -f "$png_file"
@@ -62,7 +74,8 @@ echo "$desk_ext" | grep -q '"ok"[[:space:]]*:[[:space:]]*true' || fail "desk-ext
 echo "$desk_ext" | grep -q 'updateEndpoint' || fail "desk-extension missing updateEndpoint: $desk_ext"
 
 # Real QR matrix (not all-zero stub).
-qr="$(curl -fsS "${BASE}/api/qr?text=BF" -H "Origin: https://shop.blackforestautomotive.com" || true)"
+qr="$(curl -fsS "${BASE}/api/qr?text=BF" -H "Origin: https://shop.blackforestautomotive.com" \
+  -H "X-Blackforest-Bridge-Secret: ${labels_secret}" || true)"
 echo "$qr" | grep -q '"size"' || fail "qr missing size: $qr"
 echo "$qr" | grep -q '"cells"' || fail "qr missing cells: $qr"
 # At least one dark module (JSON array of 0/1 — not the stub all-zeros).

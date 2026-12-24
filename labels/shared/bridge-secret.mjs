@@ -5,6 +5,7 @@ import path from "node:path";
 
 /** Folder of this user's Black Forest Tools session file. */
 export function toolsDataDir(env = process.env, platform = process.platform, home = homedir()) {
+  if (env.BF_TOOLS_SESSION_DIR) return path.resolve(env.BF_TOOLS_SESSION_DIR);
   const base =
     platform === "win32"
       ? env.LOCALAPPDATA || path.join(home, "AppData", "Local")
@@ -36,6 +37,7 @@ export function labelsRouteNeedsSecret(method, pathname) {
     (method === "GET" && pathname === "/api/desk-extension")
   );
 }
+
 
 /** True when the request carries this user's bridge secret. No secret on disk means no. */
 export function hasBridgeSecret(req, file) {

@@ -53,9 +53,7 @@ const TEST_SECRET = "0123456789abcdef".repeat(4);
 async function withLabels(run) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "bf-labels-auth-"));
   const toolsDir = fs.mkdtempSync(path.join(os.tmpdir(), "bf-labels-tools-"));
-  const secretDir = path.join(toolsDir, "blackforest-tools");
-  fs.mkdirSync(secretDir, { recursive: true });
-  fs.writeFileSync(path.join(secretDir, "desk-bridge-secret"), `${TEST_SECRET}\n`);
+  fs.writeFileSync(path.join(toolsDir, "desk-bridge-secret"), `${TEST_SECRET}\n`);
   const child = spawn(process.execPath, [SERVER], {
     cwd: path.join(ROOT, "labels"),
     env: {
@@ -63,8 +61,7 @@ async function withLabels(run) {
       PORT: "0",
       LABELS_HOST: "127.0.0.1",
       LABELS_DATA_DIR: dataDir,
-      XDG_DATA_HOME: toolsDir,
-      LOCALAPPDATA: toolsDir,
+      BF_TOOLS_SESSION_DIR: toolsDir,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
