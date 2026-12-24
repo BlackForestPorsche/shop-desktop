@@ -47,8 +47,12 @@ function request(port, { method = "GET", path: reqPath = "/", headers = {}, body
   });
 }
 
+const TEST_SECRET = "0123456789abcdef".repeat(4);
+
 async function withLabels(run) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "bf-labels-auth-"));
+  const toolsDir = fs.mkdtempSync(path.join(os.tmpdir(), "bf-labels-tools-"));
+  fs.writeFileSync(path.join(toolsDir, "desk-bridge-secret"), `${TEST_SECRET}\n`);
   const child = spawn(process.execPath, [SERVER], {
     cwd: path.join(ROOT, "labels"),
     env: {
@@ -56,6 +60,7 @@ async function withLabels(run) {
       PORT: "0",
       LABELS_HOST: "127.0.0.1",
       LABELS_DATA_DIR: dataDir,
+      BF_TOOLS_SESSION_DIR: toolsDir,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -84,7 +89,12 @@ async function withLabels(run) {
   } finally {
     child.kill("SIGTERM");
     fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(toolsDir, { recursive: true, force: true });
   }
+}
+
+function secretHeaders(extra = {}) {
+  return { "x-blackforest-bridge-secret": TEST_SECRET, ...extra };
 }
 
 test("Labels print and save refuse no Origin, and Create RO dry-run stays available to Desk", async () => {
@@ -120,19 +130,35 @@ test("Labels print and save refuse no Origin, and Create RO dry-run stays availa
     });
     assert.equal(foreign.status, 403);
 
-    const shopSave = await request(port, {
+    const shopNoSecret = await request(port, {
       method: "PUT",
       path: "/api/labels",
       headers: { origin: SHOP },
       body: { docs: [], activeId: "" },
     });
+    assert.equal(shopNoSecret.status, 401);
+
+    const shopSave = await request(port, {
+      method: "PUT",
+      path: "/api/labels",
+      headers: secretHeaders({ origin: SHOP }),
+      body: { docs: [], activeId: "" },
+    });
     assert.equal(shopSave.status, 200);
     assert.equal(shopSave.body.ok, true);
+
+    const deskNoSecret = await request(port, {
+      method: "POST",
+      path: "/api/print-ro?dryRun=1",
+      headers: { origin: DESK },
+      body: { lastName: "Test", model: "911" },
+    });
+    assert.equal(deskNoSecret.status, 401);
 
     const deskDry = await request(port, {
       method: "POST",
       path: "/api/print-ro?dryRun=1",
-      headers: { origin: DESK },
+      headers: secretHeaders({ origin: DESK }),
       body: { lastName: "Test", model: "911" },
     });
     assert.equal(deskDry.status, 200);
@@ -143,7 +169,7 @@ test("Labels print and save refuse no Origin, and Create RO dry-run stays availa
     const editorSave = await request(port, {
       method: "PUT",
       path: "/api/labels",
-      headers: { origin: `http://127.0.0.1:${port}` },
+      headers: secretHeaders({ origin: `http://127.0.0.1:${port}` }),
       body: { docs: [], activeId: "" },
     });
     assert.equal(editorSave.status, 200);

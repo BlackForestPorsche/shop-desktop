@@ -176,8 +176,6 @@ fn request_header<T>(req: &Request<T>, name: &str) -> String {
 
 pub(crate) const DESK_GECKO_ID: &str = "black-forest-desk@blackforestautomotive.com";
 const DESK_CHROME_WEBSTORE_ID: &str = "dghgdpkokecjeffbkghjahhhipdhlnkk";
-/// Current unpacked Desk still matches by name until every desk uses a store id or standard folder.
-const DESK_EXTENSION_NAME: &str = "Black Forest Desk";
 /// Desks loaded from another folder: a person lists their ids (chrome://extensions shows
 /// them), one per line, in this file next to the session file.
 const EXTRA_DESK_IDS_FILE: &str = "desk-extension-ids.txt";
@@ -359,10 +357,6 @@ fn chromium_desk_ids(
             if info.get("state").and_then(|state| state.as_i64()) == Some(0) {
                 continue;
             }
-            let named = info
-                .pointer("/manifest/name")
-                .and_then(|name| name.as_str())
-                == Some(DESK_EXTENSION_NAME);
             let known = info
                 .get("path")
                 .and_then(|path| path.as_str())
@@ -370,7 +364,7 @@ fn chromium_desk_ids(
                     let path = std::path::Path::new(path);
                     known_dirs.iter().any(|known| same_dir(known, path))
                 });
-            if id == DESK_CHROME_WEBSTORE_ID || named || known {
+            if id == DESK_CHROME_WEBSTORE_ID || known {
                 ids.push(id.clone());
             }
         }
@@ -385,7 +379,7 @@ mod desk_id_tests {
     const OTHER: &str = "abcdefghijklmnopabcdefghijklmnop";
 
     #[test]
-    fn a_desk_is_known_by_its_folder_or_the_current_desk_name() {
+    fn a_desk_is_known_by_its_folder_not_by_the_extension_name() {
         let dir = tempfile::tempdir().unwrap();
         let known = vec![dir.path().join("BlackForest/Desk-chromium")];
         let ids = |path: &std::path::Path| {
@@ -395,7 +389,7 @@ mod desk_id_tests {
             std::fs::write(dir.path().join("Preferences"), prefs.to_string()).unwrap();
             chromium_desk_ids(dir.path(), &known)
         };
-        assert_eq!(ids(&dir.path().join("elsewhere")), [OTHER]);
+        assert!(ids(&dir.path().join("elsewhere")).is_empty());
         assert_eq!(ids(&known[0]), [OTHER]);
     }
 
@@ -1295,6 +1289,8 @@ mod tests {
         let path = dir.path().to_path_buf();
         std::mem::forget(dir);
         std::env::set_var("BF_TOOLS_SESSION_DIR", &path);
+        // Session tests still send the raw secret. The signed-request test turns proof on.
+        std::env::set_var("BF_BRIDGE_STRICT", "0");
         let _ = ensure_session_dir();
         let _ = clear_session();
         lock_latch::clear_latch();
@@ -1469,7 +1465,9 @@ mod tests {
         );
         assert_eq!(signed(&bridge, "GET", PATH_HEALTH, "").await.1["person"], "logan");
         std::env::remove_var("BF_BRIDGE_STRICT");
-        assert_eq!(with_secret().await.unwrap().status(), 200);
+        assert!(bridge_proof::proof_required());
+        assert_eq!(with_secret().await.unwrap().status(), 401);
+        std::env::set_var("BF_BRIDGE_STRICT", "0");
         let _ = clear_session();
         bridge.stop().await;
     }

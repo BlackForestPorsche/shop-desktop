@@ -6,6 +6,15 @@ set -euo pipefail
 
 PORT="${BF_LABELS_PORT:-8080}"
 BASE="http://127.0.0.1:${PORT}"
+
+secret_file="${BF_TOOLS_SESSION_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/blackforest-tools}/desk-bridge-secret"
+if [ ! -f "$secret_file" ] && [ -n "${LOCALAPPDATA:-}" ]; then
+  secret_file="$LOCALAPPDATA/blackforest-tools/desk-bridge-secret"
+fi
+labels_secret=""
+if [ -f "$secret_file" ]; then
+  labels_secret="$(tr -d '\n' < "$secret_file")"
+fi
 ROUNDS="${BF_RO_SOAK_ROUNDS:-5}"
 OUT="${BF_RO_SOAK_OUT:-/tmp/bf-create-ro-soak-$(date +%Y%m%d-%H%M%S).json}"
 
@@ -30,6 +39,7 @@ PY
   body="$(curl -fsS -X POST "${BASE}/api/print-ro?dryRun=1" \
     -H "Content-Type: application/json" \
     -H "Origin: https://shop.blackforestautomotive.com" \
+  -H "X-Blackforest-Bridge-Secret: ${labels_secret}" \
     --data "$payload" || echo '{"ok":false,"error":"curl_failed"}')"
   end_ms="$(python3 - <<'PY'
 import time; print(int(time.time()*1000))

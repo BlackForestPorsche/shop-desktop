@@ -59,6 +59,7 @@ export function corsAllowed(
   const value = String(origin || "").trim();
 
   if (isDeskExtensionOrigin(value, deskOrigins)) {
+    if (pathname === "/api/prove") return read;
     if (pathname === "/api/print-ro") return write;
     return false;
   }

@@ -8,6 +8,7 @@ import { sendPdfToQueue, sendToQueue } from "./shared/print.mjs";
 import { safePageKey } from "./shared/media.mjs";
 import { corsAllowed, shopPrintCorsEnabled, writeOriginAllowed } from "./shared/cors.mjs";
 import { labelsHost } from "./shared/bind.mjs";
+import { hasBridgeSecret, labelsProof, labelsRouteNeedsSecret, readBridgeSecret } from "./shared/bridge-secret.mjs";
 import { createRoPrintStore } from "./shared/ro-idempotency.mjs";
 import { normalizeRoPayload, planRoPrint, renderRoLabelPdf, roLabelLines } from "./shared/ro-label.mjs";
 import {
@@ -90,7 +91,8 @@ function applyCors(req, res, url) {
   res.writeHead(204, {
     "access-control-allow-origin": origin,
     "access-control-allow-methods": "GET, POST, PUT, OPTIONS",
-    "access-control-allow-headers": "content-type, x-page-size, x-width-pt, x-height-pt, x-copies",
+    "access-control-allow-headers":
+      "content-type, x-page-size, x-width-pt, x-height-pt, x-copies, x-blackforest-bridge-secret",
     "access-control-allow-private-network": "true",
     "access-control-max-age": "600",
     "cache-control": "no-store",
@@ -127,8 +129,15 @@ async function serveStatic(res, urlPath) {
     return;
   }
   try {
-    const body = await readFile(filePath);
+    let body = await readFile(filePath);
     const ext = path.extname(filePath);
+    if (rel === "/index.html") {
+      const secret = readBridgeSecret();
+      if (secret) {
+        const tag = `<script>window.__BF_LABELS_SECRET__=${JSON.stringify(secret)};</script>`;
+        body = Buffer.from(body.toString("utf8").replace("<head>", `<head>\n    ${tag}`));
+      }
+    }
     send(res, 200, body, types[ext] || "application/octet-stream");
   } catch {
     send(res, 404, { error: "Missing" });
@@ -144,6 +153,15 @@ const server = createServer(async (req, res) => {
         error: "origin_not_allowed",
         message: "This Labels service does not allow that web origin.",
       });
+      return;
+    }
+    if (labelsRouteNeedsSecret(req.method, url.pathname) && !hasBridgeSecret(req)) {
+      send(res, 401, { error: "unauthorized", message: "Labels needs the local secret." });
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/api/prove") {
+      const answer = labelsProof(url.searchParams.get("nonce"), req.socket);
+      send(res, answer ? 200 : 503, answer || { error: "no_proof" });
       return;
     }
     if (req.method === "GET" && url.pathname === "/api/qr") {
