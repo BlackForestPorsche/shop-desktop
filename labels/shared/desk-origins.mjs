@@ -11,7 +11,6 @@ import path from "node:path";
 
 export const DESK_GECKO_ID = "black-forest-desk@blackforestautomotive.com";
 export const DESK_CHROME_WEBSTORE_ID = "dghgdpkokecjeffbkghjahhhipdhlnkk";
-const DESK_EXTENSION_NAME = "Black Forest Desk";
 
 export function chromeExtensionIdForPath(extensionPath, platform = process.platform) {
   const raw = String(extensionPath || "");
@@ -153,13 +152,8 @@ function chromiumDeskIdsFromProfile(profileDir, knownDirs) {
       if (info.state === 0) {
         continue;
       }
-      const manifestName = info.manifest && info.manifest.name;
       const extensionPath = info.path ? path.resolve(String(info.path)) : "";
-      if (
-        id === DESK_CHROME_WEBSTORE_ID ||
-        manifestName === DESK_EXTENSION_NAME ||
-        (extensionPath && known.has(extensionPath))
-      ) {
+      if (id === DESK_CHROME_WEBSTORE_ID || (extensionPath && known.has(extensionPath))) {
         ids.push(id);
       }
     }

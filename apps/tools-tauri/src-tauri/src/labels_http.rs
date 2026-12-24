@@ -225,6 +225,39 @@ struct LocalAddress(String);
 /// Proof that this Labels runs for the person who has the secret, for callers that found
 /// something on the Labels port. The address in it is this connection's own, so nobody can
 /// pass the answer on from another port.
+fn labels_route_needs_secret(method: &Method, pathname: &str) -> bool {
+    if *method == Method::OPTIONS {
+        return false;
+    }
+    if pathname == "/api/labels" {
+        return *method == Method::GET || *method == Method::PUT;
+    }
+    (*method == Method::POST
+        && (pathname == "/api/print" || pathname == "/api/print-ro" || pathname == "/api/update-desk-extension"))
+        || (*method == Method::GET && pathname == "/api/desk-extension")
+}
+
+fn request_has_labels_secret(req: &Request<Incoming>) -> bool {
+    let presented = req
+        .headers()
+        .get("x-blackforest-bridge-secret")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    crate::desk_bridge::is_bridge_secret(presented)
+}
+
+fn labels_index_html() -> String {
+    let secret = crate::desk_bridge::bridge_secret();
+    if secret.is_empty() {
+        return LABELS_INDEX_HTML.to_string();
+    }
+    let tag = format!(
+        "<script>window.__BF_LABELS_SECRET__={};</script>",
+        serde_json::to_string(&secret).unwrap_or_else(|_| "\"\"".into())
+    );
+    LABELS_INDEX_HTML.replacen("<head>", &format!("<head>\n    {tag}"), 1)
+}
+
 fn prove(req: &Request<Incoming>) -> Option<Value> {
     let nonce = req.uri().query()?.strip_prefix("nonce=")?;
     let LocalAddress(address) = req.extensions().get()?;
@@ -261,7 +294,7 @@ fn apply_cors(builder: hyper::http::response::Builder, origin: &str) -> hyper::h
             )
             .header(
                 "Access-Control-Allow-Headers",
-                "Accept, Content-Type, X-Page-Size, X-Width-Pt, X-Height-Pt, X-Copies",
+                "Accept, Content-Type, X-Page-Size, X-Width-Pt, X-Height-Pt, X-Copies, X-Blackforest-Bridge-Secret",
             );
     }
     b
@@ -280,12 +313,12 @@ fn bytes_response(
     status: StatusCode,
     origin: &str,
     content_type: &str,
-    body: &'static str,
+    body: impl Into<Bytes>,
 ) -> Response<Full<Bytes>> {
     apply_cors(Response::builder(), origin)
         .status(status)
         .header("Content-Type", content_type)
-        .body(Full::new(Bytes::from(body)))
+        .body(Full::new(body.into()))
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::from(""))))
 }
 
@@ -829,7 +862,7 @@ async fn handle(
             StatusCode::OK,
             &origin,
             "text/html; charset=utf-8",
-            LABELS_INDEX_HTML,
+            labels_index_html(),
         ));
     }
     if method == Method::GET && path == "/app.js" {
@@ -857,6 +890,13 @@ async fn handle(
                 "error": "origin_not_allowed",
                 "message": "This Labels service does not allow that web origin."
             }),
+        ));
+    }
+    if labels_route_needs_secret(&method, &path) && !request_has_labels_secret(&req) {
+        return Ok(json_response(
+            StatusCode::UNAUTHORIZED,
+            &origin,
+            json!({ "error": "unauthorized", "message": "Labels needs the local secret." }),
         ));
     }
 
@@ -1580,5 +1620,48 @@ mod tests {
         assert!(LABELS_APP_JS.contains("/api/printer"));
         assert!(LABELS_APP_JS.contains("x-page-size"));
         assert!(LABELS_APP_CSS.contains(".print"));
+    }
+
+    #[tokio::test]
+    async fn labels_data_and_dry_run_print_need_the_local_secret() {
+        let _guard = crate::session::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("BF_TOOLS_SESSION_DIR", dir.path());
+        let port = spawn_for_test().await;
+        let secret = crate::desk_bridge::ensure_bridge_secret();
+        let shop = "https://shop.blackforestautomotive.com";
+        let desk = "chrome-extension://dghgdpkokecjeffbkghjahhhipdhlnkk";
+        let client = reqwest::Client::new();
+        let get_labels = |secret: Option<&str>| {
+            let mut req = client
+                .get(format!("http://127.0.0.1:{port}/api/labels"))
+                .header("Origin", shop);
+            if let Some(secret) = secret {
+                req = req.header("x-blackforest-bridge-secret", secret);
+            }
+            req.send()
+        };
+        assert_eq!(get_labels(None).await.unwrap().status(), 401);
+        assert_eq!(get_labels(Some(&secret)).await.unwrap().status(), 200);
+
+        let print_ro = |origin: &str, secret: Option<&str>| {
+            let mut req = client
+                .post(format!("http://127.0.0.1:{port}/api/print-ro?dryRun=1"))
+                .header("Origin", origin)
+                .header("Content-Type", "application/json")
+                .body(r#"{"lastName":"Test","model":"911","dryRun":true}"#);
+            if let Some(secret) = secret {
+                req = req.header("x-blackforest-bridge-secret", secret);
+            }
+            req.send()
+        };
+        assert_eq!(print_ro(desk, None).await.unwrap().status(), 401);
+        let dry = print_ro(desk, Some(&secret)).await.unwrap();
+        assert_eq!(dry.status(), 200);
+        let body: serde_json::Value = dry.json().await.unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["dryRun"], true);
+        assert_eq!(body["printed"], false);
+        std::env::remove_var("BF_TOOLS_SESSION_DIR");
     }
 }

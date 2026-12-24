@@ -16,8 +16,8 @@ const MAX_AGE_MS: i64 = 60_000;
 const MAX_NONCES: usize = 5_000;
 
 /// Last step of the change: true refuses the secret itself and hides who is signed in on
-/// `/health`. Turn it on when every desk has a Desk extension that uses the proof.
-const REQUIRE_PROOF: bool = false;
+/// `/health`. Cap’n 2026-12-24: old desks may break until they update.
+const REQUIRE_PROOF: bool = true;
 
 pub fn proof_required() -> bool {
     match std::env::var("BF_BRIDGE_STRICT") {
