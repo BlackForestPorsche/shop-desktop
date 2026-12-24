@@ -17,13 +17,24 @@ function bridgeSecretFile() {
   return path.join(toolsDataDir(), "desk-bridge-secret");
 }
 
-function readBridgeSecret(file = bridgeSecretFile()) {
+export function readBridgeSecret(file = bridgeSecretFile()) {
   try {
     const secret = readFileSync(file, "utf8").trim();
     return secret.length >= 32 ? secret : "";
   } catch {
     return "";
   }
+}
+
+/** Data and print routes need this user's secret. Origin alone is not enough. */
+export function labelsRouteNeedsSecret(method, pathname) {
+  if (method === "OPTIONS") return false;
+  if (pathname === "/api/labels") return method === "GET" || method === "PUT";
+  return (
+    (method === "POST" &&
+      (pathname === "/api/print" || pathname === "/api/print-ro" || pathname === "/api/update-desk-extension")) ||
+    (method === "GET" && pathname === "/api/desk-extension")
+  );
 }
 
 /** True when the request carries this user's bridge secret. No secret on disk means no. */

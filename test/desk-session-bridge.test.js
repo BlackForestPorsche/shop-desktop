@@ -16,7 +16,7 @@ const TEST_BRIDGE_SECRET = "test-bridge-secret-value-not-for-production";
 const SESSION_AUTH = { "X-Blackforest-Bridge-Secret": TEST_BRIDGE_SECRET };
 
 function startBridge(opts = {}) {
-  return startDeskSessionBridge({ bridgeSecret: TEST_BRIDGE_SECRET, ...opts });
+  return startDeskSessionBridge({ bridgeSecret: TEST_BRIDGE_SECRET, requireProof: false, ...opts });
 }
 
 test("loopback bridge answers on ::1 and allows private-network preflight", async () => {

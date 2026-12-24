@@ -48,8 +48,14 @@ function request(port, { method = "GET", path: reqPath = "/", headers = {}, body
   });
 }
 
+const TEST_SECRET = "0123456789abcdef".repeat(4);
+
 async function withLabels(run) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "bf-labels-auth-"));
+  const toolsDir = fs.mkdtempSync(path.join(os.tmpdir(), "bf-labels-tools-"));
+  const secretDir = path.join(toolsDir, "blackforest-tools");
+  fs.mkdirSync(secretDir, { recursive: true });
+  fs.writeFileSync(path.join(secretDir, "desk-bridge-secret"), `${TEST_SECRET}\n`);
   const child = spawn(process.execPath, [SERVER], {
     cwd: path.join(ROOT, "labels"),
     env: {
@@ -57,6 +63,8 @@ async function withLabels(run) {
       PORT: "0",
       LABELS_HOST: "127.0.0.1",
       LABELS_DATA_DIR: dataDir,
+      XDG_DATA_HOME: toolsDir,
+      LOCALAPPDATA: toolsDir,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -85,7 +93,12 @@ async function withLabels(run) {
   } finally {
     child.kill("SIGTERM");
     fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(toolsDir, { recursive: true, force: true });
   }
+}
+
+function secretHeaders(extra = {}) {
+  return { "x-blackforest-bridge-secret": TEST_SECRET, ...extra };
 }
 
 test("Labels print and save refuse no Origin, and Create RO dry-run stays available to Desk", async () => {
@@ -121,19 +134,35 @@ test("Labels print and save refuse no Origin, and Create RO dry-run stays availa
     });
     assert.equal(foreign.status, 403);
 
-    const shopSave = await request(port, {
+    const shopNoSecret = await request(port, {
       method: "PUT",
       path: "/api/labels",
       headers: { origin: SHOP },
       body: { docs: [], activeId: "" },
     });
+    assert.equal(shopNoSecret.status, 401);
+
+    const shopSave = await request(port, {
+      method: "PUT",
+      path: "/api/labels",
+      headers: secretHeaders({ origin: SHOP }),
+      body: { docs: [], activeId: "" },
+    });
     assert.equal(shopSave.status, 200);
     assert.equal(shopSave.body.ok, true);
+
+    const deskNoSecret = await request(port, {
+      method: "POST",
+      path: "/api/print-ro?dryRun=1",
+      headers: { origin: DESK },
+      body: { lastName: "Test", model: "911" },
+    });
+    assert.equal(deskNoSecret.status, 401);
 
     const deskDry = await request(port, {
       method: "POST",
       path: "/api/print-ro?dryRun=1",
-      headers: { origin: DESK },
+      headers: secretHeaders({ origin: DESK }),
       body: { lastName: "Test", model: "911" },
     });
     assert.equal(deskDry.status, 200);
@@ -144,7 +173,7 @@ test("Labels print and save refuse no Origin, and Create RO dry-run stays availa
     const editorSave = await request(port, {
       method: "PUT",
       path: "/api/labels",
-      headers: { origin: `http://127.0.0.1:${port}` },
+      headers: secretHeaders({ origin: `http://127.0.0.1:${port}` }),
       body: { docs: [], activeId: "" },
     });
     assert.equal(editorSave.status, 200);
@@ -203,7 +232,7 @@ test("Labels refuses requests addressed to another host name or port", async () 
       assert.equal(res.body.error, "host_not_allowed");
     }
     for (const host of [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]) {
-      assert.equal((await request(port, { path: "/api/labels", headers: { host } })).status, 200, host);
+      assert.equal((await request(port, { path: "/api/labels", headers: secretHeaders({ host }) })).status, 200, host);
     }
   });
 });
@@ -223,7 +252,7 @@ test("the Desk update route needs the local editor", async () => {
     assert.equal((await update({})).status, 403);
     assert.equal((await update({ origin: SHOP })).status, 403);
     assert.equal((await update({ origin: DESK })).status, 403);
-    const local = await update({ origin: `http://127.0.0.1:${port}` });
+    const local = await update(secretHeaders({ origin: `http://127.0.0.1:${port}` }));
     assert.notEqual(local.status, 401);
     assert.notEqual(local.status, 403);
   });
@@ -253,36 +282,23 @@ test("another program's page on this computer is refused", async () => {
     const read = (origin) => request(port, { path: "/api/labels", headers: { origin } });
     assert.equal((await read("http://localhost:1")).status, 403);
     assert.equal((await read("http://127.0.0.1")).status, 403);
-    assert.equal((await read(`http://localhost:${port}`)).status, 200);
+    assert.equal((await read(`http://localhost:${port}`)).status, 401);
+    assert.equal((await request(port, { path: "/api/labels", headers: secretHeaders({ origin: `http://localhost:${port}` }) })).status, 200);
   });
 });
 
 test("Labels proves itself to Desk and Tools, not to a website", async () => {
-  const secretFile = path.join(
-    process.platform === "win32"
-      ? process.env.LOCALAPPDATA
-      : process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share"),
-    "blackforest-tools",
-    "desk-bridge-secret",
-  );
   const nonce = "ab".repeat(16);
-  fs.mkdirSync(path.dirname(secretFile), { recursive: true });
-  const had = fs.existsSync(secretFile);
-  if (!had) fs.writeFileSync(secretFile, "0123456789abcdef".repeat(4));
   const { createHmac } = require("node:crypto");
-  try {
-    await withLabels(async (port) => {
-      const ask = (headers) => request(port, { path: `/api/prove?nonce=${nonce}`, headers });
-      const desk = await ask({ origin: DESK });
-      const lines = ["bf-labels-1", "hello", `127.0.0.1:${port}`, nonce];
-      const secret = fs.readFileSync(secretFile, "utf8").trim();
-      assert.equal(desk.body.proof, createHmac("sha256", secret).update(lines.join("\n")).digest("hex"));
-      assert.equal(desk.headers["access-control-allow-origin"], DESK);
-      assert.equal((await ask({})).status, 200);
-      assert.equal((await ask({ origin: SHOP })).headers["access-control-allow-origin"], undefined);
-      assert.equal((await request(port, { path: "/api/prove" })).status, 503);
-    });
-  } finally {
-    if (!had) fs.rmSync(secretFile);
-  }
+  await withLabels(async (port) => {
+    const ask = (headers) => request(port, { path: `/api/prove?nonce=${nonce}`, headers });
+    const desk = await ask({ origin: DESK });
+    const lines = ["bf-labels-1", "hello", `127.0.0.1:${port}`, nonce];
+    const secret = TEST_SECRET;
+    assert.equal(desk.body.proof, createHmac("sha256", secret).update(lines.join("\n")).digest("hex"));
+    assert.equal(desk.headers["access-control-allow-origin"], DESK);
+    assert.equal((await ask({})).status, 200);
+    assert.equal((await ask({ origin: SHOP })).headers["access-control-allow-origin"], undefined);
+    assert.equal((await request(port, { path: "/api/prove" })).status, 503);
+  });
 });
