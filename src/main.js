@@ -89,7 +89,10 @@ const {
 } = require("./follow-mode");
 const { createPirateIdlePref } = require("./pirate-idle-pref");
 const { firefoxLaunchPlan } = require("./firefox-launch");
+const { PAGE_LIFE_MS, writeSignInPage } = require("./sign-in-page");
 const {
+  readUnlockedAt,
+  noteUnlock,
   readLatch,
   setLatch,
   clearLatch,
@@ -98,7 +101,7 @@ const {
 } = require("./lock-latch");
 const {
   labelsUrl,
-  probeLabels,
+  isOurLabels,
   probeLabelsShopPrintCors,
   startLabelsServer,
   stopLabelsServer,
@@ -115,6 +118,7 @@ const {
 const {
   SESSION_VANISH_SETTLE_MS,
   classifySessionVanish,
+  lockMayBePending,
   classifyGateRemoval,
   sessionTimerAction,
 } = require("./session-lifecycle");
@@ -206,42 +210,55 @@ let localLockUntil = 0;
  */
 let lockLatched = false;
 let lockLatchedAt = 0;
+/** Counts locks, so an answer that was requested before a lock can be told apart. */
+let lockCount = 0;
 function isLockLatched() {
   return lockLatched;
 }
 function engageLockLatch({ source = "lock", revokedSessionId = "" } = {}) {
   lockLatched = true;
+  lockCount += 1;
   if (!lockLatchedAt) {
     lockLatchedAt = Date.now();
   }
   localLockUntil = Infinity;
   setLatch({ source, revokedSessionId });
 }
-function unlockLatch() {
+/**
+ * `signIn`: somebody just signed in, also when Tools was not locked. Otherwise this may
+ * only be a renewed session, which Desk must not take for an unlock.
+ */
+function unlockLatch({ signIn = false, at = Date.now() } = {}) {
+  if (lockLatched || signIn) {
+    noteUnlock(at);
+  }
   lockLatched = false;
   lockLatchedAt = 0;
   localLockUntil = 0;
   clearLatch();
 }
-function loadPersistedLatch() {
+async function loadPersistedLatch() {
   const latch = readLatch();
-  if (latch) {
-    const live = readSession();
-    if (live && acceptsPublish(latch, live)) {
-      // Unlocked elsewhere (Plasma widget) while Tools was closed.
-      clearLatch();
-      return;
+  if (!latch) {
+    return;
+  }
+  lockLatched = true;
+  lockLatchedAt = latch.at || Date.now();
+  localLockUntil = Infinity;
+  const live = readSession();
+  if (live && !acceptsPublish(latch, live)) {
+    try {
+      clearSession();
+    } catch {
+      // ignore
     }
-    if (live) {
-      try {
-        clearSession();
-      } catch {
-        // ignore
-      }
-    }
-    lockLatched = true;
-    lockLatchedAt = latch.at || Date.now();
-    localLockUntil = Infinity;
+  }
+  // Before the shop page and the cookie watcher start: a sign-in cookie left from
+  // before the lock would look like a new unlock. Any later cookie is a real one.
+  await clearShopGateCookies();
+  if (live && acceptsPublish(latch, live)) {
+    // Unlocked elsewhere (Plasma widget) while Tools was closed. Start-up exchanges it.
+    unlockLatch({ at: Date.parse(live.loginAt || "") });
   }
 }
 /** After exchange/mint, ignore cookie-SET sync briefly (events can fire after flags clear). */
@@ -740,7 +757,7 @@ async function checkForSiteUpdate({ interactive }) {
 
 async function ensureLabelsRunning({ interactive = false } = {}) {
   const url = (labelsServerHandle && labelsServerHandle.url) || labelsUrl(8080);
-  if (labelsServerHandle && labelsServerHandle.ok && (await probeLabels(url))) {
+  if (labelsServerHandle && labelsServerHandle.ok && (await isOurLabels(url))) {
     return labelsServerHandle;
   }
   try {
@@ -765,10 +782,14 @@ async function ensureLabelsRunning({ interactive = false } = {}) {
           "Repair order labels will not print until it is running.",
           "",
           labelsServerHandle.reason || "Unknown error",
-          "",
-          process.platform === "win32"
-            ? "Check that Node.js is installed, run Black Forest Tools Setup again, then choose Labels → Restart Labels service."
-            : "Check that Node.js is installed, run bash scripts/ensure-labels.sh in the shop-desktop folder, then choose Labels → Restart Labels service.",
+          ...(labelsServerHandle.portTaken
+            ? []
+            : [
+                "",
+                process.platform === "win32"
+                  ? "Check that Node.js is installed, run Black Forest Tools Setup again, then choose Labels → Restart Labels service."
+                  : "Check that Node.js is installed, run bash scripts/ensure-labels.sh in the shop-desktop folder, then choose Labels → Restart Labels service.",
+              ]),
         ].join("\n"),
       });
     }
@@ -815,7 +836,7 @@ async function refreshLabelsAfterUpdate() {
 async function showLabelsStatus() {
   await ensureLabelsRunning({ interactive: false });
   const url = (labelsServerHandle && labelsServerHandle.url) || labelsUrl(8080);
-  const up = await probeLabels(url);
+  const up = await isOurLabels(url);
   const ours = Boolean(labelsServerHandle && (labelsServerHandle.owned || labelsServerHandle.ours));
   const lines = up
     ? [
@@ -1644,6 +1665,44 @@ function applyUnlockWidgetSession(raw) {
   return next;
 }
 
+/** End a session at the shop in the background; nothing on this desk waits for it. */
+function revokeInBackground(token) {
+  revokeWidgetSession(token, timedFetch).then((revoked) => {
+    if (!revoked) {
+      console.error("The shop did not confirm the end of a session.");
+    }
+  });
+}
+
+/** Set by watchSharedSessionFile. */
+let onSharedSessionChange = null;
+
+/** File changes are ignored while Tools mints or exchanges. Look again when it is done. */
+function recheckSharedSession() {
+  if (onSharedSessionChange) {
+    setImmediate(onSharedSessionChange);
+  }
+}
+
+/** What locks looked like before a request: `count` for Tools, the file for a widget. */
+function lockMark() {
+  const latch = readLatch();
+  return { count: lockCount, latch: latch ? JSON.stringify(latch) : "" };
+}
+
+/** Save a session the shop just created, unless somebody pressed Lock while it was on its way. */
+function adoptSession(next, before) {
+  const now = lockMark();
+  // A latch that went away is an unlock, not a lock.
+  if (now.count !== before.count || (now.latch && now.latch !== before.latch)) {
+    revokeInBackground(next.token);
+    return false;
+  }
+  writeSession(next);
+  trackShared(next);
+  return true;
+}
+
 async function mintSharedSessionFromPending({ force = false } = {}) {
   if (mintingWidgetSession) {
     return { ok: false, reason: "busy" };
@@ -1660,15 +1719,19 @@ async function mintSharedSessionFromPending({ force = false } = {}) {
   pendingUnlockCreds = null;
   pendingUnlockUntil = 0;
   mintingWidgetSession = true;
+  const markBefore = lockMark();
   try {
     const next = await mintWidgetSession(creds.person, creds.pin, timedFetch);
-    trackShared(next);
+    if (!adoptSession(next, markBefore)) {
+      return { ok: false, reason: "locked" };
+    }
     return { ok: true, reason: "minted", person: next.person || "" };
   } catch {
     console.error("Could not mint shared widget session from desktop unlock.");
     return { ok: false, reason: "mint_failed" };
   } finally {
     mintingWidgetSession = false;
+    recheckSharedSession();
   }
 }
 
@@ -1683,6 +1746,9 @@ async function ensureSharedSessionFromGate({ force = false } = {}) {
   }
   if (lockLatched) {
     return { ok: false, reason: "locked" };
+  }
+  if (sharedLockMayBePending()) {
+    return { ok: false, reason: "lock_pending" };
   }
   // Website/Desk lock sets localLockUntil — never remint Bearer from a jar we are clearing.
   if (!force && Date.now() < localLockUntil) {
@@ -1706,9 +1772,12 @@ async function ensureSharedSessionFromGate({ force = false } = {}) {
     return { ok: false, reason: "no_gate" };
   }
   mintingWidgetSession = true;
+  const markBefore = lockMark();
   try {
     const next = await mintWidgetSessionFromGate(partitionFetch);
-    trackShared(next);
+    if (!adoptSession(next, markBefore)) {
+      return { ok: false, reason: "locked" };
+    }
     return { ok: true, reason: "from_gate", person: next.person || "" };
   } catch (error) {
     console.error("Could not mint shared widget session from shop gate cookie:", error);
@@ -1720,6 +1789,7 @@ async function ensureSharedSessionFromGate({ force = false } = {}) {
   } finally {
     gateSyncQuietUntil = Date.now() + GATE_SYNC_QUIET_MS;
     mintingWidgetSession = false;
+    recheckSharedSession();
   }
 }
 
@@ -1920,11 +1990,22 @@ async function exchangeSharedSessionToGate({
       await clearShopGateCookies();
       return { ok: false, reason: "locked" };
     }
+    if (!readSession() && classifySessionVanish(existing) === "cleared") {
+      // Locked in a widget meanwhile. Drop the new cookie; the check after this
+      // exchange sees the missing file and locks Tools.
+      await clearShopGateCookies();
+      return { ok: false, reason: "session_gone" };
+    }
     // Always apply gateToken when present — do not assume Set-Cookie landed in the jar.
     if (result && result.gateToken) {
       await injectGateCookieFromExchange(result);
     } else if (!(await shopGateCookiesPresent())) {
       await injectGateCookieFromExchange(result);
+    }
+    if (lockLatched) {
+      // Locked while the cookie was being stored.
+      await clearShopGateCookies();
+      return { ok: false, reason: "locked" };
     }
     if (!(await shopGateCookiesPresent())) {
       console.error(
@@ -1960,6 +2041,7 @@ async function exchangeSharedSessionToGate({
     return { ok: false, reason: "failed", status: error && error.status };
   } finally {
     exchangingGate = false;
+    recheckSharedSession();
   }
 }
 
@@ -1993,8 +2075,12 @@ async function maybeMintAfterLeavingUnlock(url) {
         applyingRemoteLock,
         hasSession: Boolean(readSession()),
         gatePresent: await shopGateCookiesPresent(),
+        leftoverGate: lockLatched && !gateCookiesCleared,
       })
     ) {
+      return;
+    }
+    if (sharedLockMayBePending()) {
       return;
     }
     unlockLatch();
@@ -2104,7 +2190,13 @@ async function openFirefoxSignedIn({ interactive = true } = {}) {
     // Keep Tools SPA jar in sync before minting the Firefox ticket.
     await exchangeSharedSessionToGate({ force: true, reload: false });
     const { url } = await requestFirefoxHandoff(existing.token, timedFetch);
-    await launchFirefox(url);
+    if (process.platform === "win32") {
+      await launchFirefox(url);
+    } else {
+      const page = writeSignInPage(url, { dirs: [app.getPath("downloads"), app.getPath("home")] });
+      setTimeout(() => fs.rm(page, { force: true }, () => {}), PAGE_LIFE_MS).unref();
+      await launchFirefox(page);
+    }
     return { ok: true, url };
   } catch (error) {
     if (interactive && mainWindow && !mainWindow.isDestroyed()) {
@@ -2128,8 +2220,12 @@ async function openFirefoxSignedIn({ interactive = true } = {}) {
   }
 }
 
+/** False while a sign-in cookie from before a lock may still be in the jar. */
+let gateCookiesCleared = true;
+
 async function clearShopGateCookies() {
   const shopSession = shopPartition();
+  gateCookiesCleared = false;
   try {
     const seen = new Set();
     const batches = await Promise.all([
@@ -2152,6 +2248,9 @@ async function clearShopGateCookies() {
           );
         }),
     );
+    // Write it out now: Tools can close right after a lock.
+    await shopSession.cookies.flushStore();
+    gateCookiesCleared = true;
   } catch (error) {
     console.error("Could not clear shop gate cookies:", error);
   }
@@ -2170,12 +2269,20 @@ async function lockSharedSurfaces({ revokeRemote = true } = {}) {
       revokedSessionId: sessionId(existing),
     });
     if (revokeRemote && existing && existing.token) {
-      await revokeWidgetSession(existing.token);
-    } else {
+      // In the background: a slow shop must not keep this desk open after Lock.
+      revokeInBackground(existing.token);
+    }
+    // Each step on its own: a session file that another program holds open must not
+    // leave the cookie and the window signed in.
+    let fileError = null;
+    try {
       clearSession();
+    } catch (error) {
+      fileError = error;
     }
     trackShared(null);
     await clearShopGateCookies();
+    const cookiesCleared = gateCookiesCleared;
     // Desk :8788 reads the same file — after clear, /health hasSession:false so
     // "Use Tools session" / Sync Tools no longer offers a live unlock.
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -2183,6 +2290,10 @@ async function lockSharedSurfaces({ revokeRemote = true } = {}) {
       if (!current.includes("/unlock")) {
         await loadUrlSafe(mainWindow, `${SHOP_BASE}/unlock`);
       }
+    }
+    // Locked, but tell the caller (Desk) that something is left behind.
+    if (fileError || !cookiesCleared) {
+      throw new Error("Tools is locked, but the old sign-in could not be fully removed.", { cause: fileError });
     }
   } finally {
     applyingRemoteLock = false;
@@ -2201,15 +2312,29 @@ function handleSharedSessionVanished(previousSession) {
     });
     return;
   }
+  armSessionVanishTimer();
+}
+
+function sharedLockMayBePending() {
+  return lockMayBePending({
+    settling: Boolean(sessionVanishTimer),
+    last: lastSharedSession,
+    live: readSession(),
+  });
+}
+
+function armSessionVanishTimer() {
   if (sessionVanishTimer) {
     clearTimeout(sessionVanishTimer);
   }
   sessionVanishTimer = setTimeout(() => {
     sessionVanishTimer = null;
-    if (lockLatched || applyingRemoteLock || mintingWidgetSession || exchangingGate) {
+    if (mintingWidgetSession || exchangingGate) {
+      // Decide when that has finished, instead of forgetting the lock.
+      armSessionVanishTimer();
       return;
     }
-    if (readSession()) {
+    if (lockLatched || applyingRemoteLock || readSession()) {
       return;
     }
     lockSharedSurfaces({ revokeRemote: false }).catch((error) => {
@@ -2263,6 +2388,7 @@ async function renewSharedSessionIfDue() {
     // A lock or a different unlock that raced the refresh wins.
     const now = readSession();
     if (lockLatched || applyingRemoteLock || !now || now.token !== live.token) {
+      revokeInBackground(next.token);
       return { ok: false, reason: "raced" };
     }
     writeSession(next);
@@ -2331,6 +2457,8 @@ function watchSharedSessionFile() {
       });
     }
   };
+
+  onSharedSessionChange = onChange;
 
   const ensureSessionPoll = () => {
     if (!sharedSessionPoll) {
@@ -2406,8 +2534,9 @@ function configureSession() {
     if (removed) {
       const removal = classifyGateRemoval(cause, cookie.expirationDate);
       // Cookie replace during exchange often fires removed→set. Wait; if the jar
-      // stays empty, treat it as SPA Lock and clear Desk's shared Bearer too.
-      if (applyingRemoteLock || exchangingGate || mintingWidgetSession) {
+      // stays empty, treat it as SPA Lock and clear Desk's shared Bearer too. Also
+      // during an exchange or mint: that is a lock, and it ends the running sign-in.
+      if (applyingRemoteLock) {
         return;
       }
       if (gateRemovalTimer) {
@@ -2415,7 +2544,7 @@ function configureSession() {
       }
       gateRemovalTimer = setTimeout(() => {
         gateRemovalTimer = null;
-        if (applyingRemoteLock || exchangingGate || mintingWidgetSession) {
+        if (applyingRemoteLock) {
           return;
         }
         shopGateCookiesPresent()
@@ -2493,7 +2622,7 @@ function configureSession() {
   });
   ipcMain.on("shop-unlock-json", (_event, text) => {
     try {
-      unlockLatch();
+      unlockLatch({ signIn: true });
       if (applyUnlockWidgetSession(text)) {
         // Always force exchange after unlock JSON — do not trust a pre-existing jar entry.
         exchangeSharedSessionToGate({ force: true, reload: true }).catch((error) => {
@@ -2592,12 +2721,12 @@ if (gotLock) {
       ensureFollowMode();
       deskSessionBridge = startDeskSessionBridge({
         acceptPublish: (next) => !lockLatched || acceptsPublish(readLatch(), next),
-        lockInfo: () => ({ locked: lockLatched, lockedAt: lockLatchedAt }),
+        lockInfo: () => ({ locked: lockLatched, lockedAt: lockLatchedAt, unlockedAt: readUnlockedAt() }),
         onFollow: (text) => handleFollowPost(text),
         onPublished: (session) => {
           // Desk/website unlock published a Bearer — leave local lock cooldown immediately
           // so exchange cannot return local_lock (1.5.12 race fix).
-          unlockLatch();
+          unlockLatch({ signIn: true });
           exchangedGateThisSession = false;
           trackShared(session);
           exchangeSharedSessionToGate({ force: true, reload: true }).catch((error) => {

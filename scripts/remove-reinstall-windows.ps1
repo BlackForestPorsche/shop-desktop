@@ -67,6 +67,62 @@ function Stop-ToolsProcesses {
   }
 }
 
+# Remove the saved sign-in: tell the shop to end the session, then delete only the
+# cookie stores of Tools, the widget and the Tauri app. Game saves, window settings
+# and preferences live in other files and stay. Returns the paths that are still there.
+# The same function is in uninstall-windows.ps1 and remove-reinstall-windows.ps1:
+# the reinstall program must work without a checkout. Keep both copies equal.
+function Clear-ToolsSignIn {
+  param(
+    [string]$RoamingDir = $env:APPDATA,
+    [string]$LocalDir = $env:LOCALAPPDATA,
+    [string]$ShopBase = "https://shop.blackforestautomotive.com"
+  )
+  $sessionDir = Join-Path $LocalDir "blackforest-tools"
+  $token = ""
+  try {
+    $saved = Get-Content -LiteralPath (Join-Path $sessionDir "widget-session.json") -Raw -ErrorAction Stop | ConvertFrom-Json
+    $token = [string]$saved.token
+  } catch { }
+  if ($token) {
+    try {
+      [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+      Invoke-WebRequest -Uri "$ShopBase/api/widget/logout" -Method Post -UseBasicParsing -TimeoutSec 10 `
+        -Headers @{ Authorization = "Bearer $token"; Accept = "application/json" } | Out-Null
+    } catch {
+      Write-Warning "The shop did not confirm the sign-out. The local sign-in is removed anyway."
+    }
+  }
+
+  $profiles = @(Join-Path $LocalDir "com.blackforestautomotive.tools.tauri\EBWebView\Default")
+  foreach ($name in @("Black Forest Tools", "Black Forest Shop Widget", "blackforest-tools", "BlackForestTools")) {
+    $userData = Join-Path $RoamingDir $name
+    $profiles += $userData
+    $partitions = Join-Path $userData "Partitions"
+    if (Test-Path -LiteralPath $partitions) {
+      $profiles += @(Get-ChildItem -LiteralPath $partitions -Directory | ForEach-Object { $_.FullName })
+    }
+  }
+  $targets = @($sessionDir)
+  foreach ($dir in $profiles) {
+    foreach ($file in @("Network\Cookies", "Network\Cookies-journal", "Cookies", "Cookies-journal")) {
+      $targets += (Join-Path $dir $file)
+    }
+  }
+  foreach ($target in $targets) {
+    if (-not (Test-Path -LiteralPath $target)) { continue }
+    Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $target) {
+      Start-Sleep -Milliseconds 700
+      Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $target) {
+      Write-Warning "Could not delete $target. The last person may still be signed in."
+      $target
+    }
+  }
+}
+
 function Clear-ToolsInstall {
   param([switch]$WipeSessionData)
 
@@ -114,11 +170,8 @@ function Clear-ToolsInstall {
   }
 
   if ($WipeSessionData) {
-    $sessionDir = Join-Path $env:LOCALAPPDATA "blackforest-tools"
-    if (Test-Path -LiteralPath $sessionDir) {
-      Write-Host "Wiping session folder $sessionDir"
-      Remove-Item -LiteralPath $sessionDir -Recurse -Force -ErrorAction SilentlyContinue
-    }
+    Write-Host "Wiping the saved sign-in..."
+    $null = Clear-ToolsSignIn
   }
 
   $target = Join-Path $env:USERPROFILE "shop-desktop"

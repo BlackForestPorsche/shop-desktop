@@ -7,6 +7,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
+const { pathToFileURL } = require("node:url");
 
 const ROOT = path.join(__dirname, "..");
 const SERVER = path.join(ROOT, "labels", "server.mjs");
@@ -148,4 +149,140 @@ test("Labels print and save refuse no Origin, and Create RO dry-run stays availa
     });
     assert.equal(editorSave.status, 200);
   });
+});
+
+test("a malformed request address gets a 400 and Labels keeps running", async () => {
+  await withLabels(async (port) => {
+    const bad = await request(port, { path: "//" });
+    assert.equal(bad.status, 400);
+    const page = await request(port, { path: "/" });
+    assert.equal(page.status, 200);
+  });
+});
+
+test("printer checks refuse other websites", async () => {
+  await withLabels(async (port) => {
+    const foreign = await request(port, { path: "/api/printer", headers: { origin: "https://evil.example" } });
+    assert.equal(foreign.status, 403);
+    const noCors = await request(port, { path: "/api/printer", headers: { "sec-fetch-site": "cross-site" } });
+    assert.equal(noCors.status, 403);
+  });
+});
+
+test("printer checks share one probe and reuse its answer briefly", async () => {
+  const { sharedProbe } = await import(pathToFileURL(path.join(ROOT, "labels", "shared", "probe.mjs")).href);
+  let runs = 0;
+  let clock = 0;
+  let release;
+  const probe = sharedProbe(
+    () => {
+      runs += 1;
+      return new Promise((resolve) => (release = () => resolve(runs)));
+    },
+    2_000,
+    () => clock,
+  );
+  const waiting = [probe(), probe(), probe()];
+  await Promise.resolve();
+  release();
+  assert.deepEqual(await Promise.all(waiting), [1, 1, 1]);
+  clock = 1_999;
+  assert.equal(await probe(), 1);
+  clock = 2_000;
+  const next = probe();
+  await Promise.resolve();
+  release();
+  assert.equal(await next, 2);
+});
+
+test("Labels refuses requests addressed to another host name or port", async () => {
+  await withLabels(async (port) => {
+    for (const host of ["evil.example", `evil.example:${port}`, "127.0.0.1:1", `127.0.0.1.evil.example:${port}`]) {
+      const res = await request(port, { path: "/api/labels", headers: { host } });
+      assert.equal(res.status, 403, host);
+      assert.equal(res.body.error, "host_not_allowed");
+    }
+    for (const host of [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]) {
+      assert.equal((await request(port, { path: "/api/labels", headers: { host } })).status, 200, host);
+    }
+  });
+});
+
+test("the Labels page cannot be framed", async () => {
+  await withLabels(async (port) => {
+    const page = await request(port, { path: "/" });
+    assert.equal(page.status, 200);
+    assert.equal(page.headers["x-frame-options"], "DENY");
+    assert.equal(page.headers["content-security-policy"], "frame-ancestors 'none'");
+  });
+});
+
+test("the Desk update route needs the local editor", async () => {
+  await withLabels(async (port) => {
+    const update = (headers) => request(port, { method: "POST", path: "/api/update-desk-extension", headers });
+    assert.equal((await update({})).status, 403);
+    assert.equal((await update({ origin: SHOP })).status, 403);
+    assert.equal((await update({ origin: DESK })).status, 403);
+    const local = await update({ origin: `http://127.0.0.1:${port}` });
+    assert.notEqual(local.status, 401);
+    assert.notEqual(local.status, 403);
+  });
+});
+
+test("the bridge secret must match the file Tools wrote", async () => {
+  const { hasBridgeSecret } = await import(
+    pathToFileURL(path.join(ROOT, "labels", "shared", "bridge-secret.mjs")).href
+  );
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bf-labels-secret-"));
+  try {
+    const file = path.join(dir, "desk-bridge-secret");
+    const made = "ab".repeat(32);
+    const req = (value) => ({ headers: { "x-blackforest-bridge-secret": value } });
+    assert.equal(hasBridgeSecret(req(""), file), false);
+    fs.writeFileSync(file, `${made}\n`);
+    assert.equal(hasBridgeSecret(req(made), file), true);
+    assert.equal(hasBridgeSecret(req(`${made}0`), file), false);
+    assert.equal(hasBridgeSecret({ headers: {} }, file), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("another program's page on this computer is refused", async () => {
+  await withLabels(async (port) => {
+    const read = (origin) => request(port, { path: "/api/labels", headers: { origin } });
+    assert.equal((await read("http://localhost:1")).status, 403);
+    assert.equal((await read("http://127.0.0.1")).status, 403);
+    assert.equal((await read(`http://localhost:${port}`)).status, 200);
+  });
+});
+
+test("Labels proves itself to Desk and Tools, not to a website", async () => {
+  const secretFile = path.join(
+    process.platform === "win32"
+      ? process.env.LOCALAPPDATA
+      : process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share"),
+    "blackforest-tools",
+    "desk-bridge-secret",
+  );
+  const nonce = "ab".repeat(16);
+  fs.mkdirSync(path.dirname(secretFile), { recursive: true });
+  const had = fs.existsSync(secretFile);
+  if (!had) fs.writeFileSync(secretFile, "0123456789abcdef".repeat(4));
+  const { createHmac } = require("node:crypto");
+  try {
+    await withLabels(async (port) => {
+      const ask = (headers) => request(port, { path: `/api/prove?nonce=${nonce}`, headers });
+      const desk = await ask({ origin: DESK });
+      const lines = ["bf-labels-1", "hello", `127.0.0.1:${port}`, nonce];
+      const secret = fs.readFileSync(secretFile, "utf8").trim();
+      assert.equal(desk.body.proof, createHmac("sha256", secret).update(lines.join("\n")).digest("hex"));
+      assert.equal(desk.headers["access-control-allow-origin"], DESK);
+      assert.equal((await ask({})).status, 200);
+      assert.equal((await ask({ origin: SHOP })).headers["access-control-allow-origin"], undefined);
+      assert.equal((await request(port, { path: "/api/prove" })).status, 503);
+    });
+  } finally {
+    if (!had) fs.rmSync(secretFile);
+  }
 });

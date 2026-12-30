@@ -14,12 +14,12 @@
 
 const fs = require("node:fs");
 const https = require("node:https");
-const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { widgetSessionDir } = require("./widget-session-path");
 const { readMemPressure } = require("./mem-gate");
+const { requireSignature, downloadSigned, removeDownload } = require("./release-signature");
 
 const REPO = "BlackForestPorsche/shop-desktop";
 const TAG = "tauri-demo";
@@ -88,8 +88,11 @@ function existingHopArtifact(opts = {}) {
 
 function headOk(url, redirects = 0) {
   return new Promise((resolve) => {
-    const lib = url.startsWith("https:") ? https : http;
-    const req = lib.request(url, { method: "HEAD", timeout: 12_000 }, (res) => {
+    if (!url.startsWith("https:")) {
+      resolve(false);
+      return;
+    }
+    const req = https.request(url, { method: "HEAD", timeout: 12_000 }, (res) => {
       const status = res.statusCode || 0;
       if (status >= 300 && status < 400 && res.headers.location && redirects < 5) {
         res.resume();
@@ -129,8 +132,11 @@ async function checkTauriHopAvailable({
 
 function downloadToFile(url, dest, redirects = 0) {
   return new Promise((resolve, reject) => {
-    const lib = url.startsWith("https:") ? https : http;
-    const req = lib.get(
+    if (!url.startsWith("https:")) {
+      reject(new Error("Download refused: the address is not https"));
+      return;
+    }
+    const req = https.get(
       url,
       {
         headers: { "User-Agent": "BlackForestTools-tauri-hop" },
@@ -181,8 +187,12 @@ async function prepareTauriHop({
   downloadDir,
   forceDownload = false,
   force = false,
+  check = checkTauriHopAvailable,
+  download = downloadToFile,
+  publicKey,
+  isValid,
 } = {}) {
-  const hop = await checkTauriHopAvailable({ platform, env });
+  const hop = await check({ platform, env });
   // Refuse hop under hard swap/RAM pressure unless Cap’n forces ignore.
   if (!force && hop.mem && hop.mem.pressure === "hard") {
     return {
@@ -195,7 +205,16 @@ async function prepareTauriHop({
   const dir = downloadDir || hopDownloadDir(env, platform);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const dest = localHopArtifactPath({ platform, env, downloadDir: dir });
-  const reused = !forceDownload ? existingHopArtifact({ platform, env, downloadDir: dir }) : null;
+  let reused = !forceDownload ? existingHopArtifact({ platform, env, downloadDir: dir }) : null;
+  if (reused) {
+    try {
+      await requireSignature(reused, path.basename(reused), { publicKey, isValid });
+    } catch {
+      // From before signatures were needed, or damaged. Get it again.
+      removeDownload(reused);
+      reused = null;
+    }
+  }
   if (reused) {
     ensureExecutable(reused, platform);
     setPreferTauri(true, env, platform);
@@ -208,7 +227,7 @@ async function prepareTauriHop({
   if (!hop.available) {
     return { ok: false, reason: "tauri_assets_missing", hop };
   }
-  await downloadToFile(hop.url, dest);
+  await downloadSigned(hop.url, dest, { download, publicKey, isValid });
   ensureExecutable(dest, platform);
   setPreferTauri(true, env, platform);
   return { ok: true, dest, hop };
@@ -246,6 +265,8 @@ module.exports = {
   existingHopArtifact,
   checkTauriHopAvailable,
   prepareTauriHop,
+  downloadToFile,
+  headOk,
   launchHopArtifact,
   readMemPressure,
 };

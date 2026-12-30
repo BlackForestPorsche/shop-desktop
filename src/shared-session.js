@@ -8,7 +8,7 @@ const {
   isSessionExpired,
 } = require("./widget-helpers");
 const { widgetSessionDir } = require("./widget-session-path");
-const { renameWithRetry } = require("./fs-atomic");
+const { renameWithRetry, unlinkWithRetry } = require("./fs-atomic");
 
 const DIR_NAME = "blackforest-tools";
 const FILE_NAME = "widget-session.json";
@@ -99,14 +99,7 @@ function writeSession(session, env = process.env) {
 }
 
 function clearSession(env = process.env) {
-  const file = sessionFilePath(env);
-  try {
-    fs.unlinkSync(file);
-  } catch (error) {
-    if (!error || error.code !== "ENOENT") {
-      throw error;
-    }
-  }
+  unlinkWithRetry(sessionFilePath(env));
 }
 
 function sessionFingerprint(session) {
@@ -206,6 +199,7 @@ function extractUnlockWidgetSession(raw) {
   return null;
 }
 
+/** Returns the new session without writing it; the caller checks for a lock first. */
 async function mintWidgetSession(person, pin, fetchImpl = fetch) {
   const res = await fetchImpl(`${SHOP_BASE}/api/widget/session`, {
     method: "POST",
@@ -233,7 +227,6 @@ async function mintWidgetSession(person, pin, fetchImpl = fetch) {
     role: body.role || "",
     loginAt: new Date().toISOString(),
   };
-  writeSession(next);
   return next;
 }
 
@@ -281,23 +274,39 @@ async function refreshWidgetSession(current, fetchImpl = fetch) {
   };
 }
 
-async function revokeWidgetSession(token, fetchImpl = fetch) {
+/**
+ * End a Bearer at the shop. The caller has already removed it on this desk.
+ * A failed call is tried again a few times. True when the shop ended it (or no
+ * longer knows it).
+ */
+async function revokeWidgetSession(
+  token,
+  fetchImpl = fetch,
+  { retryDelaysMs = [2_000, 10_000, 30_000], sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {},
+) {
   if (!token) {
-    clearSession();
-    return;
+    return false;
   }
-  try {
-    await fetchImpl(`${SHOP_BASE}/api/widget/logout`, {
-      method: "POST",
-      headers: {
-        Accept: "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-    });
-  } catch {
-    // Local clear still happens.
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const res = await fetchImpl(`${SHOP_BASE}/api/widget/logout`, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      if (res.ok || res.status === 401 || res.status === 403) {
+        return true;
+      }
+    } catch {
+      // No connection or no answer in time.
+    }
+    if (attempt >= retryDelaysMs.length) {
+      return false;
+    }
+    await sleep(retryDelaysMs[attempt]);
   }
-  clearSession();
 }
 
 /**
@@ -374,7 +383,6 @@ async function mintWidgetSessionFromGate(fetchImpl = fetch) {
     role: body.role ? String(body.role) : "",
     loginAt: new Date().toISOString(),
   };
-  writeSession(next);
   return next;
 }
 

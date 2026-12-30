@@ -100,3 +100,39 @@ test("cupsQueue picks LabelWriter even when HP is the CUPS default name listed f
   assert.equal(queue.name, "LabelWriter-550");
   assert.notEqual(queue.name, "HP9130e");
 });
+
+/** Queues as { name: device address }. */
+function cups(queues, printed = []) {
+  return async (cmd, args) => {
+    if (cmd === "lp") {
+      printed.push(args[1]);
+      return { code: 0, stdout: "request id is 1", stderr: "" };
+    }
+    if (args[0] === "-a") {
+      return { code: 0, stdout: Object.keys(queues).map((name) => `${name} accepting requests\n`).join(""), stderr: "" };
+    }
+    const device = queues[args[1]];
+    if (!device) return { code: 1, stdout: "", stderr: "unknown" };
+    if (args[0] === "-v") return { code: 0, stdout: `device for ${args[1]}: ${device}\n`, stderr: "" };
+    return { code: 0, stdout: `printer ${args[1]} is idle.\n`, stderr: "" };
+  };
+}
+
+test("a DYMO-like name on the network never gets a label by itself", async () => {
+  const { cupsQueue } = await loadDetect();
+  const { sendPdfLinux } = await loadPrint();
+  const network = { "DYMO-Front": "ipp://10.0.0.9/printers/DYMO", HP: "usb://HP/1" };
+  const printed = [];
+  const status = await cupsQueue(cups(network), {});
+  assert.equal(status.present, false);
+  assert.match(status.message, /DYMO-Front.*LABELS_PRINTER/);
+  await assert.rejects(sendPdfLinux("/x.pdf", "w79h252", { run: cups(network, printed), env: {} }), /LABELS_PRINTER/);
+  assert.deepEqual(printed, []);
+
+  const env = { LABELS_PRINTER: "DYMO-Front" };
+  await sendPdfLinux("/x.pdf", "w79h252", { run: cups(network, printed), env });
+  const both = { ...network, "LabelWriter-550": "usb://DYMO/LabelWriter%20550?serial=1" };
+  await sendPdfLinux("/x.pdf", "w79h252", { run: cups(both, printed), env: {} });
+  assert.deepEqual(printed, ["DYMO-Front", "LabelWriter-550"]);
+  assert.equal((await cupsQueue(cups(both), {})).name, "LabelWriter-550");
+});

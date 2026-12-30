@@ -11,7 +11,10 @@ const {
 
 const BOARD_PATH = "/api/widget/pirate-board";
 
-/** Last shop payload this process actually received. Display fallback only. */
+/**
+ * Last shop payload this process actually received, and who it was for:
+ * { who, board }. Display fallback only, for short connection failures.
+ */
 const sharedCache = { current: null };
 
 function clearPirateBoardCache() {
@@ -24,19 +27,29 @@ function cacheBox(opts) {
   return sharedCache;
 }
 
-function withCache(result, allowCache, box) {
+function withCache(result, who, box) {
   if (!box) return result;
   if (result.ok) {
-    box.current = result;
+    box.current = { who, board: result };
     return result;
   }
-  if (!allowCache || !box.current) return result;
+  // Signed out, refused, or somebody else's board: never show it again.
+  if (result.error === "locked" || !box.current || box.current.who !== who) {
+    box.current = null;
+    return result;
+  }
   return {
-    ...box.current,
+    ...box.current.board,
     posted: false,
     stale: true,
     message: `${result.message} Showing the last shop board.`,
   };
+}
+
+/** Who a cached board belongs to. A session without a name counts by its token. */
+function sessionOwner(readSession, token) {
+  const identity = sessionIdentity(readSession);
+  return identity ? identity.person : token;
 }
 
 function sessionIdentity(readSession) {
@@ -108,12 +121,13 @@ async function fetchPirateBoard(opts = {}) {
     if (box) box.current = null;
     return lockedBoard("Sign in on this desk to see the shop board.");
   }
+  const who = sessionOwner(readSession, token);
   const path = `${BOARD_PATH}?revision=${encodeURIComponent(revision)}`;
   try {
     const res = await request("GET", path, { token });
-    return withCache(fromResponse(res, revision, readSession), true, box);
+    return withCache(fromResponse(res, revision, readSession), who, box);
   } catch {
-    return withCache(unavailableBoard("Could not reach the shop board."), true, box);
+    return withCache(unavailableBoard("Could not reach the shop board."), who, box);
   }
 }
 
@@ -134,6 +148,7 @@ async function submitPirateScore(opts = {}) {
       "Sign in on this desk. A score posts only while that person is signed in.",
     );
   }
+  const who = sessionOwner(readSession, token);
   const body = submitBody(opts.run);
   if (body.score <= 0) return fetchPirateBoard(opts);
   try {
@@ -141,7 +156,7 @@ async function submitPirateScore(opts = {}) {
       token,
       body: { score: body.score, wave: body.wave, sunk: body.sunk, revision },
     });
-    const board = withCache(fromResponse(res, revision, readSession), true, box);
+    const board = withCache(fromResponse(res, revision, readSession), who, box);
     if (board.ok && !board.message && board.name) {
       board.message = board.posted
         ? `Posted for ${board.name}.`
@@ -151,7 +166,7 @@ async function submitPirateScore(opts = {}) {
   } catch {
     return withCache(
       unavailableBoard("Could not reach the shop board. This run was not posted."),
-      true,
+      who,
       box,
     );
   }

@@ -6,6 +6,93 @@ set -euo pipefail
 
 DIR="${XDG_DATA_HOME:-$HOME/.local/share}/blackforest-tools"
 FILE="$DIR/widget-session.json"
+# Same file and format as src/lock-latch.js: Tools stays locked until a PIN.
+LATCH="$DIR/lock-latch.json"
+
+write_latch() {
+  local token="" id="" at="" ids=""
+  if [[ -f "$FILE" ]]; then
+    token="$(sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$FILE" | head -n 1)"
+  fi
+  if [[ -n "$token" ]]; then
+    id="$(printf '%s' "$token" | sha256sum | cut -c1-16)"
+  fi
+  if [[ -f "$LATCH" ]]; then
+    at="$(sed -n 's/.*"at"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$LATCH" | head -n 1)"
+    ids="$(grep -oE '"[0-9a-f]{16}"' "$LATCH" | tr -d '"' || true)"
+  fi
+  ids="$(printf '%s\n%s\n' "$ids" "$id" | awk 'NF && !seen[$0]++' | tail -n 8 | sed 's/.*/"&"/' | paste -sd, -)"
+  printf '{"locked":true,"at":%s,"source":"widget-lock","revoked":[%s]}' \
+    "${at:-$(date +%s)000}" "$ids" >"$LATCH.tmp"
+  chmod 600 "$LATCH.tmp"
+  mv -f "$LATCH.tmp" "$LATCH"
+}
+
+# The Plasma widget can start a command but cannot write to its stdin, and every account
+# on this computer can read a command line. So the widget posts the session here: one
+# loopback request, to an address that only the widget gets. Gives up after 15 seconds.
+RECEIVE_JS='
+"use strict";
+const crypto = require("crypto");
+const fs = require("fs");
+const { FILE, LATCH } = process.env;
+const nonce = "/" + crypto.randomBytes(24).toString("hex");
+let used = false;
+
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8")) || {};
+  } catch {
+    return {};
+  }
+}
+
+function save(text) {
+  const { unlock, replaces, session } = JSON.parse(text);
+  if (!session || typeof session.token !== "string" || !session.token) return 400;
+  if (!(Date.parse(session.expiresAt) > Date.now())) return 400;
+  // A renewed session may only take the place of the one it renews: a lock or another
+  // sign-in that came first wins.
+  if (!unlock && (readJson(LATCH).locked || readJson(FILE).token !== replaces)) return 409;
+  const tmp = FILE + "." + process.pid + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(session), { mode: 0o600 });
+  fs.renameSync(tmp, FILE);
+  // Somebody just entered a PIN, which ends an earlier lock.
+  if (unlock) fs.rmSync(LATCH, { force: true });
+  return 200;
+}
+
+const server = require("http").createServer((req, res) => {
+  const reply = (status) => {
+    res.writeHead(status, { "Content-Type": "application/json", Connection: "close" });
+    res.end("{}");
+  };
+  if (used || req.method !== "POST" || req.url !== nonce) {
+    req.resume();
+    reply(404);
+    return;
+  }
+  used = true;
+  let text = "";
+  req.setEncoding("utf8");
+  req.on("data", (part) => {
+    text += part;
+    if (text.length > 32768) req.destroy();
+  });
+  req.on("end", () => {
+    let status = 500;
+    try {
+      status = save(text);
+    } catch {}
+    res.on("close", () => process.exit(0));
+    reply(status);
+  });
+});
+server.listen(0, "127.0.0.1", () => {
+  process.stdout.write("127.0.0.1:" + server.address().port + nonce + "\n");
+});
+setTimeout(() => process.exit(1), 15000);
+'
 
 cmd="${1:-}"
 case "$cmd" in
@@ -27,12 +114,34 @@ case "$cmd" in
     cat >"$FILE.tmp"
     mv "$FILE.tmp" "$FILE"
     chmod 600 "$FILE"
+    # "write unlock": somebody just entered a PIN, which ends an earlier lock.
+    if [[ "${2:-}" == "unlock" ]]; then
+      rm -f "$LATCH"
+    fi
+    ;;
+  receive)
+    mkdir -p "$DIR"
+    chmod 700 "$DIR"
+    node_bin="$(command -v node || bash -lc 'command -v node')"
+    # Prints the address and returns; the listener stays for the one request.
+    exec 3< <(FILE="$FILE" LATCH="$LATCH" exec "$node_bin" -e "$RECEIVE_JS" 2>/dev/null </dev/null)
+    read -r address <&3
+    printf '%s\n' "$address"
     ;;
   clear)
+    # The session ran out. Not a lock.
+    rm -f "$FILE"
+    ;;
+  lock)
+    # Somebody pressed Lock. Leave a note for Tools, which may be closed right now.
+    mkdir -p "$DIR"
+    chmod 700 "$DIR"
+    umask 077
+    write_latch || true
     rm -f "$FILE"
     ;;
   *)
-    echo "usage: blackforest-widget-session path|read|write|clear" >&2
+    echo "usage: blackforest-widget-session path|read|write [unlock]|receive|clear|lock" >&2
     exit 1
     ;;
 esac

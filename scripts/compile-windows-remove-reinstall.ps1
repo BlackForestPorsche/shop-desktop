@@ -44,7 +44,8 @@ internal static class Program {
     try {
       File.WriteAllText(tempPs1, Encoding.UTF8.GetString(Convert.FromBase64String(ScriptB64)), new UTF8Encoding(true));
       var psi = new ProcessStartInfo {
-        FileName = "powershell.exe",
+        // Full path: a powershell.exe next to this program (Downloads) must not run instead.
+        FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
         Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + tempPs1 + "\"",
         UseShellExecute = false,
       };

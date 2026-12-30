@@ -1,4 +1,4 @@
-import { deskExtensionOrigins, isDeskExtensionOrigin as pinnedDeskOrigin } from "./desk-origins.mjs";
+import { isDeskExtensionOrigin } from "./desk-origins.mjs";
 
 /** Production shop origins allowed to call the desk Labels HTTP API from the browser. */
 export const SHOP_ORIGINS = new Set([
@@ -19,9 +19,7 @@ export function shopOrigins(env = process.env) {
 }
 
 /** Desk (Chrome / Firefox) backgrounds send these Origins on Create RO print. */
-export function isDeskExtensionOrigin(origin, deskOrigins = deskExtensionOrigins()) {
-  return pinnedDeskOrigin(origin, deskOrigins);
-}
+export { isDeskExtensionOrigin };
 
 /** Labels editor served by this process on loopback. */
 export function isLoopbackPageOrigin(origin) {
@@ -35,8 +33,18 @@ export function isLoopbackPageOrigin(origin) {
   }
 }
 
+/** A page of another program on this computer: same loopback names, another port. */
+export function isOtherLocalPage(origin, port, env = process.env) {
+  return isLoopbackPageOrigin(origin) && Number(new URL(origin).port || 80) !== Number(port) && !shopOrigins(env).has(origin);
+}
+
 function writePath(pathname) {
-  return pathname === "/api/print" || pathname === "/api/print-ro" || pathname === "/api/labels";
+  return (
+    pathname === "/api/print" ||
+    pathname === "/api/print-ro" ||
+    pathname === "/api/labels" ||
+    pathname === "/api/update-desk-extension"
+  );
 }
 
 /**
@@ -52,21 +60,20 @@ export function corsAllowed(
   pathname,
   query,
   env = process.env,
-  deskOrigins = deskExtensionOrigins(),
+  deskOrigins,
 ) {
   const read = method === "GET" || method === "OPTIONS";
   const write = method === "POST" || method === "PUT" || method === "OPTIONS";
   const value = String(origin || "").trim();
 
-  if (isDeskExtensionOrigin(value, deskOrigins)) {
-    if (pathname === "/api/print-ro") return write;
-    return false;
-  }
+  // Finding the installed Desk reads browser profiles, so rule out the path and method first.
+  const deskPath = pathname === "/api/prove" ? read : pathname === "/api/print-ro" && write;
+  if (deskPath && isDeskExtensionOrigin(value, deskOrigins)) return true;
 
   if (isLoopbackPageOrigin(value)) {
     if (pathname === "/api/printer" || pathname === "/api/qr") return read;
     if (pathname === "/api/labels") return read || method === "PUT" || method === "OPTIONS";
-    if (pathname === "/api/print") return write;
+    if (pathname === "/api/print" || pathname === "/api/update-desk-extension") return write;
     return false;
   }
 
@@ -82,14 +89,14 @@ export function corsAllowed(
   return false;
 }
 
-/** Print and label save refuse a caller that sent no Origin. */
+/** Print, label save and the Desk update refuse a caller that sent no Origin. */
 export function writeOriginAllowed(
   origin,
   method,
   pathname,
   query,
   env = process.env,
-  deskOrigins = deskExtensionOrigins(),
+  deskOrigins,
 ) {
   if (!writePath(pathname)) return true;
   if (method !== "POST" && method !== "PUT") return true;

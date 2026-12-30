@@ -17,6 +17,7 @@ PlasmoidItem {
     Plasmoid.busy: busy
     toolTipMainText: Plasmoid.title
     toolTipSubText: statusLine
+    toolTipTextFormat: Text.PlainText
 
     preferredRepresentation: fullRepresentation
     compactRepresentation: compactRep
@@ -28,7 +29,7 @@ PlasmoidItem {
     property var session: null
     property var viewPayload: null
     property string lastStamp: ""
-    property string pendingSessionOp: ""
+    property int commandCount: 0
     property bool sendingNote: false
     property string noteStatusText: ""
     property int noteClearToken: 0
@@ -54,33 +55,85 @@ PlasmoidItem {
         errorText = text || "";
     }
 
-    function clearSessionLocal() {
+    // op "clear": the session ran out. op "lock": somebody pressed Lock, so Tools
+    // must ask for a PIN at its next start too.
+    function clearSessionLocal(op) {
         session = null;
         viewPayload = null;
         lastStamp = "";
         noteStatusText = "";
-        pendingSessionOp = "clear";
-        executable.exec(sessionHelper() + " clear");
+        runHelper(op === "lock" ? "lock" : "clear", function (code) {
+            if (code !== 0) {
+                // Never log what the helper printed.
+                console.warn("blackforest-widget-session failed (exit " + code + ")");
+            }
+        });
+    }
+
+    // Nothing secret may go into args: every account can read a command line.
+    function runHelper(args, done) {
+        // The number keeps two equal commands apart; the shell ignores it.
+        commandCount += 1;
+        executable.exec(sessionHelper() + " " + args + " # " + commandCount, done);
     }
 
     function loadSessionFromDisk() {
-        pendingSessionOp = "read";
-        executable.exec(sessionHelper() + " read");
+        runHelper("read", function (code, out) {
+            const parsed = SessionStore.parseSessionJson(out);
+            if (code === 0 && parsed && !SessionStore.isExpired(parsed, 0)) {
+                applySession(parsed);
+                return;
+            }
+            session = null;
+            viewPayload = null;
+            statusLine = i18n("Locked");
+        });
     }
 
-    function saveSessionToDisk(next) {
-        // Never log next.token
-        pendingSessionOp = "write";
-        const payload = JSON.stringify({
-            token: next.token,
-            expiresAt: next.expiresAt,
-            person: next.person,
-            role: next.role || "",
-            loginAt: next.loginAt || new Date().toISOString()
+    // The helper prints an address that only this widget knows, and the session goes there.
+    // `replaced` is the token that was renewed; without it, somebody entered a PIN.
+    function saveSessionToDisk(next, replaced) {
+        const payload = {
+            unlock: !replaced,
+            replaces: replaced || "",
+            session: {
+                token: next.token,
+                expiresAt: next.expiresAt,
+                person: next.person,
+                role: next.role || "",
+                loginAt: next.loginAt || new Date().toISOString()
+            }
+        };
+        runHelper("receive", function (code, out) {
+            Api.sendToHelper(out, payload).then(function (res) {
+                if (res.status === 409) {
+                    // Locked, or somebody else signed in, during the renewal.
+                    endToken(next.token);
+                    if (session && session.token === next.token) {
+                        loadSessionFromDisk();
+                    }
+                    return;
+                }
+                if (res.status === 200 && !session) {
+                    // Lock was pressed here while the file was being written.
+                    endToken(next.token);
+                    runHelper("lock");
+                    return;
+                }
+                if (res.status !== 200) {
+                    throw new Error("HTTP " + res.status);
+                }
+            }).catch(function (err) {
+                // Keep the in-memory session for this widget only. Never log the token.
+                console.warn("The shop session could not be saved: " + err.message);
+            });
         });
-        executable.exec("bash -lc " + JSON.stringify(
-            "printf '%s' " + JSON.stringify(payload) + " | " + sessionHelper() + " write"
-        ));
+    }
+
+    function endToken(token) {
+        Api.logout(token).catch(function () {
+            // This computer has dropped it either way.
+        });
     }
 
     function applySession(next) {
@@ -259,28 +312,32 @@ PlasmoidItem {
         });
     }
 
+    // Lock here first; the shop hears about it afterwards.
     function logout() {
-        if (!session || !session.token) {
-            clearSessionLocal();
-            statusLine = i18n("Locked");
-            return;
+        const token = session ? session.token : "";
+        clearSessionLocal("lock");
+        statusLine = i18n("Locked");
+        setError("");
+        if (token) {
+            endToken(token);
         }
-        const token = session.token;
-        busy = true;
-        Api.logout(token).finally(function () {
-            busy = false;
-            clearSessionLocal();
-            statusLine = i18n("Locked");
-            setError("");
-        });
     }
 
     function maybeRefreshToken() {
         if (!SessionStore.shouldRefresh(session)) {
             return Promise.resolve(false);
         }
-        return Api.refresh(session.token).then(function (res) {
-            if (res.status !== 200 || !res.body || !res.body.token) {
+        const sent = session;
+        return Api.refresh(sent.token).then(function (res) {
+            const renewed = res.status === 200 && res.body && res.body.token;
+            if (!session || session.token !== sent.token) {
+                // Locked, or somebody else signed in, while the shop answered.
+                if (renewed) {
+                    endToken(res.body.token);
+                }
+                return false;
+            }
+            if (!renewed) {
                 if (res.status === 401) {
                     clearSessionLocal();
                 }
@@ -289,12 +346,12 @@ PlasmoidItem {
             const next = {
                 token: res.body.token,
                 expiresAt: res.body.expiresAt,
-                person: res.body.person || session.person,
-                role: res.body.role || session.role,
-                loginAt: session.loginAt || new Date().toISOString()
+                person: res.body.person || sent.person,
+                role: res.body.role || sent.role,
+                loginAt: sent.loginAt || new Date().toISOString()
             };
             session = next;
-            saveSessionToDisk(next);
+            saveSessionToDisk(next, sent.token);
             return true;
         }).catch(function () {
             return false;
@@ -312,8 +369,13 @@ PlasmoidItem {
                 busy = false;
                 return;
             }
-            return Api.fetchView(session.token, viewId).then(function (res) {
+            const token = session.token;
+            return Api.fetchView(token, viewId).then(function (res) {
                 busy = false;
+                if (!session || session.token !== token) {
+                    // Locked meanwhile: do not bring the view back.
+                    return;
+                }
                 if (res.status !== 200 || !res.body) {
                     handleAuthFailure(res);
                     return;
@@ -337,34 +399,20 @@ PlasmoidItem {
         id: executable
         engine: "executable"
         connectedSources: []
+        property var callbacks: ({})
         onNewData: function (source, data) {
-            const out = data["stdout"] || "";
-            const err = data["stderr"] || "";
-            const code = data["exit code"];
             disconnectSource(source);
-
-            if (pendingSessionOp === "read") {
-                pendingSessionOp = "";
-                const parsed = SessionStore.parseSessionJson(out);
-                if (code === 0 && parsed && !SessionStore.isExpired(parsed, 0)) {
-                    applySession(parsed);
-                    return;
-                }
-                session = null;
-                return;
-            }
-
-            if (pendingSessionOp === "write" || pendingSessionOp === "clear") {
-                pendingSessionOp = "";
-                if (code !== 0 && err) {
-                    // Helper missing — keep in-memory session for this process only.
-                    // Do not echo stderr if it could contain path noise; never log tokens.
-                    console.warn("blackforest-widget-session failed (exit " + code + ")");
-                }
+            const done = callbacks[source];
+            delete callbacks[source];
+            if (done) {
+                done(data["exit code"], data["stdout"] || "");
             }
         }
 
-        function exec(cmd) {
+        function exec(cmd, done) {
+            if (done) {
+                callbacks[cmd] = done;
+            }
             connectSource(cmd);
         }
     }
@@ -394,7 +442,8 @@ PlasmoidItem {
         PlasmaComponents.ToolButton {
             icon.name: "view-calendar-agenda"
             text: root.viewPayload && root.viewPayload.summary
-                ? root.viewPayload.summary
+                // A button has no textFormat, so take away what makes a text a formatted one.
+                ? String(root.viewPayload.summary).replace(/[<>]/g, "")
                 : (root.session ? root.viewId : i18n("Unlock"))
             onClicked: root.expanded = !root.expanded
         }
@@ -413,6 +462,7 @@ PlasmoidItem {
             RowLayout {
                 Layout.fillWidth: true
                 Kirigami.Heading {
+                    textFormat: Text.PlainText
                     level: 3
                     text: root.viewPayload && root.viewPayload.title
                         ? root.viewPayload.title
@@ -446,6 +496,7 @@ PlasmoidItem {
             }
 
             PlasmaComponents.Label {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 text: root.statusLine
                 opacity: 0.8
@@ -453,6 +504,7 @@ PlasmoidItem {
             }
 
             PlasmaComponents.Label {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 visible: root.errorText.length > 0
                 text: root.errorText
@@ -466,6 +518,7 @@ PlasmoidItem {
                 spacing: Kirigami.Units.smallSpacing
 
                 PlasmaComponents.Label {
+                    textFormat: Text.PlainText
                     Layout.fillWidth: true
                     wrapMode: Text.WordWrap
                     text: i18n("Unlock with your shop person and PIN. This session is shared by every Black Forest Shop widget on this computer.")
@@ -501,6 +554,7 @@ PlasmoidItem {
             }
 
             PlasmaComponents.Label {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 visible: !!root.session && !!root.viewPayload && !!root.viewPayload.summary
                 text: root.viewPayload ? (root.viewPayload.summary || "") : ""
@@ -514,6 +568,7 @@ PlasmoidItem {
                 spacing: Kirigami.Units.smallSpacing
 
                 PlasmaComponents.Label {
+                    textFormat: Text.PlainText
                     Layout.fillWidth: true
                     visible: !root.canCreateNotes
                     wrapMode: Text.WordWrap
@@ -522,6 +577,7 @@ PlasmoidItem {
                 }
 
                 PlasmaComponents.Label {
+                    textFormat: Text.PlainText
                     Layout.fillWidth: true
                     visible: root.canCreateNotes
                     text: i18n("Leave a note for")
@@ -569,6 +625,7 @@ PlasmoidItem {
                 }
 
                 PlasmaComponents.Label {
+                    textFormat: Text.PlainText
                     Layout.fillWidth: true
                     visible: root.noteStatusText.length > 0
                     text: root.noteStatusText
@@ -592,18 +649,21 @@ PlasmoidItem {
                     spacing: 0
 
                     PlasmaComponents.Label {
+                        textFormat: Text.PlainText
                         Layout.fillWidth: true
                         text: modelData.label || ""
                         font.bold: true
                         elide: Text.ElideRight
                     }
                     PlasmaComponents.Label {
+                        textFormat: Text.PlainText
                         Layout.fillWidth: true
                         text: modelData.detail || ""
                         opacity: 0.9
                         wrapMode: Text.WordWrap
                     }
                     PlasmaComponents.Label {
+                        textFormat: Text.PlainText
                         Layout.fillWidth: true
                         text: modelData.meta || ""
                         opacity: 0.7
@@ -620,6 +680,7 @@ PlasmoidItem {
                 }
 
                 PlasmaComponents.Label {
+                    textFormat: Text.PlainText
                     anchors.centerIn: parent
                     visible: list.count === 0 && !!root.session && !root.busy && !root.errorText
                     text: i18n("Nothing to show.")
@@ -628,6 +689,7 @@ PlasmoidItem {
             }
 
             PlasmaComponents.Label {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 visible: !!root.session
                 text: i18n("View: %1 · Configure widget to change", root.viewId)

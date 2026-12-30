@@ -12,6 +12,8 @@ const {
   sessionId,
   acceptsPublish,
   latchPath,
+  readUnlockedAt,
+  noteUnlock,
 } = require("../src/lock-latch");
 
 function tmpEnv() {
@@ -61,4 +63,14 @@ test("clearLatch is the only way back to unlocked", () => {
   assert.equal(clearLatch(env), true);
   assert.equal(readLatch(env), null);
   assert.equal(clearLatch(env), true);
+});
+
+test("the last unlock survives a restart and a lock", () => {
+  const env = process.platform === "win32" ? { LOCALAPPDATA: tmpEnv().XDG_DATA_HOME } : tmpEnv();
+  assert.equal(readUnlockedAt(env), 0);
+  noteUnlock(5, env);
+  noteUnlock(NaN, env);
+  noteUnlock(0, env);
+  setLatch({ source: "lock" }, env);
+  assert.equal(readUnlockedAt(env), 5);
 });

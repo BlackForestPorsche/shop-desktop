@@ -87,9 +87,47 @@ test("print and label save refuse a missing Origin", async () => {
   assert.equal(writeOriginAllowed("http://127.0.0.1:8080", "PUT", "/api/labels", live), true);
 });
 
-test("Labels binds loopback unless LABELS_HOST is set", async () => {
+test("Labels only listens on this computer, whatever LABELS_HOST says", async () => {
   const { labelsHost } = await loadBind();
   assert.equal(labelsHost({}), "127.0.0.1");
-  assert.equal(labelsHost({ LABELS_HOST: "" }), "127.0.0.1");
-  assert.equal(labelsHost({ LABELS_HOST: "0.0.0.0" }), "0.0.0.0");
+  assert.equal(labelsHost({ LABELS_HOST: "localhost" }), "127.0.0.1");
+  assert.equal(labelsHost({ LABELS_HOST: "::1" }), "::1");
+  for (const network of ["0.0.0.0", "::", "192.168.1.5", "shop-pc"]) {
+    assert.equal(labelsHost({ LABELS_HOST: network }), "127.0.0.1", network);
+  }
+});
+
+test("isLocalClient needs a loopback Host as well as a loopback client", async () => {
+  const file = path.join(__dirname, "..", "labels", "shared", "desk-update.mjs");
+  const { isLocalClient } = await import(pathToFileURL(file).href);
+  const req = (remoteAddress, host) => ({ socket: { remoteAddress }, headers: { host } });
+  assert.equal(isLocalClient(req("::ffff:127.0.0.1", "localhost:8080")), true);
+  assert.equal(isLocalClient(req("::1", "[::1]:8080")), true);
+  assert.equal(isLocalClient(req("127.0.0.1", "evil.example:8080")), false);
+  assert.equal(isLocalClient(req("192.168.1.9", "127.0.0.1:8080")), false);
+});
+
+test("the installed Desk list is cached, with one early re-read per second for an unknown extension", async () => {
+  const file = path.join(__dirname, "..", "labels", "shared", "desk-origins.mjs");
+  const { cachedDeskOriginCheck } = await import(pathToFileURL(file).href);
+  let reads = 0;
+  let clock = 0;
+  let installed = new Set([DESK]);
+  const check = cachedDeskOriginCheck({
+    read: () => {
+      reads += 1;
+      return installed;
+    },
+    now: () => clock,
+  });
+  for (const origin of ["", "https://evil.example", "http://127.0.0.1:8080"]) assert.equal(check(origin), false);
+  assert.equal(reads, 0, "only extension origins read the profiles");
+  for (let i = 0; i < 50; i += 1) assert.equal(check(DESK), true);
+  for (let i = 0; i < 50; i += 1) assert.equal(check(OTHER_CHROME), false);
+  assert.equal(reads, 1);
+  installed = new Set([OTHER_FIREFOX]);
+  clock = 1_000;
+  assert.equal(check(OTHER_FIREFOX), true, "a Desk installed a moment ago works");
+  assert.equal(reads, 2);
+  assert.equal(check(DESK), false);
 });

@@ -21,7 +21,8 @@ function findWindowsFirefox(env = process.env, exists = fs.existsSync) {
 
 /**
  * How to open `url` in Firefox without creating a profile.
- * Linux: firefox on PATH, then xdg-open. Windows: firefox.exe by path, else the
+ * Linux: firefox on PATH, then xdg-open. The caller passes the path of a sign-in page
+ * (sign-in-page.js) there, because every account can read a command line. Windows: firefox.exe by path, else the
  * system default browser.
  */
 function firefoxLaunchPlan(url, { platform = process.platform, env = process.env, exists = fs.existsSync } = {}) {

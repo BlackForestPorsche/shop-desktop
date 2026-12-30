@@ -195,3 +195,36 @@ test("Settings shows this computer's scores while the shop has no shared board",
   assert.match(text, /2\. Steve — 900/);
   assert.match(text, /This revision \(1\.5\.35\)/);
 });
+
+test("the cached board is for short failures of the same person only", async () => {
+  const cache = { current: null };
+  let person = "logan";
+  let answer = { status: 200, body: sampleBody() };
+  const board = () =>
+    fetchPirateBoard({
+      revision: "1.5.28",
+      cache,
+      readSession: () => ({ token: `tok-${person}`, person }),
+      request: async () => {
+        if (!answer) throw new Error("offline");
+        return answer;
+      },
+    });
+  assert.equal((await board()).ok, true);
+  answer = null;
+  assert.equal((await board()).stale, true);
+
+  person = "stephen";
+  const other = await board();
+  assert.equal(other.stale, false);
+  assert.equal(JSON.stringify(other).includes("Logan"), false);
+
+  person = "logan";
+  answer = { status: 200, body: sampleBody() };
+  await board();
+  answer = { status: 401, body: null };
+  assert.equal((await board()).ok, false);
+  assert.equal(cache.current, null);
+  answer = null;
+  assert.equal((await board()).stale, false);
+});

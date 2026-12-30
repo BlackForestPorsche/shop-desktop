@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const {
   SESSION_VANISH_SETTLE_MS,
   classifySessionVanish,
+  lockMayBePending,
   classifyGateRemoval,
   isLockHourExpiry,
   sessionTimerAction,
@@ -77,4 +78,15 @@ test("refreshWidgetSession maps rejections to stable codes", async () => {
     { code: "network" },
   );
   await assert.rejects(refreshWidgetSession(null), { code: "no_token" });
+});
+
+test("a good session that is gone from disk blocks a new one until the lock is settled", () => {
+  const nowMs = Date.parse("2030-01-01T12:00:00.000Z");
+  const good = { token: "t", expiresAt: "2030-01-01T13:00:00.000Z" };
+  const old = { token: "t", expiresAt: "2030-01-01T11:00:00.000Z" };
+  assert.equal(lockMayBePending({ last: good, live: null, nowMs }), true);
+  assert.equal(lockMayBePending({ settling: true, last: null, live: null, nowMs }), true);
+  assert.equal(lockMayBePending({ last: good, live: good, nowMs }), false);
+  assert.equal(lockMayBePending({ last: old, live: null, nowMs }), false, "an expired session is renewed");
+  assert.equal(lockMayBePending({ last: null, live: null, nowMs }), false);
 });

@@ -434,3 +434,67 @@ test("DELETE without onLock still clears shared file", async () => {
     await bridge.close();
   }
 });
+
+test("a locked bridge gives out no session, except a newer unlock", async () => {
+  const revoked = { token: "old", expiresAt: "2099-01-01T00:00:00.000Z", person: "logan" };
+  let current = revoked;
+  let misses = 0;
+  const bridge = startBridge({
+    port: 0,
+    readSession: () => current,
+    peekSession: () => current,
+    lockInfo: () => ({ locked: true, lockedAt: 1 }),
+    acceptPublish: (session) => session.token !== "old",
+    onSessionMiss: () => {
+      misses += 1;
+    },
+  });
+  await new Promise((resolve, reject) => {
+    bridge.server.once("listening", resolve);
+    bridge.server.once("error", reject);
+  });
+  const base = `http://127.0.0.1:${bridge.server.address().port}`;
+  try {
+    const locked = await fetch(`${base}${PATH_SESSION}`, { headers: SESSION_AUTH });
+    assert.equal(locked.status, 404);
+    const body = await locked.json();
+    assert.equal(body.locked, true);
+    assert.equal(body.token, undefined);
+    assert.equal((await (await fetch(`${base}/health`)).json()).hasSession, false);
+    assert.equal(misses, 0, "a locked desk is not asked for a new session");
+
+    current = { ...revoked, token: "new" };
+    assert.equal((await fetch(`${base}${PATH_SESSION}`, { headers: SESSION_AUTH })).status, 200);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("a lock that fails is reported to Desk, and the shared file is still dropped", async () => {
+  let cleared = 0;
+  const bridge = startBridge({
+    port: 0,
+    readSession: () => ({ token: "live", expiresAt: "2099-01-01T00:00:00.000Z" }),
+    clearSession: () => {
+      cleared += 1;
+    },
+    onLock: async () => {
+      throw new Error("file is open");
+    },
+  });
+  await new Promise((resolve, reject) => {
+    bridge.server.once("listening", resolve);
+    bridge.server.once("error", reject);
+  });
+  try {
+    const res = await fetch(`http://127.0.0.1:${bridge.server.address().port}${PATH_LOCK}`, {
+      method: "POST",
+      headers: SESSION_AUTH,
+    });
+    assert.equal(res.status, 500);
+    assert.equal((await res.json()).error, "lock_failed");
+    assert.equal(cleared, 1);
+  } finally {
+    await bridge.close();
+  }
+});

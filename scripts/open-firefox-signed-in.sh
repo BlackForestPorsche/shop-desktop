@@ -39,10 +39,11 @@ tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 
 code="$(
-  curl -sS -o "$tmp" -w '%{http_code}' \
+  # The session goes in on stdin: other accounts can read a command line.
+  printf 'Authorization: Bearer %s\n' "$token" | curl -sS -o "$tmp" -w '%{http_code}' \
     -X POST "$SHOP_BASE/api/widget/session/handoff" \
     -H "Accept: application/json" \
-    -H "Authorization: Bearer ${token}" \
+    -H @- \
     -H "Content-Type: application/json" \
     -d '{}'
 )" || {
@@ -78,7 +79,18 @@ url="$(
   exit 7
 }
 
+# The link signs in whoever opens it first, so it goes to the browser in a file that
+# only this user can read.
+downloads="$(xdg-user-dir DOWNLOAD 2>/dev/null || true)"
+page="$(printf '%s' "$url" | node "$ROOT/src/sign-in-page.js" "${downloads:-$HOME/Downloads}")" || {
+  echo "Could not write the sign-in page." >&2
+  exit 8
+}
+(sleep 60; rm -f -- "$page") >/dev/null 2>&1 &
+# exec skips the EXIT trap, and this file holds the link too.
+rm -f "$tmp"
+
 if command -v firefox >/dev/null 2>&1; then
-  exec firefox "$url"
+  exec firefox "$page"
 fi
-exec xdg-open "$url"
+exec xdg-open "$page"

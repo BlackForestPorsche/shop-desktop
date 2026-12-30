@@ -6,6 +6,7 @@ const https = require("node:https");
 const os = require("node:os");
 const path = require("node:path");
 const { readGitTip } = require("./revision");
+const { downloadSigned, removeDownload } = require("./release-signature");
 const {
   ensureElectronBinary,
   ensureLauncherScriptsExecutable,
@@ -425,6 +426,9 @@ async function downloadAndRunSetup(
   downloadUrl,
   {
     tmpDir = os.tmpdir(),
+    download = downloadToFile,
+    publicKey,
+    isValid,
     spawnDetached = (execPath, args, opts) => {
       const child = spawn(execPath, args, { ...opts, detached: true, stdio: "ignore" });
       child.unref();
@@ -439,14 +443,10 @@ async function downloadAndRunSetup(
     tmpDir,
     `Black.Forest.Tools-Setup-${Date.now()}-${Math.random().toString(16).slice(2)}.exe`,
   );
-  await downloadToFile(downloadUrl, dest);
+  await downloadSigned(downloadUrl, dest, { download, publicKey, isValid });
   const stat = fs.statSync(dest);
   if (!stat.size || stat.size < 1000) {
-    try {
-      fs.unlinkSync(dest);
-    } catch {
-      // ignore
-    }
+    removeDownload(dest);
     throw new Error("Setup download looks empty");
   }
   spawnDetached(dest, [], { windowsHide: false });

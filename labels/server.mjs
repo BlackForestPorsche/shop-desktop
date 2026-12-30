@@ -4,10 +4,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import QRCode from "qrcode";
 import { describePrinter } from "./shared/detect.mjs";
+import { sharedProbe } from "./shared/probe.mjs";
 import { sendPdfToQueue, sendToQueue } from "./shared/print.mjs";
 import { safePageKey } from "./shared/media.mjs";
-import { corsAllowed, shopPrintCorsEnabled, writeOriginAllowed } from "./shared/cors.mjs";
-import { labelsHost } from "./shared/bind.mjs";
+import { corsAllowed, isOtherLocalPage, shopPrintCorsEnabled, writeOriginAllowed } from "./shared/cors.mjs";
+import { isLoopbackHostHeader, labelsHost } from "./shared/bind.mjs";
+import { labelsProof } from "./shared/bridge-secret.mjs";
 import { createRoPrintStore } from "./shared/ro-idempotency.mjs";
 import { normalizeRoPayload, planRoPrint, renderRoLabelPdf, roLabelLines } from "./shared/ro-label.mjs";
 import {
@@ -24,7 +26,7 @@ const labelsFile = path.join(dataDir, "labels.json");
 const roPrintsFile = path.join(dataDir, "ro-prints.json");
 const roPrintStore = createRoPrintStore(roPrintsFile);
 const port = Number(process.env.PORT || 8080);
-// Loopback on every platform. Override with LABELS_HOST only when a desk asks for it.
+// Loopback on every platform. A non-loopback LABELS_HOST is ignored.
 const host = labelsHost();
 
 const types = {
@@ -47,6 +49,16 @@ function exclusive(fn) {
   return run;
 }
 
+/** One printer check at a time, shared by every caller and kept out of the print queue. */
+const probePrinter = sharedProbe(() => describePrinter());
+
+/** Another website's page. Labels' own page and local programs send neither header. */
+function fromForeignPage(req, url) {
+  const origin = String(req.headers.origin || "");
+  if (origin) return !corsAllowed(origin, req.method, url.pathname, url.searchParams);
+  return String(req.headers["sec-fetch-site"] || "").toLowerCase() === "cross-site";
+}
+
 async function readLabels() {
   try {
     const text = await readFile(labelsFile, "utf8");
@@ -63,6 +75,9 @@ function send(res, status, body, type = "application/json; charset=utf-8") {
     "content-type": type,
     "content-length": payload.length,
     "cache-control": "no-store",
+    // No other site may put the label editor in a frame.
+    "x-frame-options": "DENY",
+    "content-security-policy": "frame-ancestors 'none'",
   });
   res.end(payload);
 }
@@ -136,7 +151,23 @@ async function serveStatic(res, urlPath) {
 }
 
 const server = createServer(async (req, res) => {
-  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+  // A website can point its own name at 127.0.0.1; only answer for loopback names.
+  if (!isLoopbackHostHeader(req.headers.host, req.socket.localPort)) {
+    send(res, 403, { error: "host_not_allowed", message: "Labels only answers on 127.0.0.1 or localhost." });
+    return;
+  }
+  let url;
+  try {
+    // Fixed base: the Host header is caller input and must not steer the parser.
+    url = new URL(req.url || "/", "http://127.0.0.1");
+  } catch {
+    send(res, 400, { error: "Bad request address." });
+    return;
+  }
+  if (isOtherLocalPage(req.headers.origin, req.socket.localPort)) {
+    send(res, 403, { error: "origin_not_allowed", message: "This Labels service does not allow that web origin." });
+    return;
+  }
   try {
     if (applyCors(req, res, url)) return;
     if (!writeOriginAllowed(req.headers.origin, req.method, url.pathname, url.searchParams)) {
@@ -157,8 +188,21 @@ const server = createServer(async (req, res) => {
       send(res, 200, { size, cells });
       return;
     }
+    if (req.method === "GET" && url.pathname === "/api/prove") {
+      // A page of another site gets no Access-Control headers and cannot read the answer.
+      const answer = labelsProof(url.searchParams.get("nonce"), req.socket);
+      send(res, answer ? 200 : 503, answer || { error: "no_proof" });
+      return;
+    }
     if (req.method === "GET" && url.pathname === "/api/printer") {
-      const info = await exclusive(() => describePrinter());
+      if (fromForeignPage(req, url)) {
+        send(res, 403, {
+          error: "origin_not_allowed",
+          message: "This Labels service does not allow that web origin.",
+        });
+        return;
+      }
+      const info = await probePrinter();
       send(res, 200, {
         ...info,
         capabilities: { shopPrintCors: shopPrintCorsEnabled() },

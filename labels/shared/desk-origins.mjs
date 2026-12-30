@@ -8,6 +8,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { toolsDataDir } from "./bridge-secret.mjs";
 
 export const DESK_GECKO_ID = "black-forest-desk@blackforestautomotive.com";
 export const DESK_CHROME_WEBSTORE_ID = "dghgdpkokecjeffbkghjahhhipdhlnkk";
@@ -139,7 +140,8 @@ function chromiumProfileDirs(userDataDir) {
 
 function chromiumDeskIdsFromProfile(profileDir, knownDirs) {
   const ids = [];
-  const known = new Set(knownDirs.map((dir) => path.resolve(dir)));
+  const sameCase = (dir) => (process.platform === "win32" ? path.resolve(dir).toLowerCase() : path.resolve(dir));
+  const known = new Set(knownDirs.map(sameCase));
   for (const file of ["Preferences", "Secure Preferences"]) {
     const prefs = readJsonFile(path.join(profileDir, file));
     const settings = prefs && prefs.extensions && prefs.extensions.settings;
@@ -154,7 +156,7 @@ function chromiumDeskIdsFromProfile(profileDir, knownDirs) {
         continue;
       }
       const manifestName = info.manifest && info.manifest.name;
-      const extensionPath = info.path ? path.resolve(String(info.path)) : "";
+      const extensionPath = info.path ? sameCase(String(info.path)) : "";
       if (
         id === DESK_CHROME_WEBSTORE_ID ||
         manifestName === DESK_EXTENSION_NAME ||
@@ -165,6 +167,21 @@ function chromiumDeskIdsFromProfile(profileDir, knownDirs) {
     }
   }
   return ids;
+}
+
+/**
+ * Desks loaded from another folder: a person lists their ids (chrome://extensions shows
+ * them), one per line, in this file next to the Tools session file.
+ */
+const EXTRA_DESK_IDS_FILE = "desk-extension-ids.txt";
+
+function extraDeskExtensionIds(dir) {
+  try {
+    const lines = fs.readFileSync(path.join(dir, EXTRA_DESK_IDS_FILE), "utf8").split(/\r?\n/);
+    return lines.map((line) => line.trim()).filter((line) => /^[a-p]{32}$/.test(line));
+  } catch {
+    return [];
+  }
 }
 
 export function deskExtensionOrigins(
@@ -178,6 +195,9 @@ export function deskExtensionOrigins(
     if (uuid) {
       origins.add(`moz-extension://${uuid}`);
     }
+  }
+  for (const id of extraDeskExtensionIds(toolsDataDir(env, platform, homedir))) {
+    origins.add(`chrome-extension://${id}`);
   }
   const knownDirs = knownDeskExtensionDirs(env, platform, homedir);
   for (const dir of knownDirs) {
@@ -196,7 +216,33 @@ export function deskExtensionOrigins(
   return origins;
 }
 
-export function isDeskExtensionOrigin(origin, deskOrigins = deskExtensionOrigins()) {
+/**
+ * Membership check that re-reads the browser profiles at most every `keepMs`. An extension
+ * that is not in the list triggers an early re-read, at most once per `missMs`, so a Desk
+ * installed a moment ago works at once. Any other origin never touches the disk.
+ */
+export function cachedDeskOriginCheck({
+  read = deskExtensionOrigins,
+  now = () => performance.now(),
+  keepMs = 10_000,
+  missMs = 1_000,
+} = {}) {
+  let origins = null;
+  let readAt = 0;
+  return (value) => {
+    if (!/^(?:chrome|moz)-extension:\/\//.test(value)) return false;
+    const age = now() - readAt;
+    if (!origins || age >= keepMs || (age >= missMs && !origins.has(value))) {
+      origins = read();
+      readAt = now();
+    }
+    return origins.has(value);
+  };
+}
+
+const installedDesk = cachedDeskOriginCheck();
+
+export function isDeskExtensionOrigin(origin, deskOrigins) {
   const value = String(origin || "").trim();
-  return Boolean(value) && deskOrigins.has(value);
+  return deskOrigins ? deskOrigins.has(value) : installedDesk(value);
 }
