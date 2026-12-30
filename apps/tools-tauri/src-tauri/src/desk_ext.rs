@@ -10,11 +10,6 @@ use std::time::Duration;
 const UPDATE_SCRIPT: &str = "scripts/update-desk-extension.sh";
 const APPLY_SCRIPT: &str = "scripts/apply-desk-extension-update.sh";
 
-pub fn is_loopback_host_header(host: &str) -> bool {
-    let h = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
-    h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
-}
-
 pub fn resolve_label_connect_root(server_root: Option<&Path>) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(env_root) = std::env::var("LABEL_CONNECT_ROOT") {
@@ -123,13 +118,6 @@ pub fn apply_desk_extension_update(app_root: &Path) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn loopback_hosts() {
-        assert!(is_loopback_host_header("127.0.0.1:8080"));
-        assert!(is_loopback_host_header("localhost"));
-        assert!(!is_loopback_host_header("evil.example"));
-    }
 
     #[test]
     fn missing_connect_is_soft_fail() {

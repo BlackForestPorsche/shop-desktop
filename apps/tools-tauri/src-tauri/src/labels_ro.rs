@@ -31,44 +31,93 @@ struct Rect {
     h: f64,
 }
 
+// The checks below are the ones in labels/shared/ro-label.mjs, regular expressions too.
+// Desk already filters what it reads; this is the second look before paper.
+
+const PORSCHE_MODELS: [&str; 14] = [
+    "911", "718", "Boxster", "Cayman", "Cayenne", "Macan", "Panamera", "Taycan", "Carrera",
+    "Targa", "Turbo", "GT3", "GT4", "GTS",
+];
+
+macro_rules! regex {
+    ($pattern:expr) => {{
+        static RE: once_cell::sync::Lazy<regex::Regex> =
+            once_cell::sync::Lazy::new(|| regex::Regex::new($pattern).expect("label pattern"));
+        &*RE
+    }};
+}
+
 fn clean(raw: &str, max: usize) -> String {
-    let t = raw.trim();
-    if t.is_empty() {
-        return String::new();
-    }
-    t.chars().take(max).collect::<String>().trim().to_string()
+    let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    text.chars().take(max).collect()
 }
 
+fn compact(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace() && *c != '-').collect()
+}
+
+/// VIN labels and numbers (17 characters, no I, O or Q) are never a name or a model.
+fn is_vin_noise(text: &str) -> bool {
+    let text = text.trim();
+    regex!(r"(?i)^vin(:?$|\s*:)").is_match(text)
+        || regex!(r"(?i)^[A-HJ-NPR-Z0-9]{17}$").is_match(&compact(text))
+}
+
+/// License plates and account numbers.
+fn is_plate_or_account_noise(text: &str) -> bool {
+    let text = text.trim();
+    if regex!(r"(?i)^(license\s*plate|account\s*#?|acct\.?\s*#?)(\b|\s*:?\s*$)").is_match(text) {
+        return true;
+    }
+    if PORSCHE_MODELS.iter().any(|model| model.eq_ignore_ascii_case(text)) {
+        return false;
+    }
+    let compact = compact(text);
+    regex!(r"(?i)^[A-Z]?\d{4,}$").is_match(&compact)
+        || (regex!(r"(?i)^[A-Z0-9]{5,8}$").is_match(&compact)
+            && compact.contains(|c: char| c.is_ascii_digit()))
+}
+
+/// The last name only, never a first name or initial: "LAST, FIRST", "J. LAST",
+/// "FIRST LAST", "LAST J" and glued codes such as "LWhatcott".
 fn extract_last_name(raw: &str) -> String {
-    let s = raw.trim();
-    if s.is_empty() {
+    let full = clean(raw, 48);
+    if is_vin_noise(&full) || is_plate_or_account_noise(&full) {
         return String::new();
     }
-    let token = s
-        .split_whitespace()
-        .last()
-        .unwrap_or(s)
-        .trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'');
-    if token.chars().filter(|c| c.is_alphabetic()).count() <= 1 {
+    let name = full.split(',').next().unwrap_or("").trim();
+    let name = regex!(r"^[A-Za-z]\.?\s+").replace(name, "");
+    let name = regex!(r"^[A-Za-z]\.([A-Za-z])").replace(&name, "$1");
+    let glued = regex!(r"^[A-Z][A-Z][a-z]").is_match(&name) && !name.contains(' ');
+    let name = if glued { &name[1..] } else { &name[..] };
+    let mut parts: Vec<&str> = name.split(' ').filter(|part| !part.is_empty()).collect();
+    if parts.len() > 1 && regex!(r"^[A-Za-z]\.?$").is_match(parts[parts.len() - 1]) {
+        parts.pop();
+    }
+    let last = parts.last().copied().unwrap_or("");
+    if last.contains(|c: char| c.is_ascii_digit()) || is_vin_noise(last) {
         return String::new();
     }
-    clean(token, 40)
+    clean(last, 40)
 }
 
+/// A known Porsche model if there is one in the text, else the text without numbers in it.
 fn clean_model(raw: &str) -> String {
-    let mut m = clean(raw, 48);
-    if m.len() >= 5 {
-        let bytes = m.as_bytes();
-        if bytes[0].is_ascii_digit()
-            && bytes[1].is_ascii_digit()
-            && bytes[2].is_ascii_digit()
-            && bytes[3].is_ascii_digit()
-            && bytes[4] == b' '
-        {
-            m = m[5..].trim().to_string();
+    let model = clean(raw, 32);
+    let model = regex!(r"(?i)^vin\s*:\s*").replace(&model, "").trim().to_string();
+    if is_vin_noise(raw) || is_vin_noise(&model) || is_plate_or_account_noise(&model) {
+        return String::new();
+    }
+    let words = regex!(r"\w+");
+    for known in PORSCHE_MODELS {
+        if words.find_iter(&model).any(|word| word.as_str().eq_ignore_ascii_case(known)) {
+            return known.to_string();
         }
     }
-    m
+    if model.contains(|c: char| c.is_ascii_digit()) {
+        return String::new();
+    }
+    model
 }
 
 pub fn normalize_ro_payload(raw: &Value) -> Result<RoFields, String> {
@@ -79,26 +128,13 @@ pub fn normalize_ro_payload(raw: &Value) -> Result<RoFields, String> {
         .get("event")
         .and_then(|v| v.as_str())
         .unwrap_or("create-ro");
-    let event_l = event.to_ascii_lowercase();
-    if event_l.contains("update")
-        || event_l.contains("schedule")
-        || event_l.contains("assign")
-        || event_l.contains("new")
-    {
-        if !event_l.contains("create") {
-            return Err(
-                "Only Create R/O may auto-print. Update, Schedule, Assign, and New R/O are blocked."
-                    .into(),
-            );
-        }
+    if regex!(r"(?i)update|schedule|assign|new[\s_-]*r/?o").is_match(event) {
+        return Err(
+            "Only Create R/O may auto-print. Update, Schedule, Assign, and New R/O are blocked."
+                .into(),
+        );
     }
-    if !event_l.is_empty()
-        && !(event_l == "create"
-            || event_l == "create-ro"
-            || event_l == "create_ro"
-            || event_l.starts_with("create"))
-        && !event_l.contains("create")
-    {
+    if !regex!(r"(?i)^(create(-?r/?o)?)?$").is_match(event.trim()) {
         return Err("Only Create R/O may auto-print. Unknown event was rejected.".into());
     }
 
@@ -466,7 +502,55 @@ mod tests {
     }
 
     #[test]
+    fn only_the_last_name_reaches_the_label() {
+        for (read, printed) in [
+            ("Whatcott", "Whatcott"),
+            ("WHATCOTT, LOGAN", "WHATCOTT"),
+            ("J. Owner", "Owner"),
+            ("J.Owner", "Owner"),
+            ("Logan Whatcott", "Whatcott"),
+            ("Smith J", "Smith"),
+            ("LWhatcott", "Whatcott"),
+            ("McDonald", "McDonald"),
+            ("O'Brien", "O'Brien"),
+            ("VIN:", ""),
+            ("WP0AA2A99CS123456", ""),
+            ("License Plate", ""),
+            ("Account # 1234", ""),
+            ("ABC1234", ""),
+            ("41234", ""),
+            ("", ""),
+        ] {
+            assert_eq!(extract_last_name(read), printed, "{read}");
+        }
+    }
+
+    #[test]
+    fn only_a_model_reaches_the_label() {
+        for (read, printed) in [
+            ("911", "911"),
+            ("2012 Porsche Boxster S", "Boxster"),
+            ("cayenne", "Cayenne"),
+            ("Golf", "Golf"),
+            ("VIN: WP0AA2A99CS123456", ""),
+            ("WP0AA2A99CS123456", ""),
+            ("ABC1234", ""),
+            ("2012 Golf", ""),
+        ] {
+            assert_eq!(clean_model(read), printed, "{read}");
+        }
+    }
+
+    #[test]
     fn rejects_non_create_events() {
+        for event in ["create-update", "New R/O", "created", "print"] {
+            let payload = json!({"event": event, "lastName": "Whatcott", "model": "911"});
+            assert!(normalize_ro_payload(&payload).is_err(), "{event}");
+        }
+        for event in ["create", "Create-RO", "createro", ""] {
+            let payload = json!({"event": event, "lastName": "Whatcott", "model": "911"});
+            assert!(normalize_ro_payload(&payload).is_ok(), "{event}");
+        }
         let err = normalize_ro_payload(&json!({
             "event": "update",
             "lastName": "Whatcott",

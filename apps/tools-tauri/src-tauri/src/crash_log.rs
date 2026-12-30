@@ -10,6 +10,8 @@ use std::sync::OnceLock;
 
 const LOG_NAME: &str = "tools-tauri.log";
 const MAX_BYTES: u64 = 1024 * 1024;
+/// Longest message written; the web page can send any text.
+const MAX_MESSAGE_CHARS: usize = 2000;
 
 static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -37,26 +39,47 @@ pub fn log_path() -> PathBuf {
     log_dir().join(LOG_NAME)
 }
 
-fn redact(text: &str) -> String {
-    let mut out = text.to_string();
-    if let Some(idx) = out.to_lowercase().find("bearer ") {
-        let start = idx + "bearer ".len();
-        let end = out[start..]
-            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+/// Hide every secret that follows `marker` (lower case ASCII), up to white space, a
+/// quote or one of `stops`.
+fn redact_after(text: &str, marker: &str, stops: &[char]) -> String {
+    // ASCII lower case keeps every byte position, also around non-ASCII text.
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    while let Some(found) = lower[pos..].find(marker) {
+        let start = pos + found + marker.len();
+        let end = text[start..]
+            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || stops.contains(&c))
             .map(|i| start + i)
-            .unwrap_or(out.len());
-        if start < end && end <= out.len() {
-            out.replace_range(start..end, "[redacted]");
+            .unwrap_or(text.len());
+        out.push_str(&text[pos..start]);
+        if start < end {
+            out.push_str("[redacted]");
         }
+        pos = end;
     }
-    if let Some(idx) = out.find("bf_shop_gate=") {
-        let start = idx + "bf_shop_gate=".len();
-        let end = out[start..]
-            .find(|c: char| c == ';' || c.is_whitespace() || c == '"' || c == '\'')
-            .map(|i| start + i)
-            .unwrap_or(out.len());
-        if start < end && end <= out.len() {
-            out.replace_range(start..end, "[redacted]");
+    out.push_str(&text[pos..]);
+    out
+}
+
+fn redact(text: &str) -> String {
+    let text = redact_after(text, "bearer ", &[]);
+    redact_after(&text, "bf_shop_gate=", &[';'])
+}
+
+/// Redact first, so a cut can never leave half a marker behind. Then one line, limited length.
+fn log_text(message: &str) -> String {
+    let safe = redact(message);
+    let mut out = String::new();
+    for (count, c) in safe.chars().enumerate() {
+        if count >= MAX_MESSAGE_CHARS {
+            out.push_str("...[cut]");
+            break;
+        }
+        if c.is_control() || c == '\u{2028}' || c == '\u{2029}' {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
         }
     }
     out
@@ -78,7 +101,7 @@ pub fn write_log(level: &str, message: &str) {
         chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         level,
         std::process::id(),
-        redact(message)
+        log_text(message)
     );
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
         let _ = file.write_all(line.as_bytes());
@@ -156,6 +179,29 @@ mod tests {
         assert!(s.contains("[redacted]"));
         assert!(!s.contains("abc.def.ghi"));
         assert!(!s.contains("sekrit"));
+    }
+
+    #[test]
+    fn redacts_every_token_next_to_non_ascii_text() {
+        // The Kelvin sign and the dotted I change length in a full lower-casing.
+        let s = redact(
+            "\u{212A}\u{0130} é Bearer one.é.two, BEARER three bf_shop_gate=four; BF_SHOP_GATE=five é",
+        );
+        for secret in ["one", "two", "three", "four", "five"] {
+            assert!(!s.contains(secret), "{secret} left in {s}");
+        }
+        assert_eq!(s.matches("[redacted]").count(), 4);
+        assert!(s.ends_with(" é"));
+        assert_eq!(redact("bearer "), "bearer ");
+        assert_eq!(redact("no secrets here"), "no secrets here");
+    }
+
+    #[test]
+    fn page_text_stays_on_one_short_line() {
+        assert_eq!(log_text("a\r\n2030 [info] b"), "a\\r\\n2030 [info] b");
+        let long = log_text(&"é".repeat(5000));
+        assert_eq!(long.chars().filter(|c| *c == 'é').count(), MAX_MESSAGE_CHARS);
+        assert!(long.ends_with("...[cut]"));
     }
 
     #[test]

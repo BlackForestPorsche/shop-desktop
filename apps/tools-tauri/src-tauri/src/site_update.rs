@@ -9,6 +9,19 @@ use std::time::Duration;
 
 /// Electron `UPDATE_EVERY_MS` — background Check for site updates.
 pub const UPDATE_EVERY: Duration = Duration::from_secs(3 * 60);
+/// Electron `FOCUS_CHECK_GAP_MS`: also check when somebody comes back to the window.
+const FOCUS_GAP: Duration = Duration::from_secs(60);
+
+pub fn focus_check_is_due() -> bool {
+    static LAST: Mutex<Option<std::time::Instant>> = parking_lot::const_mutex(None);
+    let mut last = LAST.lock();
+    let due = last.map_or(true, |at| at.elapsed() >= FOCUS_GAP);
+    if due {
+        *last = Some(std::time::Instant::now());
+    }
+    due
+}
+
 static ENTRY_ASSET: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"/assets/(?:index|styles)-[A-Za-z0-9_-]+\.(?:js|css)").expect("entry asset regex")
 });
@@ -150,6 +163,12 @@ mod tests {
         assert!(stamp.contains("/assets/index-Xy9.js"));
         assert!(stamp.contains("/assets/styles-Ab12.css"));
         assert!(!stamp.contains("JobPage"));
+    }
+
+    #[test]
+    fn coming_back_checks_at_most_once_a_minute() {
+        assert!(focus_check_is_due());
+        assert!(!focus_check_is_due());
     }
 
     #[test]

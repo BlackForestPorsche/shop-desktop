@@ -4,10 +4,10 @@
 //! Cap’n Print UI: Electron `/api/printer` shape + Labels editor HTML on `/` (health on `/health`).
 
 use crate::labels_detect;
-use crate::labels_native::{cups_queue_name, send_pdf_silent};
+use crate::labels_native::{cups_queue_name, send_pdf_silent, LPSTAT_TIMEOUT};
 use crate::labels_ro;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -19,8 +19,9 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+
 
 const SHOP_ORIGINS: &[&str] = &[
     "https://shop.blackforestautomotive.com",
@@ -57,13 +58,17 @@ const PAGE_KEYS: &[&str] = &[
 pub struct LabelsHttpHandle {
     pub port: u16,
     pub url: String,
-    stop: Arc<parking_lot::Mutex<Option<oneshot::Sender<()>>>>,
+    listeners: Arc<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl LabelsHttpHandle {
+    /// Free the ports. A label that is printing right now still finishes.
     pub async fn stop(self) {
-        if let Some(tx) = self.stop.lock().take() {
-            let _ = tx.send(());
+        for listener in self.listeners.iter() {
+            listener.abort();
+        }
+        while self.listeners.iter().any(|listener| !listener.is_finished()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 }
@@ -110,9 +115,7 @@ fn shop_origins() -> Vec<String> {
 }
 
 fn is_desk_extension_origin(origin: &str) -> bool {
-    let origins = crate::desk_bridge::desk_extension_origins();
-    let value = origin.trim();
-    !value.is_empty() && origins.contains(value)
+    crate::desk_bridge::cached_desk_origins(origin).contains(origin.trim())
 }
 
 fn is_loopback_origin(origin: &str) -> bool {
@@ -132,21 +135,56 @@ fn is_loopback_origin(origin: &str) -> bool {
     )
 }
 
+/// A page of another program on this computer (`http://localhost:3000`), unless
+/// LABELS_CORS_ORIGINS lists it. Browsers set `Host` to the address they connected to.
+fn from_other_local_page(origin: &str, host: &str) -> bool {
+    let port = |authority: &str| match authority.rsplit_once(':') {
+        Some((_, port)) if !port.ends_with(']') => port.parse::<u16>().ok(),
+        _ => Some(80),
+    };
+    is_loopback_origin(origin)
+        && port(origin.trim().trim_start_matches("http://")) != port(host.trim())
+        && !shop_origins().iter().any(|o| o == origin)
+}
+
 fn labels_write_origin_allowed(origin: &str, method: &Method, pathname: &str, dry_run: bool) -> bool {
     let write = (*method == Method::POST || *method == Method::PUT)
-        && (pathname == "/api/print" || pathname == "/api/print-ro" || pathname == "/api/labels");
+        && matches!(
+            pathname,
+            "/api/print" | "/api/print-ro" | "/api/labels" | "/api/update-desk-extension"
+        );
     if !write {
         return true;
     }
     !origin.trim().is_empty() && cors_allowed(origin, method, pathname, dry_run)
 }
 
+/// Another website's page gets nothing, not even an answer it cannot read: printer and
+/// health checks start programs.
+fn from_foreign_page(
+    origin: &str,
+    fetch_site: &str,
+    method: &Method,
+    path: &str,
+    dry_run: bool,
+) -> bool {
+    let editor_file = matches!(path, "/" | "/index.html" | "/app.js" | "/app.css");
+    if origin.is_empty() {
+        // Image and script tags send no Origin. A plain link to the editor still opens it.
+        // They cannot read a proof either, and some browsers call Desk's request cross-site.
+        return !editor_file && path != "/api/prove" && fetch_site.eq_ignore_ascii_case("cross-site");
+    }
+    let own_page = is_loopback_origin(origin) && (editor_file || path == "/health");
+    !own_page && !cors_allowed(origin, method, path, dry_run)
+}
+
 fn cors_allowed(origin: &str, method: &Method, pathname: &str, dry_run: bool) -> bool {
     let read = *method == Method::GET || *method == Method::OPTIONS;
     let write = *method == Method::POST || *method == Method::PUT || *method == Method::OPTIONS;
 
-    if is_desk_extension_origin(origin) {
-        return pathname == "/api/print-ro" && write;
+    if (pathname == "/api/print-ro" && write || pathname == "/api/prove" && read)
+        && is_desk_extension_origin(origin) {
+        return true;
     }
     // Labels editor on loopback may update Desk — Electron serves these on :8080.
     if is_loopback_origin(origin) {
@@ -176,9 +214,26 @@ fn cors_allowed(origin: &str, method: &Method, pathname: &str, dry_run: bool) ->
         "/api/print" => write,
         "/api/print-ro" => dry_run && (*method == Method::POST || *method == Method::OPTIONS),
         "/api/desk-extension" => read,
-        "/api/update-desk-extension" => write,
         _ => false,
     }
+}
+
+/// This end of the connection, `127.0.0.1:8080`.
+#[derive(Clone)]
+struct LocalAddress(String);
+
+/// Proof that this Labels runs for the person who has the secret, for callers that found
+/// something on the Labels port. The address in it is this connection's own, so nobody can
+/// pass the answer on from another port.
+fn prove(req: &Request<Incoming>) -> Option<Value> {
+    let nonce = req.uri().query()?.strip_prefix("nonce=")?;
+    let LocalAddress(address) = req.extensions().get()?;
+    let secret = crate::desk_bridge::bridge_secret();
+    if secret.is_empty() || !crate::bridge_proof::is_nonce(nonce) {
+        return None;
+    }
+    let proof = crate::bridge_proof::labels_proof(&secret, address, nonce);
+    Some(json!({ "ok": true, "service": "blackforest-labels", "proof": proof }))
 }
 
 fn safe_page_key(raw: &str) -> Option<String> {
@@ -192,10 +247,14 @@ fn safe_page_key(raw: &str) -> Option<String> {
 fn apply_cors(builder: hyper::http::response::Builder, origin: &str) -> hyper::http::response::Builder {
     let mut b = builder
         .header("Cache-Control", "no-store")
-        .header("Access-Control-Allow-Private-Network", "true");
+        // No other site may put the label editor in a frame.
+        .header("X-Frame-Options", "DENY")
+        .header("Content-Security-Policy", "frame-ancestors 'none'")
+        .header("Vary", "Origin");
     if !origin.is_empty() {
         b = b
             .header("Access-Control-Allow-Origin", origin)
+            .header("Access-Control-Allow-Private-Network", "true")
             .header(
                 "Access-Control-Allow-Methods",
                 "GET, POST, PUT, OPTIONS",
@@ -230,18 +289,24 @@ fn bytes_response(
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::from(""))))
 }
 
-/// Electron-parity printer JSON so Labels Print UI (`queue` / `sizes` / `queuePresent`) works.
-fn describe_printer() -> Value {
-    let (queue_name, present, state, uri, queue_message) = match cups_queue_name() {
+/// Name, installed, state, device and message of the label printer.
+fn printer_queue() -> (String, bool, String, String, String) {
+    if cfg!(windows) {
+        use crate::labels_windows::{process_env, queue_status, run_program};
+        let queue = queue_status(&run_program, &process_env);
+        return (queue.name, queue.present, queue.state.into(), queue.port, queue.message);
+    }
+    match cups_queue_name() {
         Some(name) => {
-            let listed = Command::new("lpstat")
-                .args(["-p", &name, "-l"])
-                .output()
-                .ok();
-            let uri = Command::new("lpstat")
-                .args(["-v", &name])
-                .output()
+            let lpstat = |args: &[&str]| {
+                crate::process_timeout::output_with_timeout(
+                    Command::new("lpstat").args(args),
+                    LPSTAT_TIMEOUT,
+                )
                 .ok()
+            };
+            let listed = lpstat(&["-p", &name, "-l"]);
+            let uri = lpstat(&["-v", &name])
                 .and_then(|o| {
                     let text = String::from_utf8_lossy(&o.stdout);
                     text.split(':')
@@ -278,8 +343,12 @@ fn describe_printer() -> Value {
             String::new(),
             "No LabelWriter/DYMO CUPS queue is installed on this computer.".to_string(),
         ),
-    };
+    }
+}
 
+/// Electron-parity printer JSON so Labels Print UI (`queue` / `sizes` / `queuePresent`) works.
+fn describe_printer() -> Value {
+    let (queue_name, present, state, uri, queue_message) = printer_queue();
     let mut body = labels_detect::describe_media_and_roll(
         &queue_name,
         present,
@@ -305,6 +374,27 @@ fn describe_printer() -> Value {
         obj.insert("mediaKeys".into(), json!(PAGE_KEYS));
     }
     body
+}
+
+/// How long one printer check answers later callers.
+const PROBE_REUSE: Duration = Duration::from_secs(2);
+static PRINTER: tokio::sync::Mutex<Option<(Instant, Value)>> = tokio::sync::Mutex::const_new(None);
+
+/// One printer check at a time, off the server threads, shared by every caller.
+async fn printer_status() -> Value {
+    let mut last = PRINTER.lock().await;
+    if let Some((at, value)) = last.as_ref() {
+        if at.elapsed() < PROBE_REUSE {
+            return value.clone();
+        }
+    }
+    match tokio::task::spawn_blocking(describe_printer).await {
+        Ok(value) => {
+            *last = Some((Instant::now(), value.clone()));
+            value
+        }
+        Err(_) => json!({ "error": "The printer check failed." }),
+    }
 }
 
 fn labels_data_dir() -> PathBuf {
@@ -411,8 +501,25 @@ fn urlencoding_decode(raw: &str) -> String {
 }
 
 /// Optional ImageMagick fallback for PNG→PDF (primary path is in-process printpdf).
+/// The answer is kept for 10 seconds: each check starts up to two programs.
 pub fn imagemagick_available() -> bool {
-    for bin in ["magick", "convert"] {
+    static LAST: parking_lot::Mutex<Option<(Instant, bool)>> = parking_lot::const_mutex(None);
+    let mut last = LAST.lock();
+    if let Some((at, found)) = *last {
+        if at.elapsed() < Duration::from_secs(10) {
+            return found;
+        }
+    }
+    let found = find_imagemagick();
+    *last = Some((Instant::now(), found));
+    found
+}
+
+/// On Windows `convert` is a system program that changes disk formats.
+const IMAGEMAGICK: &[&str] = if cfg!(windows) { &["magick"] } else { &["magick", "convert"] };
+
+fn find_imagemagick() -> bool {
+    for bin in IMAGEMAGICK {
         let mut cmd = Command::new(bin);
         cmd.arg("-version");
         if let Ok(status) =
@@ -443,14 +550,38 @@ fn parse_page_dims_from_key(page_key: &str) -> Option<(f64, f64)> {
     }
 }
 
-/// Electron `pngToPdf` parity — embed PNG on page(s) sized in points.
+/// Electron `pngToPdf` parity — the picture fills each page, whatever its pixel size.
 fn png_to_pdf_printpdf(
     png: &[u8],
     width_pt: f64,
     height_pt: f64,
     copies: u32,
 ) -> Result<Vec<u8>, String> {
-    use printpdf::{Op, PdfDocument, PdfPage, PdfSaveOptions, RawImage, XObjectTransform};
+    use printpdf::{ImageCompression, ImageOptimizationOptions, PdfSaveOptions};
+    let options = PdfSaveOptions {
+        // By default printpdf shrinks pictures above 2 MB and may store them as JPEG.
+        // Both blur barcodes and small print.
+        image_optimization: Some(ImageOptimizationOptions {
+            max_image_size: None,
+            format: Some(ImageCompression::Flate),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let bytes = label_document(png, width_pt, height_pt, copies)?.save(&options, &mut Vec::new());
+    if bytes.len() < 32 || !bytes.starts_with(b"%PDF") {
+        return Err("printpdf produced empty PDF".into());
+    }
+    Ok(bytes)
+}
+
+fn label_document(
+    png: &[u8],
+    width_pt: f64,
+    height_pt: f64,
+    copies: u32,
+) -> Result<printpdf::PdfDocument, String> {
+    use printpdf::{Op, PdfDocument, PdfPage, RawImage, XObjectTransform};
     if !(18.0..=800.0).contains(&width_pt) || !(18.0..=8000.0).contains(&height_pt) {
         return Err("That label size is off.".into());
     }
@@ -458,6 +589,11 @@ fn png_to_pdf_printpdf(
     let mut warnings = Vec::new();
     let image = RawImage::decode_from_bytes(png, &mut warnings)
         .map_err(|e| format!("PNG decode failed: {e}"))?;
+    if image.width == 0 || image.height == 0 {
+        return Err("That label image is empty.".into());
+    }
+    let scale_x = (width_pt / image.width as f64) as f32;
+    let scale_y = (height_pt / image.height as f64) as f32;
     let mut doc = PdfDocument::new("Black Forest Labels");
     let image_id = doc.add_image(&image);
     let page_w = pt_to_mm(width_pt);
@@ -470,35 +606,51 @@ fn png_to_pdf_printpdf(
             vec![Op::UseXobject {
                 id: image_id.clone(),
                 transform: XObjectTransform {
-                    // One PDF point per CSS/pt at 72 dpi — matches pdf-lib drawImage box.
+                    // At 72 dpi one pixel is one point; the scale makes it fit the label.
                     dpi: Some(72.0),
-                    scale_x: Some(1.0),
-                    scale_y: Some(1.0),
+                    scale_x: Some(scale_x),
+                    scale_y: Some(scale_y),
                     ..Default::default()
                 },
             }],
         ));
     }
-    let mut save_warnings = Vec::new();
-    let bytes = doc
-        .with_pages(pages)
-        .save(&PdfSaveOptions::default(), &mut save_warnings);
-    if bytes.len() < 32 || !bytes.starts_with(b"%PDF") {
-        return Err("printpdf produced empty PDF".into());
-    }
-    Ok(bytes)
+    doc.with_pages(pages);
+    Ok(doc)
 }
 
-fn png_to_pdf_imagemagick(png_path: &Path, pdf_path: &Path) -> Result<(), String> {
-    for (bin, args_prefix) in [
-        ("magick", vec![png_path.to_string_lossy().to_string()]),
-        ("convert", vec![png_path.to_string_lossy().to_string()]),
-    ] {
+const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+/// The editor draws at 300 dpi; the largest label is under 2 million pixels.
+const MAX_LABEL_PIXELS: u64 = 20_000_000;
+
+/// ImageMagick picks a decoder from the content unless told. Only PNG gets that far.
+/// Reads the declared size too, before decoding: a tiny file can claim a huge image.
+fn check_png(png: &[u8]) -> Result<(), &'static str> {
+    if png.len() < 24 || png[..8] != PNG_SIGNATURE || &png[12..16] != b"IHDR" {
+        return Err("That label is not a PNG image.");
+    }
+    let side = |at: usize| u64::from(u32::from_be_bytes([png[at], png[at + 1], png[at + 2], png[at + 3]]));
+    let (width, height) = (side(16), side(20));
+    if width == 0 || height == 0 || width * height > MAX_LABEL_PIXELS {
+        return Err("That label image is too large.");
+    }
+    Ok(())
+}
+
+/// The image once per copy makes a page per copy, as printpdf does: Windows printing has
+/// no copy count.
+fn imagemagick_args(png_path: &Path, pdf_path: &Path, copies: u32) -> Vec<std::ffi::OsString> {
+    let page = format!("png:{}", png_path.display()).into();
+    let mut args = vec![page; copies.clamp(1, 20) as usize];
+    args.push(pdf_path.into());
+    args
+}
+
+fn png_to_pdf_imagemagick(png_path: &Path, pdf_path: &Path, copies: u32) -> Result<(), String> {
+    for bin in IMAGEMAGICK {
         let mut cmd = Command::new(bin);
-        for a in &args_prefix {
-            cmd.arg(a);
-        }
-        cmd.arg(pdf_path);
+        cmd.args(imagemagick_args(png_path, pdf_path, copies));
         match crate::process_timeout::status_with_timeout(
             &mut cmd,
             std::time::Duration::from_secs(20),
@@ -533,7 +685,7 @@ fn png_to_pdf(
                     "Could not build the label PDF. Install ImageMagick on this desk (`pacman -S imagemagick` / `apt install imagemagick`), then try Print again.".into(),
                 );
             }
-            match png_to_pdf_imagemagick(png_path, pdf_path) {
+            match png_to_pdf_imagemagick(png_path, pdf_path, copies) {
                 Ok(()) => Ok("imagemagick"),
                 Err(magick_err) => {
                     crate::crash_log::warn(format!("ImageMagick png→pdf failed: {magick_err}"));
@@ -556,6 +708,35 @@ fn print_pdf_error_body(err: String) -> Value {
     })
 }
 
+/// Read a request body of at most `limit` bytes, or build the error reply.
+async fn read_body(
+    req: Request<Incoming>,
+    limit: usize,
+    origin: &str,
+) -> Result<Bytes, Response<Full<Bytes>>> {
+    match Limited::new(req.into_body(), limit).collect().await {
+        Ok(body) => Ok(body.to_bytes()),
+        Err(err) if err.downcast_ref::<LengthLimitError>().is_some() => Err(json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            origin,
+            json!({ "error": "That label is too large." }),
+        )),
+        Err(_) => Err(json_response(
+            StatusCode::BAD_REQUEST,
+            origin,
+            json!({ "error": "body read failed" }),
+        )),
+    }
+}
+
+/// `send_pdf_silent` off the server threads: a printer can take a minute.
+async fn send_pdf(pdf: &Path, page_key: &str) -> Result<String, String> {
+    let (pdf, page_key) = (pdf.to_path_buf(), page_key.to_string());
+    tokio::task::spawn_blocking(move || send_pdf_silent(&pdf, &page_key))
+        .await
+        .unwrap_or_else(|_| Err("The label could not be printed.".into()))
+}
+
 async fn handle(
     req: Request<Incoming>,
     data_root: PathBuf,
@@ -571,8 +752,64 @@ async fn handle(
     let query = req.uri().query().unwrap_or("").to_string();
     let dry_run = query.contains("dryRun=1") || query.contains("dryRun=true");
 
+    // A website can point its own name at 127.0.0.1; only answer for loopback names.
+    let host = req
+        .headers()
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !crate::desk_bridge::is_loopback_host_header(host) {
+        return Ok(json_response(
+            StatusCode::FORBIDDEN,
+            "",
+            json!({
+                "error": "host_not_allowed",
+                "message": "Labels only answers on 127.0.0.1 or localhost."
+            }),
+        ));
+    }
+    if from_other_local_page(&origin, host) {
+        return Ok(json_response(
+            StatusCode::FORBIDDEN,
+            "",
+            json!({
+                "error": "origin_not_allowed",
+                "message": "This Labels service does not allow that web origin."
+            }),
+        ));
+    }
+    // Refresh the installed Desk list here, off the server threads, before the checks use it.
+    let _ = crate::desk_bridge::desk_origins_for(&origin).await;
+    let fetch_site = req
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if from_foreign_page(&origin, fetch_site, &method, &path, dry_run) {
+        // No origin here: a refused page gets no Access-Control headers.
+        return Ok(json_response(
+            StatusCode::FORBIDDEN,
+            "",
+            json!({
+                "error": "origin_not_allowed",
+                "message": "This Labels service does not allow that web origin."
+            }),
+        ));
+    }
+
+    if method == Method::GET && path == "/api/prove" {
+        let (status, answer) = match prove(&req) {
+            Some(answer) => (StatusCode::OK, answer),
+            None => (StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "no_proof" })),
+        };
+        return Ok(json_response(status, &origin, answer));
+    }
+
     // Health stays JSON. `/` serves the Labels editor HTML (Electron parity) so Cap’n Print works.
     if path == "/health" {
+        let magick = tokio::task::spawn_blocking(imagemagick_available)
+            .await
+            .unwrap_or(false);
         return Ok(json_response(
             StatusCode::OK,
             &origin,
@@ -581,7 +818,7 @@ async fn handle(
                 "service": "blackforest-labels-rust",
                 "engine": "rust-native",
                 "livePrintEnabled": live_print_enabled(),
-                "imageMagick": imagemagick_available(),
+                "imageMagick": magick,
                 "pngPrintEngine": "printpdf",
             }),
         ));
@@ -623,26 +860,6 @@ async fn handle(
         ));
     }
 
-    // CORS preflight / enforce
-    if !origin.is_empty() && !cors_allowed(&origin, &method, &path, dry_run) {
-        if method == Method::OPTIONS {
-            return Ok(apply_cors(Response::builder(), &origin)
-                .status(StatusCode::FORBIDDEN)
-                .body(Full::new(Bytes::new()))
-                .unwrap());
-        }
-        if method == Method::POST || method == Method::PUT {
-            return Ok(json_response(
-                StatusCode::FORBIDDEN,
-                &origin,
-                json!({
-                    "error": "origin_not_allowed",
-                    "message": "This Labels service does not allow that web origin."
-                }),
-            ));
-        }
-    }
-
     if method == Method::OPTIONS {
         return Ok(apply_cors(Response::builder(), &origin)
             .status(StatusCode::NO_CONTENT)
@@ -651,26 +868,11 @@ async fn handle(
     }
 
     if method == Method::GET && path == "/api/printer" {
-        return Ok(json_response(StatusCode::OK, &origin, describe_printer()));
+        return Ok(json_response(StatusCode::OK, &origin, printer_status().await));
     }
 
     // Desk extension (localhost Labels UI) — Electron desk-update.mjs parity.
     if method == Method::GET && path == "/api/desk-extension" {
-        let host = req
-            .headers()
-            .get("host")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if !crate::desk_ext::is_loopback_host_header(host) && !host.is_empty() {
-            return Ok(json_response(
-                StatusCode::FORBIDDEN,
-                &origin,
-                json!({
-                    "error": "localhost_only",
-                    "message": "Desk updates are only available from this machine."
-                }),
-            ));
-        }
         let app_root = crate::labels::resolve_app_root();
         return Ok(json_response(
             StatusCode::OK,
@@ -679,21 +881,6 @@ async fn handle(
         ));
     }
     if method == Method::POST && path == "/api/update-desk-extension" {
-        let host = req
-            .headers()
-            .get("host")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if !crate::desk_ext::is_loopback_host_header(host) && !host.is_empty() {
-            return Ok(json_response(
-                StatusCode::FORBIDDEN,
-                &origin,
-                json!({
-                    "error": "localhost_only",
-                    "message": "Desk updates are only available from this machine."
-                }),
-            ));
-        }
         let app_root = crate::labels::resolve_app_root();
         let result = crate::desk_ext::apply_desk_extension_update(&app_root);
         // Electron: ok / hub_upload / signed_staged / hub_signed_kept → 200; else 500.
@@ -733,16 +920,9 @@ async fn handle(
     }
 
     if method == Method::PUT && path == "/api/labels" {
-        let collected = req.collect().await;
-        let bytes = match collected {
-            Ok(c) => c.to_bytes(),
-            Err(_) => {
-                return Ok(json_response(
-                    StatusCode::BAD_REQUEST,
-                    &origin,
-                    json!({ "error": "body read failed" }),
-                ))
-            }
+        let bytes = match read_body(req, 2_000_000, &origin).await {
+            Ok(bytes) => bytes,
+            Err(reply) => return Ok(reply),
         };
         let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         return match write_labels_docs(&parsed) {
@@ -756,10 +936,9 @@ async fn handle(
     }
 
     if method == Method::POST && path == "/api/print-ro" {
-        let collected = req.collect().await;
-        let bytes = match collected {
-            Ok(c) => c.to_bytes(),
-            Err(_) => Bytes::new(),
+        let bytes = match read_body(req, 64_000, &origin).await {
+            Ok(bytes) => bytes,
+            Err(reply) => return Ok(reply),
         };
         let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
         let fields = match labels_ro::normalize_ro_payload(&parsed) {
@@ -852,7 +1031,7 @@ async fn handle(
                 json!({ "ok": false, "printed": false, "error": err.to_string() }),
             ));
         }
-        let result = send_pdf_silent(&pdf_path, labels_ro::page_key(), 1);
+        let result = send_pdf(&pdf_path, labels_ro::page_key()).await;
         let _ = std::fs::remove_file(&pdf_path);
         return match result {
             Ok(job) => {
@@ -937,16 +1116,22 @@ async fn handle(
                 }
             },
         };
-        let collected = req.collect().await;
-        let png = match collected {
-            Ok(c) => c.to_bytes(),
-            Err(_) => Bytes::new(),
+        let png = match read_body(req, 8_000_000, &origin).await {
+            Ok(png) => png,
+            Err(reply) => return Ok(reply),
         };
         if png.len() < 32 {
             return Ok(json_response(
                 StatusCode::BAD_REQUEST,
                 &origin,
                 json!({ "error": "Nothing to print." }),
+            ));
+        }
+        if let Err(message) = check_png(&png) {
+            return Ok(json_response(
+                StatusCode::BAD_REQUEST,
+                &origin,
+                json!({ "error": message }),
             ));
         }
         let dir = data_root.join("print-tmp");
@@ -993,9 +1178,7 @@ async fn handle(
             }
         };
         crate::hang_watchdog::mark(format!("api/print LIVE begin pngPdf={engine}"));
-        // printpdf embeds N pages → lp -n 1; ImageMagick single page → lp -n copies.
-        let lp_copies = if engine == "printpdf" { 1 } else { copies };
-        let result = send_pdf_silent(&pdf_path, &page_key, lp_copies);
+        let result = send_pdf(&pdf_path, &page_key).await;
         let _ = std::fs::remove_file(&png_path);
         let _ = std::fs::remove_file(&pdf_path);
         return match result {
@@ -1043,32 +1226,41 @@ fn write_labels_port_tip(port: u16, compat: Option<u16>) {
     );
 }
 
-fn spawn_labels_listener(listener: TcpListener, data_root: PathBuf) {
+fn spawn_labels_listener(listener: TcpListener, data_root: PathBuf) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 continue;
             };
-            let io = TokioIo::new(stream);
             let data_root = data_root.clone();
+            let address = stream.local_addr().map(|a| a.to_string()).unwrap_or_default();
+            let io = TokioIo::new(stream);
             tokio::spawn(async move {
-                let service = service_fn(move |req| handle(req, data_root.clone()));
+                let service = service_fn(move |mut req: Request<Incoming>| {
+                    req.extensions_mut().insert(LocalAddress(address.clone()));
+                    handle(req, data_root.clone())
+                });
                 let _ = http1::Builder::new().serve_connection(io, service).await;
             });
         }
-    });
+    })
+}
+
+#[cfg(test)]
+pub async fn spawn_for_test() -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    spawn_labels_listener(listener, std::env::temp_dir());
+    port
 }
 
 pub async fn start_labels_http(port: u16) -> anyhow::Result<LabelsHttpHandle> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = TcpListener::bind(addr).await?;
-    let (stop_tx, stop_rx) = oneshot::channel::<()>();
-    // Process-lifetime server (GUI); keep receiver so stop_tx remains meaningful if used later.
-    std::mem::forget(stop_rx);
     let data_root = labels_data_dir();
     let _ = std::fs::create_dir_all(&data_root);
 
-    spawn_labels_listener(listener, data_root.clone());
+    let mut listeners = vec![spawn_labels_listener(listener, data_root.clone())];
     write_labels_port_tip(port, None);
 
     // Dual-run only: primary :8081 plus Desk-compat :8080 when free so Check again
@@ -1081,7 +1273,7 @@ pub async fn start_labels_http(port: u16) -> anyhow::Result<LabelsHttpHandle> {
                     "Labels Desk-compat also listening on :{compat} (same handler as :{port})"
                 ));
                 crate::hang_watchdog::mark(format!("labels compat bind :{compat}"));
-                spawn_labels_listener(extra, data_root.clone());
+                listeners.push(spawn_labels_listener(extra, data_root.clone()));
                 write_labels_port_tip(port, Some(compat));
             }
             Err(err) => {
@@ -1101,20 +1293,27 @@ pub async fn start_labels_http(port: u16) -> anyhow::Result<LabelsHttpHandle> {
         if let Ok(listener6) =
             TcpListener::bind(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port))).await
         {
-            spawn_labels_listener(listener6, data_root);
+            listeners.push(spawn_labels_listener(listener6, data_root));
         }
     }
 
     Ok(LabelsHttpHandle {
         port,
         url: format!("http://127.0.0.1:{port}/"),
-        stop: Arc::new(parking_lot::Mutex::new(Some(stop_tx))),
+        listeners: Arc::new(listeners),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imagemagick_makes_a_page_for_each_copy() {
+        let args = |copies| imagemagick_args(Path::new("a.png"), Path::new("a.pdf"), copies);
+        assert_eq!(args(3), ["png:a.png", "png:a.png", "png:a.png", "a.pdf"]);
+        assert_eq!(args(0), ["png:a.png", "a.pdf"]);
+    }
 
     #[test]
     fn cors_shop_print_and_desk_print_ro() {
@@ -1175,12 +1374,58 @@ mod tests {
             "/api/print",
             false
         ));
+        for origin in ["", "https://shop.blackforestautomotive.com"] {
+            assert!(!labels_write_origin_allowed(
+                origin,
+                &Method::POST,
+                "/api/update-desk-extension",
+                false
+            ));
+        }
+        assert!(labels_write_origin_allowed(
+            "http://127.0.0.1:8080",
+            &Method::POST,
+            "/api/update-desk-extension",
+            false
+        ));
         assert!(!is_loopback_origin("http://127.0.0.1.example:8080"));
         assert!(!labels_write_origin_allowed(
             "chrome-extension://abcdefghijklmnopqrstuvwxyzabcdef",
             &Method::POST,
             "/api/print-ro",
             false
+        ));
+    }
+
+    #[test]
+    fn only_the_labels_page_itself_counts_as_the_local_page() {
+        for own in ["http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080"] {
+            assert!(!from_other_local_page(own, "127.0.0.1:8080"), "{own}");
+        }
+        for other in ["http://localhost:3000", "http://127.0.0.1", "http://[::1]", "http://127.0.0.1:x"] {
+            assert!(from_other_local_page(other, "127.0.0.1:8080"), "{other}");
+        }
+        assert!(!from_other_local_page("https://shop.blackforestautomotive.com", "127.0.0.1:8080"));
+        assert!(!from_other_local_page("", "127.0.0.1:8080"));
+    }
+
+    #[test]
+    fn other_websites_cannot_read_anything() {
+        let foreign = |origin: &str, site: &str, path: &str| {
+            from_foreign_page(origin, site, &Method::GET, path, false)
+        };
+        for path in ["/", "/app.js", "/health", "/api/printer", "/api/labels", "/api/qr"] {
+            assert!(foreign("https://evil.example", "", path), "{path}");
+            assert!(!foreign("http://127.0.0.1:8080", "same-origin", path), "{path}");
+            assert!(!foreign("", "", path), "{path}");
+        }
+        assert!(foreign("", "cross-site", "/api/printer"));
+        assert!(foreign("", "cross-site", "/health"));
+        assert!(!foreign("", "cross-site", "/"));
+        assert!(!foreign(
+            "https://shop.blackforestautomotive.com",
+            "cross-site",
+            "/api/labels"
         ));
     }
 
@@ -1259,9 +1504,61 @@ mod tests {
             0xd7, 0x63, 0xf8, 0xff, 0xff, 0x3f, 0x00, 0x05, 0xfe, 0x02, 0xfe, 0xdc, 0xcc, 0x59,
             0xe7, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
         ];
+        assert!(check_png(&png).is_ok());
+        let mut huge = png;
+        huge[16..24].copy_from_slice(&[0, 0, 0xea, 0x60, 0, 0, 0xea, 0x60]);
+        assert_eq!(check_png(&huge), Err("That label image is too large."));
+        assert!(check_png(b"<svg xmlns='http://www.w3.org/2000/svg'></svg>").is_err());
         let pdf = png_to_pdf_printpdf(&png, 79.0, 252.0, 1).expect("pdf");
         assert!(pdf.starts_with(b"%PDF"));
         assert!(pdf.len() > 64);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_server_frees_its_port() {
+        let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = free.local_addr().unwrap().port();
+        let server = LabelsHttpHandle {
+            port,
+            url: String::new(),
+            listeners: Arc::new(vec![spawn_labels_listener(free, PathBuf::new())]),
+        };
+        assert!(TcpListener::bind(("127.0.0.1", port)).await.is_err());
+        server.stop().await;
+        assert!(TcpListener::bind(("127.0.0.1", port)).await.is_ok());
+    }
+
+    /// Editor labels have 300 dots per inch, inventory labels 2 dots per point.
+    #[test]
+    fn a_label_picture_fills_the_label() {
+        for (width_px, height_px, width_pt, height_pt) in
+            [(329, 1050, 79.0, 252.0), (204, 502, 102.0, 251.0)]
+        {
+            let picture = printpdf::RawImage {
+                pixels: printpdf::RawImageData::U8(vec![0; width_px * height_px * 3]),
+                width: width_px,
+                height: height_px,
+                data_format: printpdf::RawImageFormat::RGB8,
+                tag: Vec::new(),
+            };
+            let (png, _) = picture
+                .encode_to_bytes(&[printpdf::OutputImageFormat::Png])
+                .unwrap();
+            let plain = printpdf::PdfSaveOptions { optimize: false, ..Default::default() };
+            let pdf = label_document(&png, width_pt, height_pt, 2)
+                .unwrap()
+                .save(&plain, &mut Vec::new());
+            let text = String::from_utf8_lossy(&pdf);
+            let cm = regex::Regex::new(r"([\d.]+) 0\.0 0\.0 ([\d.]+) 0\.0 0\.0 cm").unwrap();
+            let placed: Vec<(f64, f64)> = cm
+                .captures_iter(&text)
+                .map(|c| (c[1].parse().unwrap(), c[2].parse().unwrap()))
+                .collect();
+            assert_eq!(placed.len(), 2, "one picture per copy");
+            for (w, h) in placed {
+                assert!((w - width_pt).abs() < 0.1 && (h - height_pt).abs() < 0.1, "{w} x {h}");
+            }
+        }
     }
 
     #[test]

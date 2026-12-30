@@ -1,14 +1,14 @@
 //! Loopback Desk session bridge — API compatible with Electron `desk-session-bridge.js`.
 //! Binds 127.0.0.1 (+ ::1). Never logs the Bearer token.
 
+use crate::bridge_proof::{self, BridgeProof};
 use crate::follow_pref::{self, FollowRuntime};
 use crate::lock_latch::{self, accepts_publish};
 use crate::session::{
-    clear_session, peek_session, purge_expired_session, read_session, session_id, write_session,
-    WidgetSession,
+    peek_session, purge_expired_session, read_session, session_id, WidgetSession,
 };
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
@@ -34,6 +35,24 @@ pub const PATH_SESSION: &str = "/v1/widget-session";
 pub const PATH_LOCK: &str = "/v1/lock";
 pub const PATH_FOLLOW: &str = "/v1/follow";
 
+/// Tries to get a session back; the bridge waits for it before it answers Desk.
+pub type SessionMiss = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+/// Electron `HEALTH_REMINT_MS`.
+const HEALTH_WAIT: Duration = Duration::from_millis(4_000);
+/// Longer than one request to the shop may take.
+const SESSION_WAIT: Duration = Duration::from_secs(22);
+
+async fn recover_session(state: &BridgeState, wait: Duration) {
+    let recover = state.on_session_miss.read().clone();
+    if let Some(recover) = recover {
+        // Not cut off after `wait`: it goes on, and the next request finds the session.
+        let _ = tokio::time::timeout(wait, tokio::spawn(recover())).await;
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct BridgeState {
     pub follow_enabled: Arc<RwLock<bool>>,
@@ -43,10 +62,14 @@ pub struct BridgeState {
     pub on_follow_open: Arc<RwLock<Option<Arc<dyn Fn(String) + Send + Sync>>>>,
     pub on_lock: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
     pub on_published: Arc<RwLock<Option<Arc<dyn Fn(WidgetSession) + Send + Sync>>>>,
-    pub on_session_miss: Arc<RwLock<Option<Arc<dyn Fn(bool) + Send + Sync>>>>,
+    pub on_session_miss: Arc<RwLock<Option<SessionMiss>>>,
     /// Machine-local secret required on GET /v1/widget-session. Never logged.
     pub bridge_secret: Arc<RwLock<String>>,
+    pub proof: Arc<BridgeProof>,
 }
+
+/// A request with its body, which is at most 32 KB.
+type BridgeRequest = Request<Full<Bytes>>;
 
 /// Cap’n: “just like Electron.” Solo Tauri uses Electron ports `:8788` / Labels `:8080`
 /// so Desk Check again / Print work without a second app.
@@ -56,34 +79,46 @@ pub struct BridgeState {
 /// 1. `BLACKFOREST_TAURI_CUTOVER=1` → cutover
 /// 2. Explicit `BF_SIDE_BY_SIDE` on/off
 /// 3. Prefer-Tauri marker / `BF_PREFER_TAURI=1` → cutover (Desk/shop hardcode `:8080`/`:8788`)
-/// 4. Else auto: if `:8788` or `:8080` already has a listener → side-by-side, else cutover
+/// 4. Else auto: the bridge moves only when `:8788` itself is taken. Labels stay on
+///    `:8080` like Electron: a running Labels service there is used as it is.
 pub fn side_by_side_enabled() -> bool {
+    forced_side_by_side()
+        .unwrap_or_else(|| BUSY_AT_START.get().copied().unwrap_or_else(bridge_port_busy))
+}
+
+/// Points 1 to 3 above; None when nothing was chosen.
+pub fn forced_side_by_side() -> Option<bool> {
     if env_truthy("BLACKFOREST_TAURI_CUTOVER") {
-        return false;
+        return Some(false);
     }
     if let Ok(raw) = std::env::var("BF_SIDE_BY_SIDE") {
         let t = raw.trim().to_ascii_lowercase();
         if t == "0" || t == "false" || t == "no" || t == "off" {
-            return false;
+            return Some(false);
         }
         if t == "1" || t == "true" || t == "yes" || t == "on" {
-            return true;
+            return Some(true);
         }
     }
     // Prefer-Tauri means Tools cutover — never sit forever on :8081/:8789 while
     // labels.service still owns Electron :8080 (Cap’n Desk Check / Print miss).
-    if crate::prefer_tauri::is_prefer() {
-        return false;
-    }
-    electron_ports_busy()
+    crate::prefer_tauri::is_prefer().then_some(false)
 }
 
-/// True when something (usually Electron Tools / labels.service) already owns Electron ports.
-fn electron_ports_busy() -> bool {
-    port_has_listener(ELECTRON_COMPAT_PORT) || port_has_listener(8080)
+/// Looked at once, before this program opens a port itself. Asking again later would
+/// find our own listener and take it for Electron.
+static BUSY_AT_START: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub fn decide_ports_once() {
+    BUSY_AT_START.get_or_init(bridge_port_busy);
 }
 
-fn port_has_listener(port: u16) -> bool {
+/// True when something (usually Electron Tools) already answers for Desk.
+fn bridge_port_busy() -> bool {
+    port_has_listener(ELECTRON_COMPAT_PORT)
+}
+
+pub(crate) fn port_has_listener(port: u16) -> bool {
     use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -131,7 +166,7 @@ pub fn bridge_host() -> String {
 const SECRET_FILE_NAME: &str = "desk-bridge-secret";
 const SECRET_HEADER: &str = "x-blackforest-bridge-secret";
 
-fn request_header(req: &Request<Incoming>, name: &str) -> String {
+fn request_header<T>(req: &Request<T>, name: &str) -> String {
     req.headers()
         .get(name)
         .and_then(|v| v.to_str().ok())
@@ -139,9 +174,13 @@ fn request_header(req: &Request<Incoming>, name: &str) -> String {
         .to_string()
 }
 
-const DESK_GECKO_ID: &str = "black-forest-desk@blackforestautomotive.com";
+pub(crate) const DESK_GECKO_ID: &str = "black-forest-desk@blackforestautomotive.com";
 const DESK_CHROME_WEBSTORE_ID: &str = "dghgdpkokecjeffbkghjahhhipdhlnkk";
+/// Current unpacked Desk still matches by name until every desk uses a store id or standard folder.
 const DESK_EXTENSION_NAME: &str = "Black Forest Desk";
+/// Desks loaded from another folder: a person lists their ids (chrome://extensions shows
+/// them), one per line, in this file next to the session file.
+const EXTRA_DESK_IDS_FILE: &str = "desk-extension-ids.txt";
 
 fn chrome_extension_id_for_path(extension_path: &std::path::Path) -> String {
     use sha2::{Digest, Sha256};
@@ -278,6 +317,23 @@ fn known_desk_extension_dirs() -> Vec<std::path::PathBuf> {
     dirs
 }
 
+/// Windows ignores case in file names.
+fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if !cfg!(windows) {
+        return a == b;
+    }
+    let lower = |path: &std::path::Path| {
+        std::path::PathBuf::from(path.to_string_lossy().to_lowercase())
+    };
+    lower(a) == lower(b)
+}
+
+fn extra_desk_ids(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|id| id.len() == 32 && id.chars().all(|ch| ('a'..='p').contains(&ch)))
+}
+
 fn chromium_desk_ids(
     profile_dir: &std::path::Path,
     known_dirs: &[std::path::PathBuf],
@@ -303,19 +359,18 @@ fn chromium_desk_ids(
             if info.get("state").and_then(|state| state.as_i64()) == Some(0) {
                 continue;
             }
-            let manifest_name = info
+            let named = info
                 .pointer("/manifest/name")
                 .and_then(|name| name.as_str())
-                .unwrap_or("");
-            let extension_path = info
+                == Some(DESK_EXTENSION_NAME);
+            let known = info
                 .get("path")
                 .and_then(|path| path.as_str())
-                .map(std::path::PathBuf::from);
-            let known = extension_path
-                .as_ref()
-                .map(|path| known_dirs.iter().any(|known| known == path))
-                .unwrap_or(false);
-            if id == DESK_CHROME_WEBSTORE_ID || manifest_name == DESK_EXTENSION_NAME || known {
+                .is_some_and(|path| {
+                    let path = std::path::Path::new(path);
+                    known_dirs.iter().any(|known| same_dir(known, path))
+                });
+            if id == DESK_CHROME_WEBSTORE_ID || named || known {
                 ids.push(id.clone());
             }
         }
@@ -323,13 +378,45 @@ fn chromium_desk_ids(
     ids
 }
 
-pub(crate) fn desk_extension_origins() -> std::collections::HashSet<String> {
+#[cfg(test)]
+mod desk_id_tests {
+    use super::*;
+
+    const OTHER: &str = "abcdefghijklmnopabcdefghijklmnop";
+
+    #[test]
+    fn a_desk_is_known_by_its_folder_or_the_current_desk_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let known = vec![dir.path().join("BlackForest/Desk-chromium")];
+        let ids = |path: &std::path::Path| {
+            let prefs = json!({ "extensions": { "settings": { OTHER: {
+                "path": path, "manifest": { "name": "Black Forest Desk" }
+            } } } });
+            std::fs::write(dir.path().join("Preferences"), prefs.to_string()).unwrap();
+            chromium_desk_ids(dir.path(), &known)
+        };
+        assert_eq!(ids(&dir.path().join("elsewhere")), [OTHER]);
+        assert_eq!(ids(&known[0]), [OTHER]);
+    }
+
+    #[test]
+    fn listed_desk_ids_are_checked() {
+        let text = format!("# Front desk\r\n  {OTHER} \r\n*\nhttps://evil.example\n");
+        assert_eq!(extra_desk_ids(&text).collect::<Vec<_>>(), [OTHER]);
+    }
+}
+
+fn desk_extension_origins() -> std::collections::HashSet<String> {
     let mut origins = std::collections::HashSet::new();
     origins.insert(format!("chrome-extension://{DESK_CHROME_WEBSTORE_ID}"));
     for profile in firefox_profile_dirs() {
         if let Some(uuid) = firefox_desk_uuid(&profile) {
             origins.insert(format!("moz-extension://{uuid}"));
         }
+    }
+    let listed = crate::session::session_dir().join(EXTRA_DESK_IDS_FILE);
+    for id in extra_desk_ids(&std::fs::read_to_string(listed).unwrap_or_default()) {
+        origins.insert(format!("chrome-extension://{id}"));
     }
     let known_dirs = known_desk_extension_dirs();
     for dir in &known_dirs {
@@ -362,6 +449,52 @@ fn is_desk_extension_origin(
 ) -> bool {
     let value = origin.trim();
     !value.is_empty() && desk_origins.contains(value)
+}
+
+type OriginSet = Arc<std::collections::HashSet<String>>;
+
+/// Re-read the browser profiles at most every 30 seconds.
+const ORIGINS_KEEP: Duration = Duration::from_secs(30);
+/// An extension that is not in the list triggers an early re-read, at most this often,
+/// so a Desk installed a moment ago works at once.
+const ORIGINS_MISS: Duration = Duration::from_secs(2);
+
+/// Installed Desk origins that matter for `origin`. Anything that is not an extension
+/// gets an empty set and never touches the disk. May read files: see `desk_origins_for`.
+pub(crate) fn cached_desk_origins(origin: &str) -> OriginSet {
+    static CACHE: parking_lot::Mutex<Option<(Instant, OriginSet)>> = parking_lot::const_mutex(None);
+    let origin = origin.trim();
+    if !origin.starts_with("chrome-extension://") && !origin.starts_with("moz-extension://") {
+        return OriginSet::default();
+    }
+    let mut cache = CACHE.lock();
+    if let Some((at, origins)) = cache.as_ref() {
+        let age = at.elapsed();
+        if age < ORIGINS_KEEP && (origins.contains(origin) || age < ORIGINS_MISS) {
+            return origins.clone();
+        }
+    }
+    let origins: OriginSet = Arc::new(desk_extension_origins());
+    let known = cache.replace((Instant::now(), origins.clone()));
+    drop(cache);
+    // Chrome and Edge only let a Desk ask for the secret when the host names it.
+    if !cfg!(test) && known.is_some_and(|(_, known)| known != origins) {
+        crate::native_host::install(&origins);
+    }
+    origins
+}
+
+/// Read the installed Desk extensions and tell the browsers about the native host.
+pub fn register_desk() {
+    crate::native_host::install(&cached_desk_origins("chrome-extension://"));
+}
+
+/// `cached_desk_origins` off the server threads.
+pub(crate) async fn desk_origins_for(origin: &str) -> OriginSet {
+    let origin = origin.to_string();
+    tokio::task::spawn_blocking(move || cached_desk_origins(&origin))
+        .await
+        .unwrap_or_default()
 }
 
 fn allowed_cors_origin(
@@ -407,7 +540,7 @@ pub fn is_loopback_host_header(host_header: &str) -> bool {
     host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
-fn presented_bridge_secret(req: &Request<Incoming>) -> String {
+fn presented_bridge_secret(req: &BridgeRequest) -> String {
     let direct = request_header(req, SECRET_HEADER);
     if !direct.trim().is_empty() {
         return direct.trim().to_string();
@@ -452,6 +585,16 @@ fn secrets_match(presented: &str, expected: &str) -> bool {
         diff |= a ^ b;
     }
     diff == 0
+}
+
+/// This user's bridge secret on disk, or "".
+pub fn bridge_secret() -> String {
+    read_bridge_secret_file(&crate::session::session_dir().join(SECRET_FILE_NAME))
+}
+
+/// True when `presented` is this user's bridge secret on disk.
+pub fn is_bridge_secret(presented: &str) -> bool {
+    secrets_match(presented, &bridge_secret())
 }
 
 fn read_bridge_secret_file(path: &std::path::Path) -> String {
@@ -508,8 +651,9 @@ fn cors_headers(
         .header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         .header(
             "Access-Control-Allow-Headers",
-            "Accept, Content-Type, Authorization, X-Blackforest-Bridge-Secret",
+            "Accept, Content-Type, Authorization, X-Blackforest-Bridge-Secret, X-Blackforest-Bridge-Auth",
         )
+        .header("Access-Control-Expose-Headers", bridge_proof::PROOF_HEADER)
         .header("Access-Control-Allow-Private-Network", "true")
         .header("Cache-Control", "no-store")
         .header("Vary", "Origin");
@@ -595,7 +739,7 @@ fn parse_publish_body_fixed(text: &str) -> Option<WidgetSession> {
     })
 }
 
-async fn read_body(req: Request<Incoming>) -> Result<String, String> {
+async fn read_body(req: BridgeRequest) -> Result<String, String> {
     let collected = req.collect().await.map_err(|e| e.to_string())?.to_bytes();
     if collected.len() > 32_768 {
         return Err("body_too_large".into());
@@ -604,17 +748,10 @@ async fn read_body(req: Request<Incoming>) -> Result<String, String> {
 }
 
 fn apply_lock(state: &BridgeState, source: &str) -> Value {
-    let existing = read_session();
-    let had = existing
-        .as_ref()
-        .map(|s| !s.token.is_empty())
-        .unwrap_or(false);
-    let revoked = existing.as_ref().map(session_id).unwrap_or_default();
-    lock_latch::set_latch(source, &revoked);
+    let had = crate::shop_api::lock_local_session(source);
+    // Window work only. The session is already gone at this point.
     if let Some(cb) = state.on_lock.read().as_ref() {
         cb();
-    } else {
-        let _ = clear_session();
     }
     json!({
         "ok": true,
@@ -624,25 +761,107 @@ fn apply_lock(state: &BridgeState, source: &str) -> Value {
     })
 }
 
+/// The session Desk may see: none while the desk is locked, even if the file
+/// could not be deleted. A session that no lock revoked is a newer unlock.
+fn shared_session() -> Option<WidgetSession> {
+    read_session().filter(accepts_publish)
+}
+
+fn is_locked() -> bool {
+    lock_latch::read_latch().is_some() && shared_session().is_none()
+}
+
+/// Checks the caller's proof, answers Desk's question who is on this port, and signs the
+/// reply to a request that was signed. `address` is this end of the connection.
+async fn answer(
+    state: Arc<BridgeState>,
+    address: String,
+    req: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    let origin = request_header(&req, "origin");
+    let signature = request_header(&req, bridge_proof::AUTH_HEADER);
+    let (mut parts, body) = req.into_parts();
+    let Ok(body) = Limited::new(body, 32_768).collect().await.map(|body| body.to_bytes()) else {
+        return Ok(json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &origin,
+            &*desk_origins_for(&origin).await,
+            json!({"ok": false, "error": "body_too_large", "followed": false}),
+        ));
+    };
+    let secret = state.bridge_secret.read().clone();
+    let mut nonce = None;
+    if parts.method != Method::OPTIONS && !signature.is_empty() {
+        let request = bridge_proof::SignedRequest {
+            header: &signature,
+            address: &address,
+            method: parts.method.as_str(),
+            target: parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/"),
+            body: &body,
+        };
+        nonce = state.proof.accept(&secret, &request, chrono::Utc::now().timestamp_millis());
+        let valid = nonce.is_some().then(|| secret.parse().ok()).flatten();
+        match valid {
+            // As good as the secret itself for the checks in `handle`.
+            Some(valid) => {
+                parts.headers.insert(SECRET_HEADER, valid);
+            }
+            None => {
+                return Ok(json_response(
+                    StatusCode::UNAUTHORIZED,
+                    &origin,
+                    &*desk_origins_for(&origin).await,
+                    json!({"ok": false, "error": "unauthorized"}),
+                ));
+            }
+        }
+    } else if bridge_proof::proof_required() {
+        parts.headers.remove(SECRET_HEADER);
+        parts.headers.remove("authorization");
+    }
+    let hello = parts.method == Method::GET && parts.uri.path() == bridge_proof::PATH_HELLO;
+    if hello && is_loopback_host_header(parts.headers.get("host").and_then(|h| h.to_str().ok()).unwrap_or("")) {
+        let asked = parts.uri.query().and_then(|query| query.strip_prefix("nonce=")).unwrap_or("");
+        let reply = state.proof.hello(&secret, &address, asked);
+        return Ok(json_response(
+            if reply.is_some() { StatusCode::OK } else { StatusCode::BAD_REQUEST },
+            &origin,
+            &*desk_origins_for(&origin).await,
+            reply.unwrap_or_else(|| json!({"ok": false, "error": "bad_request"})),
+        ));
+    }
+    let response = handle(state.clone(), Request::from_parts(parts, Full::new(body))).await?;
+    let Some(nonce) = nonce else {
+        return Ok(response);
+    };
+    let (mut parts, body) = response.into_parts();
+    let body = body.collect().await?.to_bytes();
+    let proof = state.proof.reply(&secret, &address, &nonce, parts.status.as_u16(), &body);
+    if let Ok(proof) = proof.parse() {
+        parts.headers.insert("x-blackforest-bridge-proof", proof);
+    }
+    Ok(Response::from_parts(parts, Full::new(body)))
+}
+
 async fn handle(
     state: Arc<BridgeState>,
-    req: Request<Incoming>,
+    req: BridgeRequest,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let origin = request_header(&req, "origin");
     let host = request_header(&req, "host");
     let presented_secret = presented_bridge_secret(&req);
-    let desk_origins = desk_extension_origins();
 
     if !is_loopback_host_header(&host) {
         return Ok(json_response(
             StatusCode::FORBIDDEN,
             &origin,
-            &desk_origins,
+            &Default::default(),
             json!({"ok": false, "error": "forbidden_host"}),
         ));
     }
+    let desk_origins = desk_origins_for(&origin).await;
 
     if method == Method::OPTIONS {
         return Ok(json_response(
@@ -662,16 +881,28 @@ async fn handle(
                 json!({"ok": false, "error": "method_not_allowed"}),
             ));
         }
-        let session = read_session();
-        if session.is_none() {
+        let session = shared_session();
+        // Any program on this computer can ask. Only Desk learns who is signed in.
+        let expected = state.bridge_secret.read().clone();
+        if bridge_proof::proof_required() && !secrets_match(&presented_secret, &expected) {
+            return Ok(json_response(
+                StatusCode::OK,
+                &origin,
+                &desk_origins,
+                json!({
+                    "ok": true,
+                    "service": "blackforest-tools-desk-bridge",
+                    "hasSession": session.is_some(),
+                }),
+            ));
+        }
+        if session.is_none() && !is_locked() {
             let (expired, _, _, _) = miss_meta();
             if expired {
-                if let Some(cb) = state.on_session_miss.read().as_ref() {
-                    cb(true);
-                }
+                recover_session(&state, HEALTH_WAIT).await;
             }
         }
-        let session = read_session();
+        let session = shared_session();
         let (has_session, session_expired, person, hint, sid) = if let Some(ref s) = session {
             (
                 true,
@@ -804,7 +1035,7 @@ async fn handle(
                         json!({"ok": false, "error": error}),
                     ));
                 }
-                if let Some(session) = read_session() {
+                if let Some(session) = shared_session() {
                     return Ok(json_response(
                         StatusCode::OK,
                         &origin,
@@ -812,11 +1043,24 @@ async fn handle(
                         session_payload(&session),
                     ));
                 }
-                let (expired, _, hint, message) = miss_meta();
-                if let Some(cb) = state.on_session_miss.read().as_ref() {
-                    cb(expired);
+                if is_locked() {
+                    return Ok(json_response(
+                        StatusCode::NOT_FOUND,
+                        &origin,
+                        &desk_origins,
+                        json!({
+                            "ok": false,
+                            "error": "no_session",
+                            "hint": "bridge_up_locked",
+                            "locked": true,
+                            "sessionExpired": false,
+                            "message": "Tools is locked. Unlock with the PIN first.",
+                        }),
+                    ));
                 }
-                if let Some(session) = read_session() {
+                let (expired, _, hint, message) = miss_meta();
+                recover_session(&state, SESSION_WAIT).await;
+                if let Some(session) = shared_session() {
                     return Ok(json_response(
                         StatusCode::OK,
                         &origin,
@@ -875,8 +1119,8 @@ async fn handle(
                         }),
                     ));
                 };
-                if !accepts_publish(&next) {
-                    return Ok(json_response(
+                match lock_latch::publish_session(&next) {
+                    Ok(false) => Ok(json_response(
                         StatusCode::CONFLICT,
                         &origin,
                         &desk_origins,
@@ -885,11 +1129,8 @@ async fn handle(
                             "error": "locked",
                             "message": "Tools is locked. Unlock with the PIN first.",
                         }),
-                    ));
-                }
-                match write_session(&next) {
-                    Ok(_) => {
-                        lock_latch::clear_latch();
+                    )),
+                    Ok(true) => {
                         if let Some(cb) = state.on_published.read().as_ref() {
                             cb(next.clone());
                         }
@@ -978,10 +1219,11 @@ async fn serve_listener(
             }
             accepted = listener.accept() => {
                 let Ok((stream, _)) = accepted else { continue };
+                let address = stream.local_addr().map(|a| a.to_string()).unwrap_or_default();
                 let io = TokioIo::new(stream);
                 let state = state.clone();
                 tokio::spawn(async move {
-                    let service = service_fn(move |req| handle(state.clone(), req));
+                    let service = service_fn(move |req| answer(state.clone(), address.clone(), req));
                     let _ = http1::Builder::new().serve_connection(io, service).await;
                 });
             }
@@ -989,21 +1231,6 @@ async fn serve_listener(
     }
 }
 
-/// Register the Desk native-messaging host. Fail-soft: a missing Node runtime
-/// must not stop the bridge. Never logs the secret.
-pub fn install_native_host(app_root: &std::path::Path) {
-    let script = app_root.join("src").join("desk-bridge-native-install.js");
-    if !script.is_file() {
-        return;
-    }
-    let _ = std::process::Command::new("node")
-        .arg(&script)
-        .arg(app_root)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-}
 
 /// Start the Desk bridge on IPv4 and best-effort IPv6 (::1).
 pub async fn start_desk_session_bridge(state: Arc<BridgeState>) -> anyhow::Result<BridgeHandle> {
@@ -1055,7 +1282,7 @@ pub async fn start_desk_session_bridge(state: Arc<BridgeState>) -> anyhow::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{ensure_session_dir, test_env_lock, write_session};
+    use crate::session::{clear_session, ensure_session_dir, test_env_lock, write_session};
 
     /// Serialize bridge HTTP tests — they share on-disk session/latch via env override.
     fn test_lock() -> parking_lot::MutexGuard<'static, ()> {
@@ -1174,6 +1401,111 @@ mod tests {
         bridge.stop().await;
     }
 
+    /// One signed request; checks the proof on the reply.
+    async fn signed(bridge: &BridgeHandle, method: &str, target: &str, body: &str) -> (u16, Value) {
+        use sha2::{Digest, Sha256};
+        let address = format!("127.0.0.1:{}", bridge.port);
+        let secret = bridge.state.bridge_secret.read().clone();
+        let mac = |lines: &[&str]| bridge_proof::mac(&secret, lines);
+        let hash = |body: &[u8]| hex::encode(Sha256::digest(body));
+        let nonce = bridge_proof::random_nonce();
+        let hello: Value = reqwest::get(format!("http://{address}/v1/hello?nonce={nonce}"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let instance = hello["instance"].as_str().unwrap();
+        assert_eq!(hello["proof"], mac(&["bf-bridge-1", "hello", &address, &nonce, instance]));
+        let time = chrono::Utc::now().timestamp_millis().to_string();
+        let sent = hash(body.as_bytes());
+        let lines = ["bf-bridge-1", "request", &address, instance, &time, &nonce, method, target, &sent];
+        let header = format!("v1 {instance} {time} {nonce} {}", mac(&lines));
+        let send = || {
+            reqwest::Client::new()
+                .request(method.parse().unwrap(), format!("http://{address}{target}"))
+                .header(bridge_proof::AUTH_HEADER, &header)
+                .body(body.to_string())
+                .send()
+        };
+        let response = send().await.unwrap();
+        let status = response.status().as_u16();
+        let proof = response.headers()[bridge_proof::PROOF_HEADER].to_str().unwrap().to_string();
+        let bytes = response.bytes().await.unwrap();
+        let code = status.to_string();
+        let lines = ["bf-bridge-1", "reply", &address, instance, &nonce, &code, &hash(&bytes)];
+        assert_eq!(proof, mac(&lines));
+        assert_eq!(send().await.unwrap().status(), 401, "the same request again");
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_signed_request_works_without_the_secret() {
+        let _guard = test_lock();
+        let bridge = boot_test_bridge().await;
+        std::env::set_var("BF_BRIDGE_STRICT", "1");
+        let body = r#"{"token":"site-tok","expiresAt":"2099-01-01T00:00:00.000Z","person":"logan"}"#;
+        assert_eq!(signed(&bridge, "POST", PATH_SESSION, body).await.0, 200);
+        let (status, session) = signed(&bridge, "GET", PATH_SESSION, "").await;
+        assert_eq!((status, &session["token"]), (200, &json!("site-tok")));
+
+        let secret = bridge.state.bridge_secret.read().clone();
+        let with_secret = || {
+            reqwest::Client::new()
+                .get(format!("http://127.0.0.1:{}{PATH_SESSION}", bridge.port))
+                .header(SECRET_HEADER, &secret)
+                .send()
+        };
+        assert_eq!(with_secret().await.unwrap().status(), 401);
+        let health: Value = reqwest::get(format!("http://127.0.0.1:{}/health", bridge.port))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            health,
+            json!({ "ok": true, "service": "blackforest-tools-desk-bridge", "hasSession": true })
+        );
+        assert_eq!(signed(&bridge, "GET", PATH_HEALTH, "").await.1["person"], "logan");
+        std::env::remove_var("BF_BRIDGE_STRICT");
+        assert_eq!(with_secret().await.unwrap().status(), 200);
+        let _ = clear_session();
+        bridge.stop().await;
+    }
+
+    #[tokio::test]
+    async fn desk_waits_for_a_new_session() {
+        let _guard = test_lock();
+        let bridge = boot_test_bridge().await;
+        *bridge.state.on_session_miss.write() = Some(Arc::new(|| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                write_session(&WidgetSession {
+                    token: "fresh".into(),
+                    expires_at: "2099-01-01T00:00:00.000Z".into(),
+                    person: "logan".into(),
+                    role: "desk".into(),
+                    login_at: String::new(),
+                })
+                .unwrap();
+            })
+        }));
+        let secret = bridge.state.bridge_secret.read().clone();
+        let body: Value = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{}{PATH_SESSION}", bridge.port))
+            .header(SECRET_HEADER, secret)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(body["token"], "fresh");
+        let _ = clear_session();
+        bridge.stop().await;
+    }
+
     #[tokio::test]
     async fn publish_and_lock() {
         let _guard = test_lock();
@@ -1205,6 +1537,28 @@ mod tests {
         assert_eq!(lock.status(), 200);
         let body: Value = lock.json().await.unwrap();
         assert_eq!(body["locked"], true);
+        assert_eq!(body["hadSession"], true);
+        assert!(read_session().is_none());
+
+        // A copy of the revoked session that comes back is still not handed out.
+        write_session(&WidgetSession {
+            token: "pub-tok".into(),
+            expires_at: "2099-06-01T00:00:00.000Z".into(),
+            person: "logan".into(),
+            role: "desk".into(),
+            login_at: String::new(),
+        })
+        .unwrap();
+        let after = client
+            .get(format!("{base}/v1/widget-session"))
+            .header("X-Blackforest-Bridge-Secret", &secret)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after.status(), 404);
+        let after: Value = after.json().await.unwrap();
+        assert_eq!(after["locked"], true);
+        assert!(after.get("token").is_none());
 
         let _ = clear_session();
         lock_latch::clear_latch();
@@ -1439,6 +1793,16 @@ mod tests {
     }
 
     #[test]
+    fn only_extension_origins_read_the_browser_profiles() {
+        assert!(cached_desk_origins("").is_empty());
+        assert!(cached_desk_origins("https://evil.example").is_empty());
+        let desk = format!("chrome-extension://{DESK_CHROME_WEBSTORE_ID}");
+        let first = cached_desk_origins(&desk);
+        assert!(first.contains(&desk));
+        assert!(Arc::ptr_eq(&first, &cached_desk_origins(&desk)));
+    }
+
+    #[test]
     fn loopback_host_header_accepts_ipv6_localhost() {
         assert!(is_loopback_host_header("127.0.0.1:8788"));
         assert!(is_loopback_host_header("[::1]:8788"));
@@ -1476,6 +1840,30 @@ mod tests {
         std::env::set_var("BF_DESK_BRIDGE_PORT", "8799");
         assert_eq!(bridge_port(), 8799);
         std::env::remove_var("BF_DESK_BRIDGE_PORT");
+        std::env::remove_var("BF_TOOLS_SESSION_DIR");
+    }
+
+    #[test]
+    fn a_running_labels_service_does_not_move_the_desk_port() {
+        let _guard = crate::session::test_env_lock();
+        for key in [
+            "BLACKFOREST_DESK_BRIDGE_PORT",
+            "BF_DESK_BRIDGE_PORT",
+            "BLACKFOREST_TAURI_CUTOVER",
+            "BF_SIDE_BY_SIDE",
+            "BF_PREFER_TAURI",
+            "LABELS_PORT",
+            "BF_LABELS_PORT",
+        ] {
+            std::env::remove_var(key);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("BF_TOOLS_SESSION_DIR", dir.path());
+        // Fails to bind when a real Labels service runs here, which is as good.
+        let _labels = std::net::TcpListener::bind(("127.0.0.1", 8080));
+        assert_eq!(forced_side_by_side(), None);
+        assert_eq!(crate::labels::labels_port(), 8080);
+        assert_eq!(side_by_side_enabled(), port_has_listener(ELECTRON_COMPAT_PORT));
         std::env::remove_var("BF_TOOLS_SESSION_DIR");
     }
 

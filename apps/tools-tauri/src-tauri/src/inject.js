@@ -78,6 +78,9 @@
     } catch (_) {}
   }
 
+  // Tells the app that the shop answered. See offline.rs.
+  emit("shop_page_came_up", {});
+
   function maybeUnlockCreds(url, method, body) {
     if (!isShopUrl(url)) return;
     if (looksLikeLockRequest(url, method, bodyText(body))) {

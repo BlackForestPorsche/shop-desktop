@@ -1,10 +1,12 @@
 pub mod allowlist;
 pub mod crash_log;
 pub mod autostart_pref;
+pub mod bridge_proof;
 pub mod desk_bridge;
 pub mod desk_ext;
 pub mod download_pref;
 pub mod follow_pref;
+pub mod gate_watch;
 pub mod hang_watchdog;
 pub mod prefer_tauri;
 pub mod session_refresh;
@@ -16,10 +18,14 @@ pub mod labels_detect;
 pub mod labels_http;
 pub mod labels_native;
 pub mod labels_ro;
+pub mod labels_windows;
 pub mod lock_latch;
 pub mod mem_gate;
 pub mod migrate_login;
 pub mod migrate_pirate;
+pub mod native_host;
+pub mod offline;
+pub mod pirate_board;
 pub mod pirate_pref;
 pub mod process_timeout;
 pub mod revision;
@@ -32,16 +38,15 @@ pub mod ui_dialog;
 pub mod updates;
 pub mod window_state;
 
+use gate_watch::GATE;
 use labels::LabelsHandle;
-use lock_latch::accepts_publish;
+
 use pirate_pref::{read_pirate_idle_enabled, write_pirate_idle_enabled};
 use revision::{package_version, revision_label};
 use serde::Deserialize;
-use services::{
-    follow_enabled, set_follow_enabled, start_core_services_bounded, RuntimeServices,
-};
+use services::{follow_enabled, set_follow_enabled, start_core_services};
 use session::{
-    clear_session, read_session, shop_home_from_env, write_session, WidgetSession, SHOP_BASE,
+    read_session, shop_home_from_env, WidgetSession, SHOP_BASE,
 };
 use shop_api::{exchange_widget_session, mint_widget_session};
 use tauri::{
@@ -73,7 +78,10 @@ fn require_shop_origin(win: &WebviewWindow) -> Result<(), String> {
 }
 
 pub struct AppState {
-    pub services: RuntimeServices,
+    pub app_root: std::path::PathBuf,
+    pub bridge_state: std::sync::Arc<desk_bridge::BridgeState>,
+    /// Holds the bridge open. Empty while the services start, or when they failed.
+    pub bridge: parking_lot::Mutex<Option<desk_bridge::BridgeHandle>>,
     pub labels: parking_lot::RwLock<LabelsHandle>,
 }
 
@@ -87,6 +95,57 @@ const PIRATE_STUB: &str = r#"
 })();
 "#;
 const INJECT_JS: &str = include_str!("inject.js");
+
+/// Runs once per page: menu, start-up and settings can all ask for it.
+fn inject_pirate(win: &WebviewWindow) {
+    let script = format!(
+        "if(!window.__bfPirateBooted){{window.__bfPirateBooted=true;(function(){{{PIRATE_BUNDLE}\n}})();}}"
+    );
+    match win.eval(&script) {
+        Ok(()) => hang_watchdog::mark("pirate inject ok"),
+        Err(err) => crash_log::warn(format!("pirate inject failed: {err}")),
+    }
+}
+
+/// Call the game in the page. Not with events: the shop page may not listen to any.
+/// `call` starts with a method name; it waits up to `tries` x 100 ms for the game.
+fn call_pirate(win: &WebviewWindow, call: &str, tries: u32) {
+    let _ = win.eval(&pirate_call_script(call, tries));
+}
+
+fn pirate_call_script(call: &str, tries: u32) -> String {
+    format!(
+        "(function go(n){{var c=window.__bfPirateChrome;if(c)c.{call};else if(n>0)setTimeout(function(){{go(n-1)}},100)}})({tries});"
+    )
+}
+
+fn shop_window(app: &AppHandle) -> Option<WebviewWindow> {
+    app.get_webview_window("main")
+        .filter(|win| allowlist::shop_origin_allowed(&webview_url(win)))
+}
+
+/// After every full page load, a moment later: with the first paint it froze a slow desk.
+/// Skipped under memory pressure and when the overlay is off.
+fn inject_pirate_later(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let snap = mem_gate::snapshot();
+        if mem_gate::should_skip_pirate(&snap) {
+            hang_watchdog::mark(format!("pirate inject skipped (mem-gate); {}", snap.summary()));
+        } else if !(read_pirate_idle_enabled() || pirate_force_inject()) {
+            hang_watchdog::mark("pirate inject skipped (pref off)");
+        } else if let Some(win) = shop_window(&app) {
+            inject_pirate(&win);
+        }
+    });
+}
+
+fn launch_pirate(app: &AppHandle) {
+    if let Some(win) = shop_window(app) {
+        inject_pirate(&win); // Not there yet when the idle overlay is off.
+        call_pirate(&win, "launchGame()", 50);
+    }
+}
 
 fn pirate_force_inject() -> bool {
     std::env::var("BF_PIRATE_INJECT")
@@ -193,50 +252,297 @@ fn urlencoding_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-async fn inject_gate_cookie(app: &AppHandle, gate_token: &str) -> Result<(), String> {
+/// The sign-in cookie as the shop itself would set it: not readable by page script, and
+/// gone when the sign-in ends.
+fn gate_cookie_for(token: &str, expires_at: &str) -> tauri::webview::cookie::Cookie<'static> {
+    use tauri::webview::cookie::{time::OffsetDateTime, Cookie, SameSite};
+    let mut cookie = Cookie::build(("bf_shop_gate", token.to_string()))
+        .domain("shop.blackforestautomotive.com")
+        .path("/")
+        .secure(true)
+        .http_only(true)
+        .same_site(SameSite::None)
+        .build();
+    let ends = chrono::DateTime::parse_from_rfc3339(expires_at)
+        .ok()
+        .and_then(|at| OffsetDateTime::from_unix_timestamp(at.timestamp()).ok());
+    if let Some(ends) = ends {
+        cookie.set_expires(ends);
+    }
+    cookie
+}
+
+async fn inject_gate_cookie(app: &AppHandle, gate_token: &str, expires_at: &str) -> Result<(), String> {
     if gate_token.is_empty() {
-        return Ok(());
+        return Err("the shop sent no sign-in cookie".into());
     }
     let Some(window) = app.get_webview_window("main") else {
         return Err("no main window".into());
     };
-    // Prefer WebView cookie jar (SameSite=None / Secure) — desk from-gate/exchange path.
-    let cookie = tauri::webview::cookie::Cookie::build(("bf_shop_gate", gate_token.to_string()))
-        .domain("shop.blackforestautomotive.com")
-        .path("/")
-        .secure(true)
-        .http_only(false)
-        .same_site(tauri::webview::cookie::SameSite::None)
-        .build();
-    if let Err(err) = window.set_cookie(cookie) {
-        eprintln!("set_cookie failed ({err}); falling back to document.cookie");
-        let script = format!(
-            r#"(function(){{try{{document.cookie="bf_shop_gate={}; path=/; Secure; SameSite=None";}}catch(e){{}}}})();"#,
-            gate_token.replace('\\', "\\\\").replace('"', "\\\"")
-        );
-        window.eval(&script).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    window
+        .set_cookie(gate_cookie_for(gate_token, expires_at))
+        .map_err(|e| e.to_string())
 }
 
+/// Remove every shop sign-in cookie through the native cookie store. The cookie
+/// can be HttpOnly, which page script cannot touch. Looks again until they are gone:
+/// after that, a new cookie means that somebody signed in (`gate_watch`).
+/// Must not run on the main thread: WebView2 deadlocks on cookie reads there.
 fn clear_shop_gate_cookies(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.eval(
-            r#"(function(){try{document.cookie="bf_shop_gate=; path=/; Max-Age=0; Secure; SameSite=None";}catch(e){}})();"#,
-        );
-    }
-}
-
-async fn exchange_and_inject(app: AppHandle, token: String) {
-    match exchange_widget_session(&token).await {
-        Ok(ex) => {
-            if let Err(err) = inject_gate_cookie(&app, &ex.gate_token).await {
-                eprintln!("gate cookie inject: {err}");
-            } else if let Some(win) = app.get_webview_window("main") {
-                let _ = win.eval("location.reload()");
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    let locks = lock_latch::lock_count();
+    let mut left = Vec::new();
+    for _ in 0..5 {
+        let cookies = match shop_gate_cookies(&win) {
+            Ok(cookies) => cookies,
+            Err(err) => {
+                crash_log::warn(format!("could not read the shop cookies: {err}"));
+                return;
+            }
+        };
+        left = cookies.iter().map(|c| c.value().to_string()).collect();
+        if left.is_empty() {
+            break;
+        }
+        for cookie in cookies {
+            if let Err(err) = win.delete_cookie(cookie) {
+                crash_log::warn(format!("could not delete the shop sign-in cookie: {err}"));
             }
         }
-        Err(err) => eprintln!("exchange failed: {err}"),
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if !left.is_empty() {
+        crash_log::warn("the old shop sign-in cookie is still there after a lock");
+    }
+    GATE.lock().cleared(locks, left);
+}
+
+fn shop_gate_cookies(
+    win: &WebviewWindow,
+) -> Result<Vec<tauri::webview::cookie::Cookie<'static>>, String> {
+    let url = SHOP_BASE.parse::<tauri::Url>().map_err(|e| e.to_string())?;
+    let mut cookies = win.cookies_for_url(url).map_err(|e| e.to_string())?;
+    cookies.retain(|c| c.name().starts_with("bf_shop_gate"));
+    Ok(cookies)
+}
+
+/// Window half of every lock: drop the sign-in cookie, then show /unlock.
+/// Returns at once. A stuck cookie store delays /unlock by at most 3 seconds.
+fn show_locked_window(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let (done, cleared) = std::sync::mpsc::channel();
+        let app_cookies = app.clone();
+        std::thread::spawn(move || {
+            clear_shop_gate_cookies(&app_cookies);
+            let _ = done.send(());
+        });
+        if cleared
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .is_err()
+        {
+            crash_log::warn("lock: clearing the sign-in cookie is slow; showing /unlock first");
+        }
+        navigate_shop(&app, &format!("{SHOP_BASE}/unlock"));
+    });
+}
+
+/// The shop sign-in cookie the page has now, if it opens the shop.
+/// Must not run on the main thread: WebView2 deadlocks on cookie reads there.
+fn read_gate_cookie(app: &AppHandle) -> Result<Option<String>, String> {
+    let win = app.get_webview_window("main").ok_or("no main window")?;
+    Ok(opening_cookie(&shop_gate_cookies(&win)?).map(|c| c.value().to_string()))
+}
+
+fn opening_cookie<'a>(
+    cookies: &'a [tauri::webview::cookie::Cookie<'static>],
+) -> Option<&'a tauri::webview::cookie::Cookie<'static>> {
+    let now = chrono::Utc::now().timestamp_millis();
+    cookies
+        .iter()
+        .find(|c| c.name() == "bf_shop_gate" && gate_watch::opens_the_shop(c.value(), now))
+}
+
+/// `read_gate_cookie` for async callers. A stuck cookie store counts as "no cookie".
+async fn gate_cookie(app: &AppHandle) -> Option<String> {
+    let app = app.clone();
+    let read = tauri::async_runtime::spawn_blocking(move || read_gate_cookie(&app));
+    match tokio::time::timeout(std::time::Duration::from_secs(3), read).await {
+        Ok(Ok(Ok(cookie))) => cookie,
+        _ => None,
+    }
+}
+
+fn is_unlock_url(url: &str) -> bool {
+    url.parse::<tauri::Url>()
+        .map(|u| u.path().starts_with("/unlock"))
+        .unwrap_or(false)
+}
+
+/// The page can only be helped by a new cookie while it asks for a PIN. Anywhere else
+/// somebody may be typing, so it is left alone (Electron `reloadSpaAfterGateExchange`).
+fn leave_unlock_page(app: &AppHandle) {
+    if is_unlock_url(&webview_url_safe(app)) {
+        navigate_shop(app, &shop_home_from_env());
+    }
+}
+
+/// Give the window the shared session's sign-in.
+async fn exchange_and_inject(app: AppHandle, token: String) {
+    if !is_unlock_url(&webview_url_safe(&app)) && gate_cookie(&app).await.is_some() {
+        return; // This window is signed in already.
+    }
+    if exchange_gate(&app, token).await {
+        leave_unlock_page(&app);
+    }
+}
+
+/// Trade the shared session for a sign-in cookie. The page itself is not touched.
+async fn exchange_gate(app: &AppHandle, token: String) -> bool {
+    let used = token.clone();
+    match exchange_widget_session(&token).await {
+        Ok(ex) => {
+            // Locked, or somebody else signed in, while the shop answered.
+            if lock_latch::read_latch().is_some()
+                || read_session().map(|s| s.token) != Some(token)
+            {
+                crash_log::info("exchange reply dropped: the session changed meanwhile");
+                return false;
+            }
+            GATE.lock().begin_store();
+            let injected = inject_gate_cookie(app, &ex.gate_token, &ex.expires_at).await;
+            let locked = lock_latch::read_latch().is_some();
+            GATE.lock().end_store(locked);
+            if locked {
+                // Locked while the cookie was being stored: clear it again.
+                show_locked_window(app);
+                return false;
+            }
+            if let Err(err) = injected {
+                eprintln!("gate cookie inject: {err}");
+                return false;
+            }
+            true
+        }
+        Err(err) => {
+            crash_log::warn(format!("no sign-in cookie for the shared session: {err}"));
+            if matches!(err, shop_api::ShopApiError::Http(401, _)) {
+                // `gate_watch` makes a new session if the page is still signed in.
+                shop_api::drop_dead_session(&used);
+            }
+            false
+        }
+    }
+}
+
+/// Create the desk's shared session from the page's sign-in, for widgets and Desk.
+/// One at a time: a second caller finds the session of the first.
+async fn session_from_gate(cookie: &str, before: &lock_latch::LockMark, replace: bool) -> bool {
+    static BUSY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _busy = BUSY.lock().await;
+    if !replace && read_session().is_some() {
+        return true;
+    }
+    match shop_api::mint_from_gate(cookie, before).await {
+        Ok(_) => {
+            hang_watchdog::mark("shared session created from the shop sign-in");
+            true
+        }
+        Err(err) => {
+            crash_log::warn(format!("no shared session from the shop sign-in: {err}"));
+            let refused = matches!(err, shop_api::ShopApiError::Http(401 | 403, _));
+            GATE.lock().failed(cookie, refused, std::time::Instant::now());
+            false
+        }
+    }
+}
+
+/// Desk asked and there is no session (Electron `onSessionMiss`): make one from the
+/// page's sign-in, never for a page that shows /unlock or while a lock may be coming.
+async fn recover_shared_session(app: AppHandle) {
+    let before = lock_latch::lock_mark();
+    if !may_recover_session(is_unlock_url(&webview_url_safe(&app))) {
+        return;
+    }
+    if let Some(cookie) = gate_cookie(&app).await {
+        session_from_gate(&cookie, &before, false).await;
+    }
+}
+
+/// Also removes an expired session: its file makes every health check of Desk ask again.
+fn may_recover_session(on_unlock: bool) -> bool {
+    if lock_latch::read_latch().is_some() || session_watch::lock_may_be_pending() || on_unlock {
+        return false;
+    }
+    session::purge_expired_session();
+    true
+}
+
+/// Electron watches the cookie store and page moves; neither reports to us, so look
+/// once a second. Runs on its own thread, see `read_gate_cookie`.
+fn watch_shop_sign_in(app: AppHandle) {
+    let _ = std::thread::Builder::new()
+        .name("bf-gate-watch".into())
+        .spawn(move || loop {
+            std::thread::sleep(gate_watch::POLL_EVERY);
+            check_shop_sign_in(&app);
+        });
+}
+
+fn check_shop_sign_in(app: &AppHandle) {
+    let before = lock_latch::lock_mark();
+    let epoch = GATE.lock().epoch();
+    let Some(Ok(cookies)) = app.get_webview_window("main").map(|win| shop_gate_cookies(&win)) else {
+        return;
+    };
+    let cookie = opening_cookie(&cookies);
+    let url = webview_url_safe(app);
+    let session = read_session();
+    let seen = gate_watch::Seen {
+        epoch,
+        cookie_ends: cookie.and_then(|c| c.expires_datetime()).map(|at| at.unix_timestamp()),
+        cookie: cookie.map(|c| c.value().to_string()),
+        jar_empty: cookies.is_empty(),
+        now_ms: chrono::Utc::now().timestamp_millis(),
+        on_shop: allowlist::shop_origin_allowed(&url),
+        on_unlock: is_unlock_url(&url),
+        locks: lock_latch::lock_count(),
+        locked: lock_latch::read_latch().is_some(),
+        lock_pending: session_watch::lock_may_be_pending(),
+        has_session: session.is_some(),
+        session_person: session.as_ref().map(|s| s.person.clone()).unwrap_or_default(),
+    };
+    let step = GATE.lock().next(&seen, std::time::Instant::now());
+    match step {
+        gate_watch::Step::None => {}
+        gate_watch::Step::ClearCookie => clear_shop_gate_cookies(app),
+        gate_watch::Step::PageLocked => {
+            // A lock or a sign-in that came in meanwhile is newer than what was seen.
+            if !lock_latch::locked_since(&before) {
+                do_lock_shop(app, "page cookie removed");
+            }
+        }
+        gate_watch::Step::Renew => {
+            if let Some(session) = session {
+                tauri::async_runtime::block_on(exchange_gate(app, session.token));
+            }
+        }
+        gate_watch::Step::SignedIn { cookie, unlock } => {
+            if unlock {
+                if !lock_latch::end_lock(&before) {
+                    return;
+                }
+                hang_watchdog::mark("signed in on the shop page: lock ended");
+            }
+            tauri::async_runtime::block_on(session_from_gate(&cookie, &before, seen.has_session));
+        }
+        gate_watch::Step::LeaveUnlock => {
+            if let Some(session) = session {
+                tauri::async_runtime::block_on(exchange_and_inject(app.clone(), session.token));
+            }
+        }
     }
 }
 
@@ -255,29 +561,50 @@ pub struct UrlPayload {
 #[tauri::command]
 fn open_classified_url(app: AppHandle, win: WebviewWindow, payload: UrlPayload) -> Result<String, String> {
     require_shop_origin(&win)?;
-    let raw = payload.url.trim();
+    Ok(open_by_kind(&app, payload.url.trim()).into())
+}
+
+fn open_by_kind(app: &AppHandle, raw: &str) -> &'static str {
     match allowlist::classify_url(raw) {
         (allowlist::UrlKind::Shop, Some(href)) => {
-            navigate_shop(&app, &href);
-            Ok("shop".into())
+            navigate_shop(app, &href);
+            "shop"
         }
         (allowlist::UrlKind::Auth, Some(href)) => {
-            open_auth_popup(&app, &href);
-            Ok("auth".into())
+            open_auth_popup(app, &href);
+            "auth"
         }
         (allowlist::UrlKind::External, Some(href)) => {
             crash_log::info(format!("external open (blank/open) {href}"));
             let _ = open::that(&href);
-            Ok("external".into())
+            "external"
         }
-        (allowlist::UrlKind::Ignore, _) => Ok("ignore".into()),
-        (allowlist::UrlKind::External, None) | (allowlist::UrlKind::Shop, None) | (allowlist::UrlKind::Auth, None) => {
-            Ok("ignore".into())
-        }
+        _ => "ignore",
+    }
+}
+
+/// The page or the engine wants a new window (Ctrl+click, middle click, a form with
+/// target=_blank). Never a bare one: the link follows the same rules as any other.
+/// Not from inside the handler: WebView2 can hang when a window is made there.
+fn new_window_rule(
+    app: &AppHandle,
+) -> impl Fn(tauri::Url, tauri::webview::NewWindowFeatures) -> tauri::webview::NewWindowResponse<tauri::Wry>
+       + Send
+       + 'static {
+    let app = app.clone();
+    move |url, _| {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            open_by_kind(&app, url.as_str());
+        });
+        tauri::webview::NewWindowResponse::Deny
     }
 }
 
 fn prompt_site_update_if_changed(app: AppHandle, interactive: bool) {
+    if !interactive && tray_chrome::is_hidden(&app) {
+        return; // Checked again when the window is opened.
+    }
     if !site_update::try_begin_check() {
         return;
     }
@@ -297,9 +624,7 @@ fn prompt_site_update_if_changed(app: AppHandle, interactive: bool) {
                     if reload {
                         site_update::clear_snooze();
                         site_update::remember_stamp(&stamp);
-                        if let Some(win) = app2.get_webview_window("main") {
-                            let _ = win.eval("location.reload(true)");
-                        }
+                        hard_reload_shop(&app2);
                     } else {
                         site_update::snooze_stamp(&stamp);
                         hang_watchdog::mark("site update snoozed (Later)");
@@ -323,18 +648,8 @@ fn prompt_site_update_if_changed(app: AppHandle, interactive: bool) {
 #[tauri::command]
 fn shop_lock(app: AppHandle, win: WebviewWindow, state: State<AppState>) -> Result<(), String> {
     require_shop_origin(&win)?;
-    if let Some(session) = read_session() {
-        lock_latch::set_latch("spa", &session::session_id(&session));
-        let token = session.token.clone();
-        let _ = clear_session();
-        tauri::async_runtime::spawn(async move {
-            shop_api::revoke_widget_session(&token).await;
-        });
-    } else {
-        lock_latch::set_latch("spa", "");
-        let _ = clear_session();
-    }
-    navigate_shop(&app, &format!("{SHOP_BASE}/unlock"));
+    shop_api::lock_local_session("spa");
+    show_locked_window(&app);
     let _ = app.emit("tools://locked", ());
     let _ = state;
     Ok(())
@@ -348,12 +663,10 @@ fn shop_unlock_creds(
 ) -> Result<(), String> {
     require_shop_origin(&win)?;
     if let Some((person, pin)) = parse_person_pin(&payload.body) {
+        let before = lock_latch::lock_mark();
         tauri::async_runtime::spawn(async move {
-            match mint_widget_session(&person, &pin).await {
-                Ok(session) => {
-                    lock_latch::clear_latch();
-                    exchange_and_inject(app, session.token).await;
-                }
+            match mint_widget_session(&person, &pin, &before).await {
+                Ok(session) => exchange_and_inject(app, session.token).await,
                 Err(err) => {
                     crash_log::warn(format!("mint from PIN failed: {err}"));
                     eprintln!("mint from PIN failed: {err}");
@@ -372,28 +685,34 @@ fn shop_unlock_json(
 ) -> Result<(), String> {
     require_shop_origin(&win)?;
     if let Some(session) = parse_unlock_session(&payload.body) {
-        if !accepts_publish(&session) {
-            crash_log::warn("unlock publish rejected — lock latched");
-            eprintln!("unlock publish rejected — lock latched");
-            return Ok(());
-        }
-        if write_session(&session).is_ok() {
-            lock_latch::clear_latch();
-            let token = session.token.clone();
-            tauri::async_runtime::spawn(async move {
-                exchange_and_inject(app, token).await;
-            });
+        match lock_latch::publish_session(&session) {
+            Ok(true) => {
+                let token = session.token.clone();
+                tauri::async_runtime::spawn(async move {
+                    exchange_and_inject(app, token).await;
+                });
+            }
+            Ok(false) => {
+                crash_log::warn("unlock publish rejected — lock latched");
+                eprintln!("unlock publish rejected — lock latched");
+            }
+            Err(_) => {}
         }
     }
     Ok(())
 }
 
 #[tauri::command]
-fn check_for_updates(app: AppHandle, _state: State<AppState>) {
+fn check_for_updates(app: AppHandle, win: WebviewWindow) -> Result<(), String> {
+    require_shop_origin(&win)?;
     prompt_shell_update(app, true);
+    Ok(())
 }
 
 fn prompt_shell_update(app: AppHandle, interactive: bool) {
+    if !interactive && tray_chrome::is_hidden(&app) {
+        return;
+    }
     if !updates::try_begin_shell_check() {
         return;
     }
@@ -553,8 +872,10 @@ fn open_auth_popup(app: &AppHandle, href: &str) {
         WebviewUrl::External(href.parse().expect("auth url")),
     )
     .title("Sign in")
+    .user_agent(&browser_user_agent())
     .inner_size(520.0, 760.0)
     .resizable(true)
+    .on_new_window(new_window_rule(app))
     .on_navigation(move |url| {
         let raw = url.as_str();
         match allowlist::classify_url(raw) {
@@ -577,56 +898,72 @@ fn open_auth_popup(app: &AppHandle, href: &str) {
     match built {
         Ok(_) => hang_watchdog::mark("auth popup opened"),
         Err(err) => {
-            crash_log::warn(format!("auth popup failed ({err}); navigating main WebView"));
-            navigate_shop(app, href);
+            // Not in the main window: its navigation handler sends sign-in pages back here.
+            crash_log::warn(format!("auth popup failed ({err}); opening the browser"));
+            let _ = open::that(href);
         }
     }
 }
 
 #[tauri::command]
-fn labels_status(state: State<AppState>) -> String {
+fn labels_status(win: WebviewWindow, state: State<AppState>) -> Result<String, String> {
+    require_shop_origin(&win)?;
     let labels = state.labels.read();
-    format!(
+    Ok(format!(
         "ok={} owned={} adopted={}\n{}\n{}",
         labels.ok, labels.owned, labels.adopted, labels.url, labels.reason
-    )
+    ))
 }
 
 #[tauri::command]
-fn pirate_idle_pref_get() -> serde_json::Value {
-    serde_json::json!({ "enabled": read_pirate_idle_enabled() })
+fn pirate_idle_pref_get(win: WebviewWindow) -> Result<serde_json::Value, String> {
+    require_shop_origin(&win)?;
+    Ok(serde_json::json!({ "enabled": read_pirate_idle_enabled() }))
 }
 
 #[tauri::command]
-fn mem_pressure_get() -> serde_json::Value {
-    mem_gate::pirate_payload(&mem_gate::snapshot())
+fn mem_pressure_get(win: WebviewWindow) -> Result<serde_json::Value, String> {
+    require_shop_origin(&win)?;
+    Ok(mem_gate::pirate_payload(&mem_gate::snapshot()))
 }
 
 #[tauri::command]
-fn pirate_save_import_get() -> serde_json::Value {
-    migrate_pirate::pirate_import_payload()
+fn pirate_save_import_get(win: WebviewWindow) -> Result<serde_json::Value, String> {
+    require_shop_origin(&win)?;
+    Ok(migrate_pirate::pirate_import_payload())
 }
 
 #[tauri::command]
-fn pirate_idle_pref_set(app: AppHandle, enabled: bool) {
+fn pirate_idle_pref_set(app: AppHandle, win: WebviewWindow, enabled: bool) -> Result<(), String> {
+    require_shop_origin(&win)?;
+    set_pirate_idle(app, enabled);
+    Ok(())
+}
+
+fn set_pirate_idle(app: AppHandle, enabled: bool) {
     write_pirate_idle_enabled(enabled);
-    let _ = app.emit("shell://pirate-idle-pref", serde_json::json!({ "enabled": enabled }));
-    if enabled {
-        if let Some(win) = app.get_webview_window("main") {
-            hang_watchdog::mark("pirate inject on pref enable");
-            if let Err(err) = win.eval(PIRATE_BUNDLE) {
-                crash_log::warn(format!("pirate inject on enable failed: {err}"));
-            }
+    if let Some(win) = shop_window(&app) {
+        if enabled {
+            inject_pirate(&win);
         }
+        call_pirate(&win, &format!("setIdleEnabled({enabled})"), 50);
     }
 }
 
 #[tauri::command]
-fn tools_revision(state: State<AppState>) -> serde_json::Value {
-    serde_json::json!({
+fn tools_revision(win: WebviewWindow, state: State<AppState>) -> Result<serde_json::Value, String> {
+    require_shop_origin(&win)?;
+    Ok(serde_json::json!({
         "version": package_version(),
-        "label": revision_label(&state.services.app_root),
-    })
+        "label": revision_label(&state.app_root),
+    }))
+}
+
+#[tauri::command]
+fn shop_page_came_up(win: WebviewWindow) -> Result<(), String> {
+    require_shop_origin(&win)?;
+    offline::page_came_up();
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -637,19 +974,12 @@ pub struct ShellErrorPayload {
 }
 
 #[tauri::command]
-fn shell_renderer_error(app: AppHandle, payload: ShellErrorPayload) {
+fn shell_renderer_error(win: WebviewWindow, payload: ShellErrorPayload) -> Result<(), String> {
+    require_shop_origin(&win)?;
     let line = format!("shell error [{}]: {}", payload.where_, payload.text);
     crash_log::error(&line);
     eprintln!("{line}");
-    let lower = payload.text.to_ascii_lowercase();
-    if lower.contains("net::")
-        || lower.contains("failed to load")
-        || lower.contains("err_internet")
-        || lower.contains("err_name_not_resolved")
-        || lower.contains("err_connection")
-    {
-        show_offline_page(&app);
-    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -660,10 +990,12 @@ pub struct PirateStatusPayload {
 }
 
 #[tauri::command]
-fn shell_pirate_status(payload: PirateStatusPayload) {
+fn shell_pirate_status(win: WebviewWindow, payload: PirateStatusPayload) -> Result<(), String> {
+    require_shop_origin(&win)?;
     let line = format!("pirate status: {} {}", payload.event, payload.reason);
     crash_log::info(&line);
     eprintln!("{line}");
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -672,36 +1004,158 @@ pub struct PirateRunPayload {
 }
 
 #[tauri::command]
-async fn pirate_board_submit(payload: PirateRunPayload) -> Result<serde_json::Value, String> {
-    let token = read_session().map(|s| s.token).unwrap_or_default();
-    if token.is_empty() {
-        return Ok(serde_json::json!({
-            "ok": false,
-            "message": "Sign in on this desk. A score posts only while that person is signed in."
-        }));
-    }
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let res = client
-        .post(format!("{SHOP_BASE}/api/widget/pirate-board"))
-        .header("Authorization", format!("Bearer {token}"))
-        .header("Accept", "application/json")
-        .header("Content-Type", "application/json")
-        .json(&payload.run)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    let status = res.status().as_u16();
-    let body: serde_json::Value = res.json().await.unwrap_or(serde_json::json!({}));
-    Ok(serde_json::json!({ "ok": status == 200, "status": status, "body": body }))
+async fn pirate_board_submit(
+    win: WebviewWindow,
+    payload: PirateRunPayload,
+) -> Result<serde_json::Value, String> {
+    require_shop_origin(&win)?;
+    Ok(pirate_board::board(Some(&payload.run)).await)
 }
 
+/// Not through page script: that does not run on the engine's own error page.
 fn navigate_shop(app: &AppHandle, href: &str) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.eval(&format!("location.href = {}", serde_json::json!(href)));
+    if let (Some(win), Ok(url)) = (app.get_webview_window("main"), href.parse()) {
+        offline::watch_load(app);
+        if let Err(err) = win.navigate(url) {
+            crash_log::warn(format!("could not open {href}: {err}"));
+        }
     }
+}
+
+fn reload_shop(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        offline::watch_load(app);
+        let _ = win.reload();
+    }
+}
+
+/// What the shop page may use without asking (Electron shop-session-permissions.js).
+/// This window never shows another site.
+fn shop_permission(kind: tauri::webview::PermissionKind) -> tauri::webview::PermissionResponse {
+    use tauri::webview::{PermissionKind as Kind, PermissionResponse as Answer};
+    match kind {
+        Kind::Notifications | Kind::ClipboardRead => Answer::Allow,
+        Kind::Microphone
+        | Kind::Camera
+        | Kind::Geolocation
+        | Kind::DisplayCapture
+        | Kind::Midi
+        | Kind::Sensors
+        | Kind::LocalFonts
+        | Kind::WindowManagement => Answer::Deny,
+        // "Other" can be the check before Labels on this computer, so the engine decides.
+        _ => Answer::Default,
+    }
+}
+
+fn download_failed(app: &AppHandle, reason: &str) {
+    crash_log::warn(format!("download not saved: {reason}"));
+    ui_dialog::warn(
+        app,
+        "Download",
+        format!("The file was not saved\n\nTry the download again.\n\n{reason}"),
+    );
+}
+
+/// Electron's save dialog. Does not wait for the answer.
+fn ask_where_to_save(app: &AppHandle, waiting: std::path::PathBuf, url: String) {
+    let name = waiting.file_name().and_then(|n| n.to_str()).unwrap_or("download").to_string();
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_title("Save file")
+        .set_directory(download_pref::start_dir())
+        .set_file_name(name);
+    if let Some(win) = app.get_webview_window("main").filter(|_| !tray_chrome::is_hidden(app)) {
+        dialog = dialog.set_parent(&win);
+    }
+    let app = app.clone();
+    dialog.save_file(move |chosen| {
+        let Some(chosen) = chosen.and_then(|path| path.into_path().ok()) else {
+            download_pref::discard(&waiting);
+            return;
+        };
+        // A big file to another drive takes a while: not on the window's thread.
+        std::thread::spawn(move || match download_pref::keep(&waiting, &chosen) {
+            Ok(()) => {
+                download_pref::remember(&chosen, &url);
+                let name = chosen.file_name().and_then(|n| n.to_str()).unwrap_or("download");
+                let folder = chosen.parent().map(|dir| dir.display().to_string()).unwrap_or_default();
+                tray_chrome::notify_best_effort("Download complete", &format!("{name} → {folder}"));
+            }
+            Err(err) => {
+                download_pref::discard(&waiting);
+                download_failed(&app, &err.to_string());
+            }
+        });
+    });
+}
+
+fn screen_areas(app: &AppHandle) -> Vec<window_state::Area> {
+    let screens = app.available_monitors().unwrap_or_default();
+    screens
+        .iter()
+        .map(|screen| {
+            let at = screen.position().to_logical::<f64>(screen.scale_factor());
+            let size = screen.size().to_logical::<f64>(screen.scale_factor());
+            (at.x, at.y, size.width, size.height)
+        })
+        .collect()
+}
+
+/// Minimized and full-screen windows have a place that is not worth keeping.
+fn remember_window(win: &WebviewWindow) {
+    if win.is_minimized().unwrap_or(false) || win.is_fullscreen().unwrap_or(false) {
+        return;
+    }
+    let (Ok(at), Ok(size), Ok(scale)) = (win.outer_position(), win.inner_size(), win.scale_factor())
+    else {
+        return;
+    };
+    let at = at.to_logical::<f64>(scale);
+    let size = size.to_logical::<f64>(scale);
+    let now = window_state::WindowBounds {
+        x: at.x,
+        y: at.y,
+        width: size.width,
+        height: size.height,
+        maximized: win.is_maximized().unwrap_or(false),
+    };
+    window_state::save(&window_state::next(window_state::load(), now));
+}
+
+/// Fetch the page anew, past the cache, then reload. The engines' own "clear" would also
+/// sign the desk out. The page names its scripts by content, so the rest follows.
+fn hard_reload_shop(app: &AppHandle) {
+    match shop_window(app) {
+        Some(win) => {
+            offline::watch_load(app);
+            let _ = win.eval(
+                "fetch(location.href,{cache:'reload'}).catch(function(){}).then(function(){location.reload()})",
+            );
+        }
+        None => reload_shop(app),
+    }
+}
+
+/// One menu step, or back to the normal size. A step is half a zoom level as in Electron,
+/// and a level is 20 percent.
+fn zoom(app: &AppHandle, step: Option<i32>) {
+    static STEPS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    let steps = zoom_steps(STEPS.load(std::sync::atomic::Ordering::SeqCst), step);
+    STEPS.store(steps, std::sync::atomic::Ordering::SeqCst);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_zoom(zoom_factor(steps));
+    }
+}
+
+/// Chromium stops at 25 and 500 percent.
+fn zoom_steps(now: i32, step: Option<i32>) -> i32 {
+    step.map_or(0, |step| (now + step).clamp(-15, 17))
+}
+
+fn zoom_factor(steps: i32) -> f64 {
+    1.2f64.powf(f64::from(steps) / 2.0)
 }
 
 /// Electron Help → Open logs folder (crash reports).
@@ -746,28 +1200,10 @@ fn open_path_best_effort(path: &std::path::Path) -> bool {
     }
 }
 
-fn ensure_offline_page() -> std::path::PathBuf {
-    let dest = session::session_dir().join("offline.html");
-    if !dest.is_file() {
-        let _ = std::fs::create_dir_all(session::session_dir());
-        let html = include_str!("../../public/offline.html");
-        let _ = std::fs::write(&dest, html);
-    }
-    dest
-}
-
-fn show_offline_page(app: &AppHandle) {
-    let path = ensure_offline_page();
-    let url = format!("file://{}", path.display());
-    crash_log::warn(format!("showing offline page at {url}"));
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.eval(&format!("location.href = {}", serde_json::json!(url)));
-    }
-}
 
 fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wry>> {
-    let rev = revision_label(&state.services.app_root);
-    let follow = follow_enabled(&state.services.bridge_state);
+    let rev = revision_label(&state.app_root);
+    let follow = follow_enabled(&state.bridge_state);
 
     let shop_home = MenuItem::with_id(app, "shop_home", "Shop home", true, Some("Alt+Home"))?;
     let back = MenuItem::with_id(app, "back", "Back", true, Some("Alt+Left"))?;
@@ -802,7 +1238,8 @@ fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wr
         true,
         Some("CmdOrCtrl+S"),
     )?;
-    let quit = PredefinedMenuItem::quit(app, Some("Quit"))?;
+    // The predefined Quit item does nothing on Linux.
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, Some("CmdOrCtrl+Q"))?;
 
     let shop = Submenu::with_items(
         app,
@@ -838,7 +1275,7 @@ fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wr
         MenuItem::with_id(app, "labels_restart", "Restart Labels service", true, None::<&str>)?;
     let labels_menu = Submenu::with_items(app, "Labels", true, &[&labels_status, &labels_restart])?;
 
-    let rev_item = MenuItem::with_id(app, "revision", &rev, true, None::<&str>)?;
+    let rev_item = MenuItem::with_id(app, "revision", &rev, false, None::<&str>)?;
     let check_updates =
         MenuItem::with_id(app, "check_updates", "Check for updates", true, None::<&str>)?;
     let follow_item = CheckMenuItem::with_id(
@@ -923,16 +1360,23 @@ fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wr
         ],
     )?;
 
+    // The predefined items for these do nothing on Windows and Linux.
+    let zoom_reset =
+        MenuItem::with_id(app, "zoom_reset", "Actual Size", true, Some("CmdOrCtrl+0"))?;
+    let zoom_in = MenuItem::with_id(app, "zoom_in", "Zoom In", true, Some("CmdOrCtrl+="))?;
+    let zoom_out = MenuItem::with_id(app, "zoom_out", "Zoom Out", true, Some("CmdOrCtrl+-"))?;
+    let fullscreen =
+        MenuItem::with_id(app, "fullscreen", "Toggle Full Screen", true, Some("F11"))?;
     let view = Submenu::with_items(
         app,
         "View",
         true,
         &[
-            &PredefinedMenuItem::actual_size(app, None)?,
-            &PredefinedMenuItem::zoom_in(app, None)?,
-            &PredefinedMenuItem::zoom_out(app, None)?,
+            &zoom_reset,
+            &zoom_in,
+            &zoom_out,
             &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::fullscreen(app, None)?,
+            &fullscreen,
         ],
     )?;
 
@@ -956,37 +1400,46 @@ fn build_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wr
     Menu::with_items(app, &[&shop, &labels_menu, &settings, &edit, &view, &help])
 }
 
-pub(crate) fn do_lock_shop(app: &AppHandle, source: &str) {
-    if let Some(session) = read_session() {
-        lock_latch::set_latch(source, &session::session_id(&session));
-        let token = session.token.clone();
-        tauri::async_runtime::spawn(async move {
-            shop_api::revoke_widget_session(&token).await;
-        });
-    } else {
-        lock_latch::set_latch(source, "");
-        let _ = clear_session();
+/// Electron `openFirefoxSignedIn`.
+async fn open_firefox_signed_in(app: AppHandle) {
+    const TITLE: &str = "Open in Firefox";
+    if read_session().is_none() {
+        recover_shared_session(app.clone()).await;
     }
-    navigate_shop(app, &format!("{SHOP_BASE}/unlock"));
-    hang_watchdog::mark(format!("lock_shop via {source}"));
+    let Some(session) = read_session() else {
+        ui_dialog::info(
+            &app,
+            TITLE,
+            "Unlock the shop first\n\nSign in on the unlock screen in this window, then choose Open in Firefox signed in again.",
+        );
+        return;
+    };
+    let reason = match shop_api::request_firefox_handoff(&session.token).await {
+        Ok(url) => match open::sign_in_link(&url) {
+            Ok(()) => return,
+            Err(err) => err.to_string(),
+        },
+        Err(shop_api::ShopApiError::Http(429, _)) => {
+            ui_dialog::warn(
+                &app,
+                TITLE,
+                "Could not open Firefox signed in\n\nFirefox was opened signed in several times in the last minute. Wait a minute and try again.",
+            );
+            return;
+        }
+        Err(err) => err.to_string(),
+    };
+    ui_dialog::warn(
+        &app,
+        TITLE,
+        format!("Could not open Firefox signed in\n\nCheck that Firefox is installed and this computer is online, then try again.\n\n{reason}"),
+    );
 }
 
-fn want_global_shortcut() -> bool {
-    if std::env::var("BF_SKIP_GLOBAL_SHORTCUT")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
-        return false;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        return std::env::var_os("DISPLAY").is_some()
-            || std::env::var_os("WAYLAND_DISPLAY").is_some();
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        true
-    }
+pub(crate) fn do_lock_shop(app: &AppHandle, source: &str) {
+    shop_api::lock_local_session(source);
+    show_locked_window(app);
+    hang_watchdog::mark(format!("lock_shop via {source}"));
 }
 
 fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
@@ -1022,7 +1475,7 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
                         app,
                         "Downloads",
                         format!(
-                            "Shop file downloads save to:\n\n{}\n\nCmd/Ctrl+S opens this folder after the first download.",
+                            "Tools asks where to save each file. After the first download, Ctrl+S opens its folder.\n\n{}",
                             folder.display()
                         ),
                     );
@@ -1039,31 +1492,41 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
                 let _ = win.eval("history.forward()");
             }
         }
-        "reload" | "hard_reload" => {
+        "reload" => reload_shop(app),
+        "hard_reload" => hard_reload_shop(app),
+        "quit" => app.exit(0),
+        "zoom_reset" => zoom(app, None),
+        "zoom_in" => zoom(app, Some(1)),
+        "zoom_out" => zoom(app, Some(-1)),
+        "fullscreen" => {
             if let Some(win) = app.get_webview_window("main") {
-                let _ = win.eval("location.reload(true)");
+                let full = win.is_fullscreen().unwrap_or(false);
+                let _ = win.set_fullscreen(!full);
             }
         }
         "check_site" => prompt_site_update_if_changed(app.clone(), true),
         "lock_shop" => do_lock_shop(app, "menu"),
-        "check_updates" => check_for_updates(app.clone(), app.state::<AppState>()),
+        "check_updates" => prompt_shell_update(app.clone(), true),
         "pirate_idle" => {
             let next = !read_pirate_idle_enabled();
-            pirate_idle_pref_set(app.clone(), next);
+            set_pirate_idle(app.clone(), next);
         }
         "pirate_launch" => {
-            let _ = app.emit("shell://launch-pirate", ());
+            launch_pirate(app);
         }
         "pirate_board" => {
             let app2 = app.clone();
             tauri::async_runtime::spawn(async move {
-                match pirate_board_submit(PirateRunPayload {
-                    run: serde_json::json!({}),
-                })
-                .await
-                {
-                    Ok(body) => ui_dialog::info(&app2, "Pirate leaderboard", body.to_string()),
-                    Err(err) => ui_dialog::warn(&app2, "Pirate leaderboard", err),
+                let board = pirate_board::board(None).await;
+                let text = format!(
+                    "Pirate leaderboard · Tools {}\n\n{}",
+                    package_version(),
+                    pirate_board::detail(&board)
+                );
+                if board["ok"] == true || board["error"] == "locked" {
+                    ui_dialog::info(&app2, "Pirate leaderboard", text);
+                } else {
+                    ui_dialog::warn(&app2, "Pirate leaderboard", text);
                 }
             });
         }
@@ -1110,9 +1573,9 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
                 app,
                 "Prefer Tauri shell",
                 if next {
-                    "Marker set. Next Tools launch (via shop-desktop launcher) prefers Tauri when Cap’n cutover is ready. Electron remains default until then."
+                    "The next start of Black Forest Tools opens this version (Tauri)."
                 } else {
-                    "Prefer marker cleared — launcher stays on Electron."
+                    "The next start of Black Forest Tools opens the Electron version."
                 },
             );
         }
@@ -1121,27 +1584,24 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
             ui_dialog::info(
                 app,
                 "Prefer Tauri shell",
-                "Prefer marker cleared — Electron remains the shipping default.",
+                "The next start of Black Forest Tools opens the Electron version.",
             );
         }
         "labels_status" => {
-            let detail = {
-                let labels = state.labels.read();
-                format!(
-                    "ok={} owned={} adopted={}\n{}\n{}\n{}\nbridge=:{}",
-                    labels.ok,
-                    labels.owned,
-                    labels.adopted,
-                    labels.url,
-                    labels.reason,
-                    labels_native::describe_native_status(),
-                    desk_bridge::bridge_port()
-                )
-            };
-            ui_dialog::info(app, "Labels service", detail);
+            let labels = state.labels.read().clone();
+            let app2 = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let (running, labels) = labels::look_again(labels).await;
+                let text = labels::status_text(running, &labels);
+                if running {
+                    ui_dialog::info(&app2, "Labels service", text);
+                } else {
+                    ui_dialog::warn(&app2, "Labels service", text);
+                }
+            });
         }
         "labels_restart" => {
-            let app_root = state.services.app_root.clone();
+            let app_root = state.app_root.clone();
             let app2 = app.clone();
             tauri::async_runtime::spawn(async move {
                 hang_watchdog::mark("labels_restart");
@@ -1154,75 +1614,40 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
                     Ok(h) => h,
                     Err(_) => {
                         hang_watchdog::mark("labels_restart TIMEOUT");
-                        LabelsHandle {
-                            ok: false,
-                            owned: false,
-                            adopted: false,
-                            port: labels::labels_port(),
-                            url: labels::labels_url(labels::labels_port()),
-                            reason: "Labels restart timed out (35s) — fail-soft.".into(),
-                            pid: None,
-                        }
+                        services::labels_down("Labels restart timed out (35s) — fail-soft.")
                     }
                 };
                 if let Some(st) = app2.try_state::<AppState>() {
                     *st.labels.write() = handle.clone();
                 }
-                ui_dialog::info(&app2, "Labels service", handle.reason);
+                crash_log::info(format!("labels restart: {}", handle.reason));
+                ui_dialog::info(&app2, "Labels service", labels::restart_text(&handle));
             });
         }
         "follow_mode" => {
-            let next = !follow_enabled(&state.services.bridge_state);
-            set_follow_enabled(&state.services.bridge_state, next);
+            let next = !follow_enabled(&state.bridge_state);
+            set_follow_enabled(&state.bridge_state, next);
         }
         "open_logs" => open_logs_folder(app),
         "about" => {
+            // Electron `aboutDetail`.
             let detail = format!(
-                "Black Forest Tools (Tauri)\n{}\n\nElectron remains the shipping default until Cap’n enables the prefer-tauri-shell hop.\nPrefer marker: {}\nDesk bridge :{} (side-by-side {}) · Labels :{} · pirate deferred.\nCrash log: {}\nHang log: {}",
-                revision_label(&state.services.app_root),
-                if prefer_tauri::is_prefer() { "ON" } else { "off" },
-                desk_bridge::bridge_port(),
-                if desk_bridge::side_by_side_enabled() {
-                    "on"
+                "{} · Tauri\n\nThe Black Forest Automotive shop, in its own window.\nThe book, the lot, notes, parts, and crew are the live shop site: nothing is stored in this app, and the site updates by itself.\n\nSigning in here also signs in the Shop Widgets and Black Forest Desk on this computer. Shop → Lock shop locks them all.\n{}",
+                revision_label(&state.app_root),
+                if state.labels.read().ok {
+                    "Repair order labels print through the Labels service, which is running."
                 } else {
-                    "off / cutover"
-                },
-                labels::labels_port(),
-                crash_log::log_path().display(),
-                hang_watchdog::hang_log_path().display()
+                    "Repair order labels print through the Labels service. It is not running: choose Labels → Restart Labels service."
+                }
             );
-            ui_dialog::info(app, "About Black Forest Tools", detail);
+            let app2 = app.clone();
+            ui_dialog::about(app, detail, move || prompt_shell_update(app2, true));
         }
         "open_firefox" | "open_firefox_help" => {
             let app2 = app.clone();
-            tauri::async_runtime::spawn(async move {
-                if let Some(session) = read_session() {
-                    match shop_api::request_firefox_handoff(&session.token).await {
-                        Ok(url) => {
-                            let _ = open::that(url);
-                        }
-                        Err(err) => {
-                            ui_dialog::warn(
-                                &app2,
-                                "Firefox",
-                                format!("Firefox handoff failed: {err}"),
-                            );
-                        }
-                    }
-                } else {
-                    let _ = open::that(SHOP_BASE);
-                }
-            });
+            tauri::async_runtime::spawn(open_firefox_signed_in(app2));
         }
-        "revision" => {
-            // Alpha revision history click — open commit history for this shell.
-            let url = "https://github.com/BlackForestPorsche/shop-desktop/commits/cursor/tools-tauri-demo-672d";
-            let _ = open::that(url);
-            tray_chrome::notify_best_effort(
-                "Black Forest Tools",
-                &format!("Revision history · {}", revision_label(&state.services.app_root)),
-            );
-        }
+
         _ => {}
     }
 }
@@ -1230,19 +1655,37 @@ fn handle_menu(app: &AppHandle, id: &str, state: &AppState) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Single-instance-ish: try binding bridge early; second copy fails loudly.
-    let mut builder = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--autostart"]),
         ));
-    if want_global_shortcut() {
-        // Fail-soft later if register fails; skip entirely without a display (CI).
-        builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
-    }
     builder
         .setup(|app| {
+            // Electron requestSingleInstanceLock + second-instance deep-link. First of all:
+            // a second copy must not touch ports, services or the login of the first.
+            let handle = app.handle().clone();
+            let argv_shop = single_instance::shop_url_from_argv(std::env::args());
+            match single_instance::claim(argv_shop.as_deref()) {
+                single_instance::ClaimResult::Secondary => {
+                    crash_log::info(
+                        "another Tools Tauri copy owns the window — exiting (Electron second-instance parity)",
+                    );
+                    std::process::exit(0);
+                }
+                single_instance::ClaimResult::Primary => {
+                    let app_si = handle.clone();
+                    single_instance::spawn_listener(move |url| {
+                        if let Some(href) = &url {
+                            navigate_shop(&app_si, href);
+                        }
+                        tray_chrome::show_main(&app_si);
+                    });
+                }
+            }
+            desk_bridge::decide_ports_once();
             let mem = mem_gate::snapshot();
             hang_watchdog::start(format!(
                 "boot bridge=:{} labels=:{} side_by_side={} {}",
@@ -1278,27 +1721,6 @@ pub fn run() {
                 pirate_mig.sound.is_some()
             ));
 
-            if want_global_shortcut() {
-                use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
-                // Electron parity: lock even when Tools is unfocused (second monitor).
-                match app.global_shortcut().on_shortcut(
-                    "CmdOrCtrl+Shift+L",
-                    |app, _shortcut, event| {
-                        if event.state == ShortcutState::Pressed {
-                            do_lock_shop(app, "global-shortcut");
-                        }
-                    },
-                ) {
-                    Ok(()) => hang_watchdog::mark("global shortcut CmdOrCtrl+Shift+L registered"),
-                    Err(err) => {
-                        crash_log::warn(format!(
-                            "global shortcut register failed (menu accelerator still works): {err}"
-                        ));
-                    }
-                }
-            }
-
-            let handle = app.handle().clone();
             // Cap’n: demo/cutover must not steal login. Keep OS autostart off unless
             // Settings → enable wrote userEnabled (or BF_TAURI_KEEP_AUTOSTART=1).
             {
@@ -1314,23 +1736,12 @@ pub fn run() {
                     hang_watchdog::mark("autostart policy: disabled (Electron default posture)");
                 }
             }
-            hang_watchdog::mark("setup block_on start_core_services_bounded");
-            let services = tauri::async_runtime::block_on(start_core_services_bounded())?;
-            hang_watchdog::mark("setup services returned");
-            crash_log::info(format!(
-                "services up revision={} bridge={} labels_ok={} labels_url={} labels_reason={}",
-                revision_label(&services.app_root),
-                services
-                    .bridge
-                    .as_ref()
-                    .map(|b| format!(":{}", b.port))
-                    .unwrap_or_else(|| "down".into()),
-                services.labels.ok,
-                services.labels.url,
-                services.labels.reason
-            ));
-            let labels = parking_lot::RwLock::new(services.labels.clone());
-            let state = AppState { services, labels };
+            let state = AppState {
+                app_root: labels::resolve_app_root(),
+                bridge_state: services::bridge_state_with_follow_pref(),
+                bridge: Default::default(),
+                labels: parking_lot::RwLock::new(services::labels_down("Labels is starting.")),
+            };
             let menu = build_menu(&handle, &state)?;
             app.set_menu(menu)?;
             app.manage(state);
@@ -1339,42 +1750,21 @@ pub fn run() {
                 crash_log::warn(format!("tray unavailable: {err}"));
             }
 
-            // Electron requestSingleInstanceLock + second-instance deep-link.
-            let argv_shop = single_instance::shop_url_from_argv(std::env::args());
-            match single_instance::claim(argv_shop.as_deref()) {
-                single_instance::ClaimResult::Secondary => {
-                    crash_log::info(
-                        "another Tools Tauri copy owns the window — exiting (Electron second-instance parity)",
-                    );
-                    std::process::exit(0);
-                }
-                single_instance::ClaimResult::Primary => {
-                    let app_si = handle.clone();
-                    single_instance::spawn_listener(move |url| {
-                        if let Some(href) = &url {
-                            navigate_shop(&app_si, href);
-                        }
-                        if let Some(win) = app_si.get_webview_window("main") {
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
-                        }
-                    });
-                }
-            }
             let shop = argv_shop.unwrap_or_else(shop_home_from_env);
 
-            let _ = ensure_offline_page();
-            let downloads_dir = session::session_dir().join("downloads");
-            let _ = std::fs::create_dir_all(&downloads_dir);
+            download_pref::clear_waiting();
+            let app_download = handle.clone();
+            let waiting = parking_lot::Mutex::new(download_pref::Waiting::default());
 
-            // Shop Labels Print hardcodes :8080 — point WebView at Tauri Labels port.
-            let labels_port = labels::labels_port();
+            // Shop Labels Print hardcodes :8080; only a forced LABELS_PORT changes it.
+            let labels_port = labels::page_labels_port();
             let labels_port_js = format!(
                 "window.__BF_LABELS_PORT__={labels_port};window.__BF_LABELS_URL__='http://127.0.0.1:{labels_port}/';"
             );
 
             // Electron browserUserAgent — avoid bare WebKit “bot” fingerprints on shop.
             let browser_ua = browser_user_agent();
+            let app_auth = handle.clone();
             let mut builder = WebviewWindowBuilder::new(
                 app,
                 "main",
@@ -1386,10 +1776,29 @@ pub fn run() {
             .initialization_script(PIRATE_STUB)
             .initialization_script(&labels_port_js)
             .initialization_script(INJECT_JS)
-            .on_navigation(|url| {
+            .on_new_window(new_window_rule(&handle))
+            // Otherwise the page never gets dropped files on Windows.
+            .disable_drag_drop_handler()
+            .on_permission_request(|_, kind| shop_permission(kind))
+            .on_page_load(|win, page| {
+                if page.event() == tauri::webview::PageLoadEvent::Finished {
+                    inject_pirate_later(win.app_handle().clone());
+                }
+            })
+            .on_navigation(move |url| {
                 let raw = url.as_str();
                 match allowlist::classify_url(raw) {
-                    (allowlist::UrlKind::Shop, _) | (allowlist::UrlKind::Auth, _) => true,
+                    (allowlist::UrlKind::Shop, _) => true,
+                    (allowlist::UrlKind::Auth, _) => {
+                        // Sign-in pages never share a window with the shop. Not from in
+                        // here: WebView2 can hang when a window is made in this handler.
+                        let app = app_auth.clone();
+                        let href = raw.to_string();
+                        tauri::async_runtime::spawn(async move {
+                            open_auth_popup(&app, &href);
+                        });
+                        false
+                    }
                     (allowlist::UrlKind::Ignore, _) => true,
                     (allowlist::UrlKind::External, Some(href)) => {
                         crash_log::info(format!("external open {href}"));
@@ -1402,39 +1811,35 @@ pub fn run() {
                     }
                 }
             })
-            .on_download(|_webview, event| {
+            .on_download(move |_webview, event| {
                 use tauri::webview::DownloadEvent;
                 match event {
                     DownloadEvent::Requested { url, destination } => {
-                        let suggested = url
-                            .path_segments()
-                            .and_then(|s| s.last())
-                            .unwrap_or("download")
-                            .to_string();
-                        let dest = download_pref::unique_destination(&suggested);
-                        crash_log::info(format!(
-                            "download requested {} → {}",
-                            url,
-                            dest.display()
-                        ));
-                        *destination = dest;
-                        true
+                        let suggested = download_pref::suggested_name(destination, &url);
+                        crash_log::info(format!("download requested {url}"));
+                        match download_pref::waiting_place(&suggested) {
+                            Ok(place) => {
+                                waiting.lock().add(url.as_str(), place.clone());
+                                *destination = place;
+                                true
+                            }
+                            Err(err) => {
+                                download_failed(&app_download, &err.to_string());
+                                false
+                            }
+                        }
                     }
                     DownloadEvent::Finished { url, path, success } => {
                         crash_log::info(format!(
                             "download finished ok={success} url={url} path={path:?}"
                         ));
-                        if success {
-                            if let Some(p) = path {
-                                download_pref::remember(&p, &url.to_string());
-                                let name = p
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or("download");
-                                tray_chrome::notify_best_effort(
-                                    "Download complete",
-                                    &format!("{name} → {}", download_pref::downloads_dir().display()),
-                                );
+                        let place = waiting.lock().take(url.as_str(), path.as_deref());
+                        if let Some(place) = place {
+                            if success {
+                                ask_where_to_save(&app_download, place, url.to_string());
+                            } else {
+                                download_pref::discard(&place);
+                                download_failed(&app_download, "The shop did not send the whole file.");
                             }
                         }
                         true
@@ -1443,10 +1848,12 @@ pub fn run() {
                 }
             });
 
-            if let Some(bounds) = window_state::load() {
+            let screens = screen_areas(&handle);
+            if let Some(bounds) = window_state::load().filter(|b| window_state::usable(b, &screens)) {
                 builder = builder
                     .inner_size(bounds.width, bounds.height)
-                    .position(bounds.x, bounds.y);
+                    .position(bounds.x, bounds.y)
+                    .maximized(bounds.maximized);
             } else {
                 builder = builder.inner_size(
                     window_state::DEFAULT_WIDTH,
@@ -1454,15 +1861,15 @@ pub fn run() {
                 );
             }
 
+            offline::watch_load(&handle);
             let win = builder.build()?;
             hang_watchdog::mark("webview main built");
-            let _ = ensure_offline_page();
 
             // Electron Follow: Desk POST /v1/follow → silent shop /job?ro=… navigate.
             {
                 let app_follow = handle.clone();
                 if let Some(st) = app.try_state::<AppState>() {
-                    *st.services.bridge_state.on_follow_open.write() =
+                    *st.bridge_state.on_follow_open.write() =
                         Some(std::sync::Arc::new(move |href: String| {
                             navigate_shop(&app_follow, &href);
                             crash_log::info(format!("follow: open {href}"));
@@ -1476,37 +1883,47 @@ pub fn run() {
                 let app_lock = handle.clone();
                 let app_miss = handle.clone();
                 if let Some(st) = app.try_state::<AppState>() {
-                    *st.services.bridge_state.on_published.write() =
+                    *st.bridge_state.on_published.write() =
                         Some(std::sync::Arc::new(move |session: WidgetSession| {
-                            lock_latch::clear_latch();
                             let app = app_pub.clone();
                             tauri::async_runtime::spawn(async move {
                                 exchange_and_inject(app, session.token).await;
                             });
                         }));
-                    *st.services.bridge_state.on_lock.write() =
+                    *st.bridge_state.on_lock.write() =
                         Some(std::sync::Arc::new(move || {
-                            clear_shop_gate_cookies(&app_lock);
-                            navigate_shop(&app_lock, &format!("{SHOP_BASE}/unlock"));
+                            show_locked_window(&app_lock);
                             hang_watchdog::mark("desk bridge on_lock → /unlock");
                         }));
-                    *st.services.bridge_state.on_session_miss.write() =
-                        Some(std::sync::Arc::new(move |_expired: bool| {
-                            let url = webview_url_safe(&app_miss);
-                            if url.contains("/unlock") {
-                                return;
-                            }
-                            let app = app_miss.clone();
-                            tauri::async_runtime::spawn(async move {
-                                if let Some(session) = read_session() {
-                                    exchange_and_inject(app, session.token).await;
-                                } else if let Some(gate) = migrate_login::try_read_electron_gate_cookie()
-                                {
-                                    let _ = inject_gate_cookie(&app, &gate).await;
-                                }
-                            });
+                    *st.bridge_state.on_session_miss.write() =
+                        Some(std::sync::Arc::new(move || {
+                            Box::pin(recover_shared_session(app_miss.clone()))
                         }));
                 }
+            }
+
+            // Not before the callbacks above are set, and not before the window: a slow
+            // Labels start must not keep the shop closed.
+            {
+                let app_services = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = app_services.state::<AppState>();
+                    let started = start_core_services(state.bridge_state.clone()).await;
+                    crash_log::info(format!(
+                        "services up revision={} bridge={} labels_ok={} labels_url={} labels_reason={}",
+                        revision_label(&state.app_root),
+                        started
+                            .bridge
+                            .as_ref()
+                            .map(|b| format!(":{}", b.port))
+                            .unwrap_or_else(|| "down".into()),
+                        started.labels.ok,
+                        started.labels.url,
+                        started.labels.reason
+                    ));
+                    *state.bridge.lock() = started.bridge;
+                    *state.labels.write() = started.labels;
+                });
             }
 
             // Shared widget-session.json watcher (Plasma / other writers).
@@ -1523,11 +1940,11 @@ pub fn run() {
                     },
                     move || {
                         hang_watchdog::mark("session_watch vanish");
-                        clear_shop_gate_cookies(&app_v);
-                        navigate_shop(&app_v, &format!("{SHOP_BASE}/unlock"));
+                        show_locked_window(&app_v);
                     },
                 );
             }
+            watch_shop_sign_in(handle.clone());
 
             // Capture shop stamp after first paint; background Check every 3m (Electron).
             {
@@ -1567,7 +1984,8 @@ pub fn run() {
                         match session_refresh::renew_shared_session_if_due().await {
                             Ok(Some(next)) => {
                                 hang_watchdog::mark("session refresh rotated Bearer");
-                                exchange_and_inject(app_refresh.clone(), next.token).await;
+                                // Only the cookie gets the new end time; the page stays.
+                                exchange_gate(&app_refresh, next.token).await;
                             }
                             Ok(None) => {}
                             Err(err) => {
@@ -1584,7 +2002,10 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     loop {
                         let snap = mem_gate::snapshot();
-                        let _ = pulse_app.emit("shell://mem-pressure", mem_gate::pirate_payload(&snap));
+                        if let Some(win) = shop_window(&pulse_app) {
+                            let level = serde_json::json!(mem_gate::pirate_level(snap.pressure));
+                            call_pirate(&win, &format!("setMemPressure({level})"), 0);
+                        }
                         if matches!(snap.pressure, mem_gate::Pressure::Hard | mem_gate::Pressure::Warn)
                         {
                             hang_watchdog::mark(format!(
@@ -1598,10 +2019,7 @@ pub fn run() {
                 });
             }
 
-            // Defer pirate bundle until after first paint — always-on init script froze logan-a8.
-            // Skip under hard memory/swap pressure (prefer Electron).
             {
-                let win_pirate = win.clone();
                 let app_mem = handle.clone();
                 let boot_mem = mem_gate::snapshot();
                 if matches!(boot_mem.pressure, mem_gate::Pressure::Hard) {
@@ -1618,56 +2036,22 @@ pub fn run() {
                         ),
                     );
                 }
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                    let snap = mem_gate::snapshot();
-                    if mem_gate::should_skip_pirate(&snap) {
-                        hang_watchdog::mark(format!(
-                            "pirate inject skipped (mem-gate); {}",
-                            snap.summary()
-                        ));
-                        return;
-                    }
-                    let enabled = read_pirate_idle_enabled() || pirate_force_inject();
-                    if !enabled {
-                        hang_watchdog::mark("pirate inject skipped (pref off)");
-                        return;
-                    }
-                    hang_watchdog::mark("pirate deferred inject begin");
-                    match win_pirate.eval(PIRATE_BUNDLE) {
-                        Ok(()) => hang_watchdog::mark("pirate deferred inject ok"),
-                        Err(err) => {
-                            hang_watchdog::mark(format!("pirate deferred inject FAIL-SOFT: {err}"));
-                            crash_log::warn(format!("pirate inject failed: {err}"));
-                        }
-                    }
-                });
             }
 
+            let focus_app = handle.clone();
             let persist_win = win.clone();
             win.on_window_event(move |event| {
-                if let tauri::WindowEvent::Moved(pos) = event {
-                    if let Ok(size) = persist_win.inner_size() {
-                        let scale = persist_win.scale_factor().unwrap_or(1.0);
-                        window_state::save(&window_state::WindowBounds {
-                            x: f64::from(pos.x),
-                            y: f64::from(pos.y),
-                            width: f64::from(size.width) / scale,
-                            height: f64::from(size.height) / scale,
-                            maximized: persist_win.is_maximized().unwrap_or(false),
-                        });
+                if matches!(event, tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)) {
+                    remember_window(&persist_win);
+                }
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    if tray_chrome::close_to_tray(&focus_app) {
+                        api.prevent_close();
                     }
                 }
-                if let tauri::WindowEvent::Resized(size) = event {
-                    if let Ok(pos) = persist_win.outer_position() {
-                        let scale = persist_win.scale_factor().unwrap_or(1.0);
-                        window_state::save(&window_state::WindowBounds {
-                            x: f64::from(pos.x),
-                            y: f64::from(pos.y),
-                            width: f64::from(size.width) / scale,
-                            height: f64::from(size.height) / scale,
-                            maximized: persist_win.is_maximized().unwrap_or(false),
-                        });
+                if let tauri::WindowEvent::Focused(true) = event {
+                    if site_update::focus_check_is_due() {
+                        prompt_site_update_if_changed(focus_app.clone(), false);
                     }
                 }
                 if let tauri::WindowEvent::Destroyed = event {
@@ -1679,10 +2063,14 @@ pub fn run() {
             // Boot: shared Bearer exchange, else imported Electron gate cookie.
             let boot_app = handle.clone();
             tauri::async_runtime::spawn(async move {
-                if let Some(session) = read_session() {
+                let before = lock_latch::lock_mark();
+                if lock_latch::still_locked() {
+                    hang_watchdog::mark("boot: desk is locked, waiting for a PIN");
+                    show_locked_window(&boot_app);
+                } else if let Some(session) = read_session() {
                     exchange_and_inject(boot_app, session.token).await;
                 } else if let Some(gate) = imported_gate {
-                    match shop_api::mint_from_gate(&gate).await {
+                    match shop_api::mint_from_gate(&gate, &before).await {
                         Ok(session) => {
                             crash_log::info("minted session from imported Electron gate cookie");
                             exchange_and_inject(boot_app, session.token).await;
@@ -1691,7 +2079,9 @@ pub fn run() {
                             crash_log::warn(format!(
                                 "imported gate mint failed ({err}); injecting cookie only"
                             ));
-                            let _ = inject_gate_cookie(&boot_app, &gate).await;
+                            if !lock_latch::still_locked() {
+                                let _ = inject_gate_cookie(&boot_app, &gate, "").await;
+                            }
                         }
                     }
                 }
@@ -1718,6 +2108,7 @@ pub fn run() {
             pirate_save_import_get,
             tools_revision,
             shell_renderer_error,
+            shop_page_came_up,
             shell_pirate_status,
             pirate_board_submit,
         ])
@@ -1725,9 +2116,91 @@ pub fn run() {
         .expect("error while running Black Forest Tools (Tauri)");
 }
 
+#[cfg(test)]
+mod page_tests {
+    #[test]
+    fn page_script_cannot_read_the_sign_in_cookie() {
+        let cookie = super::gate_cookie_for("v2.1.logan.desk.aa", "2026-12-22T20:00:00.000Z");
+        assert_eq!(cookie.http_only(), Some(true));
+        assert_eq!(cookie.secure(), Some(true));
+        assert_eq!(cookie.expires_datetime().unwrap().unix_timestamp(), 1_797_969_600);
+        assert!(super::gate_cookie_for("x", "").expires_datetime().is_none());
+    }
+
+    #[test]
+    fn an_expired_session_is_only_recovered_once() {
+        use crate::session::{peek_session, write_session, WidgetSession};
+        let _guard = crate::session::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("BF_TOOLS_SESSION_DIR", dir.path());
+        let session = |expires_at: &str| WidgetSession {
+            token: "tok".into(),
+            expires_at: expires_at.into(),
+            person: "logan".into(),
+            role: "desk".into(),
+            login_at: String::new(),
+        };
+        write_session(&session("2020-01-01T00:00:00.000Z")).unwrap();
+        assert!(!super::may_recover_session(true));
+        assert!(peek_session().is_some(), "a page on /unlock changes nothing");
+        assert!(super::may_recover_session(false));
+        assert!(peek_session().is_none());
+        write_session(&session("2099-01-01T00:00:00.000Z")).unwrap();
+        assert!(super::may_recover_session(false));
+        assert!(peek_session().is_some(), "a good session stays");
+        crate::session::clear_session().unwrap();
+        std::env::remove_var("BF_TOOLS_SESSION_DIR");
+    }
+
+    #[test]
+    fn the_shop_may_notify_but_not_listen() {
+        use tauri::webview::{PermissionKind as Kind, PermissionResponse as Answer};
+        assert_eq!(super::shop_permission(Kind::Notifications), Answer::Allow);
+        assert_eq!(super::shop_permission(Kind::ClipboardRead), Answer::Allow);
+        assert_eq!(super::shop_permission(Kind::Microphone), Answer::Deny);
+        assert_eq!(super::shop_permission(Kind::Other), Answer::Default);
+    }
+
+    #[test]
+    fn zoom_steps_match_electron() {
+        assert_eq!(super::zoom_factor(super::zoom_steps(0, Some(2))), 1.2);
+        assert_eq!(super::zoom_steps(5, None), 0);
+        assert!(super::zoom_factor(super::zoom_steps(17, Some(1))) < 5.0);
+        assert!(super::zoom_factor(super::zoom_steps(-15, Some(-1))) > 0.25);
+    }
+
+    #[test]
+    fn the_call_waits_for_the_game() {
+        assert_eq!(
+            super::pirate_call_script("launchGame()", 50),
+            "(function go(n){var c=window.__bfPirateChrome;if(c)c.launchGame();else if(n>0)setTimeout(function(){go(n-1)},100)})(50);"
+        );
+    }
+}
+
 mod open {
-    pub fn that(url: impl AsRef<str>) -> std::io::Result<()> {
+    use std::io;
+
+    /// Only web, mail and phone addresses may leave the app. Anything else
+    /// (file paths, `ms-*:` and other handlers) is refused.
+    pub fn is_openable(raw: &str) -> bool {
+        if raw.chars().any(|c| c.is_control()) {
+            return false;
+        }
+        match url::Url::parse(raw) {
+            Ok(url) => matches!(url.scheme(), "http" | "https" | "mailto" | "tel"),
+            Err(_) => false,
+        }
+    }
+
+    pub fn that(url: impl AsRef<str>) -> io::Result<()> {
         let url = url.as_ref();
+        if !is_openable(url) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "only web, mail and phone addresses can be opened",
+            ));
+        }
         #[cfg(target_os = "linux")]
         {
             std::process::Command::new("xdg-open").arg(url).spawn()?;
@@ -1737,11 +2210,159 @@ mod open {
             std::process::Command::new("open").arg(url).spawn()?;
         }
         #[cfg(target_os = "windows")]
-        {
-            std::process::Command::new("cmd")
-                .args(["/C", "start", "", url])
-                .spawn()?;
-        }
+        shell_open(url)?;
         Ok(())
+    }
+
+    /// Open the one-time sign-in link. Linux shows a command line to every account, so
+    /// the browser gets a page that only this user can read (like src/sign-in-page.js).
+    #[cfg(target_os = "linux")]
+    pub fn sign_in_link(url: &str) -> io::Result<()> {
+        use std::process::Command;
+        let page = write_sign_in_page(url)?;
+        let opened = Command::new("firefox")
+            .arg("--new-tab")
+            .arg(&page)
+            .spawn()
+            .or_else(|_| Command::new("xdg-open").arg(&page).spawn());
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            let _ = std::fs::remove_file(page);
+        });
+        opened.map(|_| ())
+    }
+
+    /// Firefox if it is installed (Electron `firefoxLaunchPlan`), else the normal browser.
+    #[cfg(not(target_os = "linux"))]
+    pub fn sign_in_link(url: &str) -> io::Result<()> {
+        if !is_openable(url) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad sign-in link"));
+        }
+        let firefox = windows_firefox(&|key| std::env::var(key).ok())
+            .into_iter()
+            .find(|path| std::path::Path::new(path).is_file());
+        match firefox.map(|path| std::process::Command::new(path).args(["--new-tab", url]).spawn()) {
+            Some(Ok(_)) => Ok(()),
+            _ => that(url),
+        }
+    }
+
+    /// Where Firefox can be installed on Windows.
+    #[cfg(any(not(target_os = "linux"), test))]
+    fn windows_firefox(env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+        let local = env("LOCALAPPDATA");
+        [
+            env("ProgramFiles"),
+            env("ProgramFiles(x86)"),
+            env("ProgramW6432"),
+            local.clone(),
+            local.map(|dir| format!("{dir}\\Programs")),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| format!("{dir}\\Mozilla Firefox\\firefox.exe"))
+        .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_sign_in_page(url: &str) -> io::Result<std::path::PathBuf> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        if !is_openable(url) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad sign-in link"));
+        }
+        let href = url
+            .replace('&', "&#38;")
+            .replace('"', "&#34;")
+            .replace('<', "&#60;")
+            .replace('>', "&#62;");
+        let html = format!(
+            "<!doctype html>\n<meta charset=\"utf-8\">\n\
+             <meta name=\"referrer\" content=\"no-referrer\">\n\
+             <meta http-equiv=\"refresh\" content=\"0;url={href}\">\n\
+             <title>Black Forest Shop</title>\n<p><a href=\"{href}\">Open the shop</a></p>\n"
+        );
+        let mut id = [0u8; 8];
+        getrandom::getrandom(&mut id).map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))?;
+        let name = format!("blackforest-sign-in-{}.html", hex::encode(id));
+        // Snap and Flatpak browsers can read Downloads, but not hidden folders.
+        let mut last = io::Error::new(io::ErrorKind::NotFound, "no home folder");
+        for dir in [dirs::download_dir(), dirs::home_dir()].into_iter().flatten() {
+            let path = dir.join(&name);
+            let written = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .and_then(|mut file| file.write_all(html.as_bytes()));
+            match written {
+                Ok(()) => return Ok(path),
+                Err(err) => last = err,
+            }
+        }
+        Err(last)
+    }
+
+    /// Hand the address to the default browser as data. `cmd /C start` reads
+    /// `&` and `|` in it as command separators, so no command line is used.
+    #[cfg(target_os = "windows")]
+    fn shell_open(url: &str) -> io::Result<()> {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let result = unsafe {
+            ShellExecuteW(
+                HWND::default(),
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        // ShellExecuteW reports success with any value above 32.
+        if result.0 as usize > 32 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{is_openable, windows_firefox};
+
+        #[test]
+        fn firefox_is_looked_for_where_windows_installs_it() {
+            let env = |key: &str| match key {
+                "ProgramFiles" => Some("C:\\Program Files".to_string()),
+                "LOCALAPPDATA" => Some("C:\\Local".to_string()),
+                _ => None,
+            };
+            assert_eq!(
+                windows_firefox(&env),
+                [
+                    "C:\\Program Files\\Mozilla Firefox\\firefox.exe",
+                    "C:\\Local\\Mozilla Firefox\\firefox.exe",
+                    "C:\\Local\\Programs\\Mozilla Firefox\\firefox.exe",
+                ]
+            );
+        }
+
+        #[test]
+        fn only_web_mail_and_phone_addresses_open() {
+            assert!(is_openable("https://example.com/?a=1&b=2"));
+            assert!(is_openable("http://example.com/"));
+            assert!(is_openable("mailto:parts@example.com"));
+            assert!(is_openable("tel:+15035550100"));
+            assert!(!is_openable("file:///C:/Windows/System32/calc.exe"));
+            assert!(!is_openable("ms-settings:display"));
+            assert!(!is_openable("calc.exe"));
+            assert!(!is_openable("https://example.com/\n&calc"));
+        }
     }
 }

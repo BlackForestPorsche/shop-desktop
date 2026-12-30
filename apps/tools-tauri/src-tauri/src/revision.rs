@@ -67,10 +67,9 @@ pub fn revision_label(app_root: &Path) -> String {
 /// Demo update check: compare local tip to `origin/HEAD` via `git rev-parse` when available.
 pub fn check_git_update(app_root: &Path) -> String {
     let local = read_git_tip(app_root).unwrap_or_else(|| "(no git tip)".into());
-    let output = std::process::Command::new("git")
-        .args(["rev-parse", "origin/main"])
-        .current_dir(app_root)
-        .output();
+    let mut git = std::process::Command::new("git");
+    git.args(["rev-parse", "origin/main"]).current_dir(app_root);
+    let output = crate::process_timeout::hide_window(&mut git).output();
     match output {
         Ok(out) if out.status.success() => {
             let remote = String::from_utf8_lossy(&out.stdout).trim().to_string();

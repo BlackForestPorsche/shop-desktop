@@ -48,9 +48,10 @@ pub fn electron_userdata_candidates() -> Vec<PathBuf> {
         "BlackForestTools",
     ];
     if cfg!(windows) {
-        if let Some(local) = dirs::data_local_dir() {
+        // Electron keeps its data in the roaming folder.
+        for dir in [dirs::config_dir(), dirs::data_local_dir()].into_iter().flatten() {
             for name in names {
-                out.push(local.join(name));
+                out.push(dir.join(name));
             }
         }
     } else {
@@ -82,7 +83,11 @@ fn cookie_db_candidates() -> Vec<PathBuf> {
 
 /// Returns bf_shop_gate if sqlite3 can read plaintext or decrypt Linux OSCrypt.
 /// Never logs the cookie value.
+/// Never used after an explicit Lock: that needs the PIN again.
 pub fn try_read_electron_gate_cookie() -> Option<String> {
+    if crate::lock_latch::read_latch().is_some() {
+        return None;
+    }
     let dbs: Vec<PathBuf> = cookie_db_candidates()
         .into_iter()
         .filter(|p| p.is_file())
@@ -122,9 +127,9 @@ fn copy_cookie_db(db: &Path) -> Option<PathBuf> {
 fn query_gate_cookie(db: &Path) -> Option<String> {
     let tmp = copy_cookie_db(db)?;
     let sql = "SELECT value FROM cookies WHERE name='bf_shop_gate' AND host_key LIKE '%blackforestautomotive.com%' AND length(value)>0 LIMIT 1;";
-    let out = Command::new("sqlite3")
+    let out = crate::process_timeout::hide_window(Command::new("sqlite3")
         .arg(tmp.to_string_lossy().as_ref())
-        .arg(sql)
+        .arg(sql))
         .output()
         .ok();
     let _ = fs::remove_file(&tmp);
@@ -143,9 +148,9 @@ fn query_gate_cookie(db: &Path) -> Option<String> {
 fn query_encrypted_gate_cookie(db: &Path) -> Option<String> {
     let tmp = copy_cookie_db(db)?;
     let sql = "SELECT hex(encrypted_value) FROM cookies WHERE name='bf_shop_gate' AND host_key LIKE '%blackforestautomotive.com%' AND length(encrypted_value)>3 LIMIT 1;";
-    let out = Command::new("sqlite3")
+    let out = crate::process_timeout::hide_window(Command::new("sqlite3")
         .arg(tmp.to_string_lossy().as_ref())
-        .arg(sql)
+        .arg(sql))
         .output()
         .ok();
     let _ = fs::remove_file(&tmp);
@@ -435,13 +440,8 @@ pub fn cookie_db_present() -> bool {
 pub fn ensure_login_migration() -> (MigrationRecord, Option<String>) {
     if let Ok(text) = fs::read_to_string(marker_path()) {
         if let Ok(existing) = serde_json::from_str::<MigrationRecord>(&text) {
-            // Re-try cookie import only if we never got a gate and still have no session.
-            let gate = if !existing.imported_gate_cookie && read_session().is_none() {
-                try_read_electron_gate_cookie()
-            } else {
-                None
-            };
-            return (existing, gate);
+            // The import is a one-time hop. Later starts use the shared session or the PIN.
+            return (existing, None);
         }
     }
     let had = read_session().is_some();

@@ -58,29 +58,19 @@ pub fn shop_origin_allowed(page_url: &str) -> bool {
     };
     let allow = allowed_origins();
     allow.iter().any(|a| {
-        let a = a.trim_end_matches('/');
-        origin == a || origin.starts_with(&format!("{a}/")) || page_url.starts_with(a)
+        // The same host, with or without a port. Not a plain prefix: that would also
+        // match a longer host name such as shop.example.com.evil.example.
+        match origin.strip_prefix(a.trim_end_matches('/')) {
+            Some(rest) => rest.is_empty() || rest.starts_with(':'),
+            None => false,
+        }
     })
 }
 
+/// Only the exact Google sign-in hosts. Other Google domains also serve files that
+/// anybody can upload, so they open in the normal browser.
 fn is_auth_host(host: &str) -> bool {
-    let host = host.to_ascii_lowercase();
-    if host == "accounts.youtube.com" {
-        return true;
-    }
-    if host == "google.com" || host.ends_with(".google.com") {
-        return true;
-    }
-    if host == "googleapis.com" || host.ends_with(".googleapis.com") {
-        return true;
-    }
-    if host == "gstatic.com" || host.ends_with(".gstatic.com") {
-        return true;
-    }
-    if host == "googleusercontent.com" || host.ends_with(".googleusercontent.com") {
-        return true;
-    }
-    false
+    matches!(host, "accounts.google.com" | "accounts.youtube.com")
 }
 
 /// Electron `classifyUrl` — shop stays in WebView; auth allowed; external opens OS.
@@ -123,14 +113,6 @@ pub fn classify_url(raw: &str) -> (UrlKind, Option<String>) {
     (UrlKind::External, Some(url.to_string()))
 }
 
-/// Navigation targets the shell will load in the main WebView (shop + auth + offline).
-pub fn navigation_allowed(page_url: &str) -> bool {
-    match classify_url(page_url).0 {
-        UrlKind::Shop | UrlKind::Auth | UrlKind::Ignore => true,
-        UrlKind::External => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,11 +122,13 @@ mod tests {
         assert!(shop_origin_allowed(
             "https://shop.blackforestautomotive.com/unlock"
         ));
-        assert!(navigation_allowed(
-            "https://shop.blackforestautomotive.com/job?ro=1"
-        ));
         assert!(!shop_origin_allowed("https://evil.example/phish"));
-        assert!(!navigation_allowed("https://evil.example/phish"));
+        assert!(!shop_origin_allowed(
+            "https://shop.blackforestautomotive.com.evil.example/"
+        ));
+        assert!(!shop_origin_allowed("https://accounts.google.com/"));
+        assert!(shop_origin_allowed("http://127.0.0.1:3000/"));
+        assert!(classify_url("https://evil.example/phish").0 == UrlKind::External);
     }
 
     #[test]
@@ -159,7 +143,14 @@ mod tests {
         );
         assert_eq!(classify_url("mailto:parts@example.com").0, UrlKind::External);
         assert_eq!(classify_url("https://example.com/x").0, UrlKind::External);
-        assert!(navigation_allowed("https://accounts.google.com/"));
-        assert!(!navigation_allowed("https://example.com/x"));
+        for other in [
+            "https://drive.google.com/file/d/x",
+            "https://storage.googleapis.com/bucket/page.html",
+            "https://x.googleusercontent.com/page.html",
+            "https://accounts.google.com.example.com/",
+        ] {
+            assert_eq!(classify_url(other).0, UrlKind::External, "{other}");
+        }
+        assert!(classify_url("https://example.com/x").0 == UrlKind::External);
     }
 }

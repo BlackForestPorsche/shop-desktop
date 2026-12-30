@@ -101,9 +101,9 @@ fn has_shop_desktop_remote(root: &Path) -> bool {
             return false;
         }
     }
-    let out = Command::new("git")
-        .args(["-C", &root.to_string_lossy(), "remote", "get-url", "origin"])
-        .output();
+    let mut git = Command::new("git");
+    git.args(["-C", &root.to_string_lossy(), "remote", "get-url", "origin"]);
+    let out = crate::process_timeout::hide_window(&mut git).output();
     match out {
         Ok(o) if o.status.success() => {
             let url = String::from_utf8_lossy(&o.stdout);
@@ -125,7 +125,7 @@ fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
     ]);
     cmd.args(args);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
-    let out = cmd.output().map_err(|e| e.to_string())?;
+    let out = crate::process_timeout::hide_window(&mut cmd).output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
