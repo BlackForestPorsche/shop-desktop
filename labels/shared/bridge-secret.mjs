@@ -38,7 +38,6 @@ export function labelsRouteNeedsSecret(method, pathname) {
   );
 }
 
-
 /** True when the request carries this user's bridge secret. No secret on disk means no. */
 export function hasBridgeSecret(req, file) {
   const presented = Buffer.from(String(req.headers["x-blackforest-bridge-secret"] || ""));
