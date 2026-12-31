@@ -1758,8 +1758,12 @@ pub fn run() {
 
             // Shop Labels Print hardcodes :8080; only a forced LABELS_PORT changes it.
             let labels_port = labels::page_labels_port();
+            // Shop Print stays live: the page fetch wrapper attaches this, and the secret is
+            // not logged. The shop page can still read the initialization value.
+            let labels_secret = serde_json::to_string(&desk_bridge::ensure_bridge_secret())
+                .unwrap_or_else(|_| "\"\"".into());
             let labels_port_js = format!(
-                "window.__BF_LABELS_PORT__={labels_port};window.__BF_LABELS_URL__='http://127.0.0.1:{labels_port}/';"
+                "window.__BF_LABELS_PORT__={labels_port};window.__BF_LABELS_URL__='http://127.0.0.1:{labels_port}/';window.__BF_LABELS_SECRET__={labels_secret};"
             );
 
             // Electron browserUserAgent — avoid bare WebKit “bot” fingerprints on shop.

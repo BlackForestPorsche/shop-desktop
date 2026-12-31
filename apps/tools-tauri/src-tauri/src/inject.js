@@ -29,6 +29,35 @@
     return /shop\.blackforestautomotive\.com/i.test(String(url || ""));
   }
 
+  function isLabelsApi(url) {
+    try {
+      const parsed = new URL(String(url || ""), "http://127.0.0.1");
+      const host = parsed.hostname.replace(/^\[|\]$/g, "");
+      const port = Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
+      return (
+        (host === "127.0.0.1" || host === "localhost" || host === "::1") &&
+        port === LABELS_PORT &&
+        parsed.pathname.startsWith("/api/")
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /** Shop Print in this window sends the local Labels secret. Never logs it. */
+  function withLabelsSecret(input, init) {
+    const url = requestUrl(input);
+    if (!isLabelsApi(url)) return [input, init];
+    const secret = String(window.__BF_LABELS_SECRET__ || "");
+    if (!secret) return [input, init];
+    const headers = new Headers((init && init.headers) || (input && input.headers) || undefined);
+    headers.set("x-blackforest-bridge-secret", secret);
+    if (typeof input === "string" || !input) {
+      return [input, { ...(init || {}), headers }];
+    }
+    return [new Request(input, { ...(init || {}), headers }), undefined];
+  }
+
   function bodyText(body) {
     if (body == null) return "";
     if (typeof body === "string") return body;
@@ -130,6 +159,9 @@
 
   const originalFetch = window.fetch.bind(window);
   window.fetch = async (...args) => {
+    const signed = withLabelsSecret(args[0], args[1]);
+    args[0] = signed[0];
+    if (signed[1] !== undefined) args[1] = signed[1];
     let input = args[0];
     const init = args[1] || {};
     const rewritten = requestUrl(input);
@@ -175,6 +207,12 @@
     return xhrOpen.call(this, method, rewritten, ...rest);
   };
   XMLHttpRequest.prototype.send = function (...args) {
+    try {
+      if (isLabelsApi(this.__bfUrl)) {
+        const secret = String(window.__BF_LABELS_SECRET__ || "");
+        if (secret) this.setRequestHeader("x-blackforest-bridge-secret", secret);
+      }
+    } catch (_) {}
     try {
       maybeUnlockCreds(this.__bfUrl, this.__bfMethod, args[0]);
     } catch (_) {}

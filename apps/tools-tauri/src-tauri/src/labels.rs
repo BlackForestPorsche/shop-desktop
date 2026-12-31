@@ -166,67 +166,13 @@ pub async fn is_our_labels(url: &str) -> bool {
         answer["proof"].as_str().map(str::to_string)
     };
     let expected = crate::bridge_proof::labels_proof(&secret, address, &nonce);
-    if !secret.is_empty()
+    !secret.is_empty()
         && proof.await.is_some_and(|proof| crate::bridge_proof::same_text(&proof, &expected))
-    {
-        return true;
-    }
-    // Also accepts a Labels from before the proof, such as labels.service.
-    let port = address.rsplit_once(':').and_then(|(_, port)| port.parse().ok());
-    port.is_some_and(port_is_mine) && probe_labels(url).await
-}
-
-/// Linux: every program that listens where 127.0.0.1:<port> leads belongs to this user.
-fn port_is_mine(port: u16) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let read = |file| fs::read_to_string(file).unwrap_or_default();
-        return fs::metadata("/proc/self").is_ok_and(|own| {
-            only_listener(port, own.uid(), &read("/proc/net/tcp"), &read("/proc/net/tcp6"))
-        });
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = port;
-        false
-    }
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn only_listener(port: u16, uid: u32, tcp: &str, tcp6: &str) -> bool {
-    let suffix = format!(":{port:04X}");
-    let owners = |table: &str, v6: bool| -> Vec<Option<u32>> {
-        table
-            .lines()
-            .map(|line| line.split_whitespace().collect::<Vec<_>>())
-            .filter(|row| row.len() > 7 && row[3] == "0A" && row[1].ends_with(&suffix))
-            .filter(|row| !v6 || row[1].trim_end_matches(&suffix).bytes().all(|b| b == b'0'))
-            .map(|row| row[7].parse().ok())
-            .collect()
-    };
-    let all = [owners(tcp, false), owners(tcp6, true)].concat();
-    !all.is_empty() && all.iter().all(|owner| *owner == Some(uid))
 }
 
 #[cfg(test)]
 mod port_tests {
     use super::*;
-
-    #[test]
-    fn the_port_is_mine_only_when_every_listener_is() {
-        let row = |local: &str, state: &str, uid: u32| {
-            format!("  sl  local_address\n   0: {local} 00000000:0000 {state} 00000000:00000000 00:00000000 00000000  {uid}  0 12345 1\n")
-        };
-        let v4 = "0100007F:1F90";
-        let any6 = format!("{}:1F90", "0".repeat(32));
-        assert!(only_listener(8080, 1000, &row(v4, "0A", 1000), ""));
-        assert!(!only_listener(8080, 1000, &row(v4, "0A", 1001), ""));
-        assert!(!only_listener(8080, 1000, &row(v4, "06", 1000), ""));
-        assert!(!only_listener(8081, 1000, &row(v4, "0A", 1000), ""));
-        assert!(!only_listener(8080, 1000, &row(v4, "0A", 1000), &row(&any6, "0A", 1001)));
-        assert!(!only_listener(8080, 1000, "", ""));
-    }
 
     #[tokio::test]
     async fn our_labels_proves_itself_for_its_own_port_only() {
