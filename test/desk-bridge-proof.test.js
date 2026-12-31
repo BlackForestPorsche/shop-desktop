@@ -118,13 +118,13 @@ test("Desk gets the session with a signed request, and the reply is signed too",
 test("the secret itself works until the last step turns it off", async () => {
   const send = (address) =>
     fetch(`http://${address}/v1/widget-session`, { headers: { "x-blackforest-bridge-secret": SECRET } });
-  await withBridge({}, async (address) => assert.equal((await send(address)).status, 200));
+  await withBridge({ requireProof: false }, async (address) => assert.equal((await send(address)).status, 200));
   await withBridge({ requireProof: true }, async (address) => {
     assert.equal((await send(address)).status, 401);
     const bearer = await fetch(`http://${address}/v1/widget-session`, { headers: { authorization: `Bearer ${SECRET}` } });
     assert.equal(bearer.status, 401);
   });
-  assert.equal(proofRequired({}), false);
+  assert.equal(proofRequired({}), true);
   assert.equal(proofRequired({ BF_BRIDGE_STRICT: "1" }), true);
   assert.equal(proofRequired({ BF_BRIDGE_STRICT: "0" }), false);
 });
@@ -149,7 +149,7 @@ test("after the last step /health tells only Desk who is signed in", async () =>
     lockInfo: () => ({ locked: false, lockedAt: 5 }),
   };
   const read = async (address) => (await fetch(`http://${address}/health`)).json();
-  await withBridge(opts, async (address) => {
+  await withBridge({ ...opts, requireProof: false }, async (address) => {
     assert.equal((await read(address)).person, "logan");
     assert.equal(misses, 1);
   });

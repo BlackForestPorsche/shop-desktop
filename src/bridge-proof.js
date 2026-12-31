@@ -25,9 +25,9 @@ const NONCE = /^[0-9a-f]{32,64}$/;
 
 /**
  * Last step of the change: true refuses the secret itself and hides who is signed in on
- * /health. Turn it on when every desk has a Desk extension that uses the proof.
+ * /health. Cap’n 2026-12-24: old desks may break until they update.
  */
-const REQUIRE_PROOF = false;
+const REQUIRE_PROOF = true;
 
 function proofRequired(env = process.env) {
   const value = String(env.BF_BRIDGE_STRICT || "").trim();

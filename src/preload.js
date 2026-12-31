@@ -4,6 +4,7 @@ const { contextBridge, ipcRenderer } = require("electron");
 const { mountShellChrome } = require("./shell-chrome");
 const { resolveIdleIntervalMs } = require("./idle-fleet");
 const { looksLikeLockRequest } = require("./lock-detect");
+const { ensureBridgeSecret } = require("./desk-bridge-auth");
 
 contextBridge.exposeInMainWorld("blackForestTools", {
   checkForDesktopUpdates: () => ipcRenderer.invoke("shell:check-updates"),
@@ -17,6 +18,37 @@ function requestUrl(input) {
   } catch {
     return "";
   }
+}
+
+function isLabelsApi(url) {
+  try {
+    const parsed = new URL(String(url || ""), "http://127.0.0.1");
+    const host = parsed.hostname.replace(/^\[|\]$/g, "");
+    return (
+      (host === "127.0.0.1" || host === "localhost" || host === "::1") && parsed.pathname.startsWith("/api/")
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Shop Print in this window sends the local Labels secret. Never logs it. */
+function withLabelsSecret(input, init) {
+  const url = requestUrl(input);
+  if (!isLabelsApi(url)) return [input, init];
+  let secret = "";
+  try {
+    secret = ensureBridgeSecret();
+  } catch {
+    secret = "";
+  }
+  if (!secret) return [input, init];
+  const headers = new Headers((init && init.headers) || (input && input.headers) || undefined);
+  headers.set("x-blackforest-bridge-secret", secret);
+  if (typeof input === "string" || !input) {
+    return [input, { ...(init || {}), headers }];
+  }
+  return [new Request(input, { ...(init || {}), headers }), undefined];
 }
 
 function isShopUrl(url) {
@@ -98,6 +130,9 @@ function maybeReportLockResponse(url, method, text) {
 
 const originalFetch = window.fetch.bind(window);
 window.fetch = async (...args) => {
+  const signed = withLabelsSecret(args[0], args[1]);
+  args[0] = signed[0];
+  if (signed[1] !== undefined) args[1] = signed[1];
   const input = args[0];
   const init = args[1] || {};
   const url = requestUrl(input);

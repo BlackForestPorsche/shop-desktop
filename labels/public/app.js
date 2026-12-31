@@ -5,6 +5,11 @@ import { normalizeCopies } from "/shared/copies.mjs";
 
 const $ = (id) => document.getElementById(id);
 
+function labelsHeaders(extra = {}) {
+  const secret = String(window.__BF_LABELS_SECRET__ || "");
+  return secret ? { ...extra, "x-blackforest-bridge-secret": secret } : extra;
+}
+
 const measureCanvas = document.createElement("canvas");
 const measureCtx = measureCanvas.getContext("2d");
 
@@ -616,7 +621,7 @@ async function save() {
   localStorage.setItem("label-connect", JSON.stringify({ docs, activeId: state.activeId }));
   await fetch("/api/labels", {
     method: "PUT",
-    headers: { "content-type": "application/json" },
+    headers: labelsHeaders({ "content-type": "application/json" }),
     body: JSON.stringify({ docs, activeId: state.activeId }),
   }).catch(() => {});
 }
@@ -661,13 +666,13 @@ async function printLabel() {
     const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
     const response = await fetch("/api/print", {
       method: "POST",
-      headers: {
+      headers: labelsHeaders({
         "content-type": "image/png",
         "x-page-size": media.key,
         "x-width-pt": String(media.widthPt),
         "x-height-pt": String(media.heightPt),
         "x-copies": String(copies),
-      },
+      }),
       body: blob,
     });
     const payload = await response.json().catch(() => ({}));

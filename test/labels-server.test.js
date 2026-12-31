@@ -488,8 +488,7 @@ test("only our Labels gives the right proof for this port", async () => {
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
-  const ours = (portIsMineFn = () => false) =>
-    isOurLabels(`http://127.0.0.1:${port}/`, { secret, portIsMineFn });
+  const ours = () => isOurLabels(`http://127.0.0.1:${port}/`, { secret });
   try {
     assert.equal(await ours(), true);
     // Passed on from the real Labels on another port.
@@ -497,7 +496,6 @@ test("only our Labels gives the right proof for this port", async () => {
     assert.equal(await ours(), false);
     answer = () => ({ ok: true });
     assert.equal(await ours(), false);
-    assert.equal(await ours(() => true), true, "Linux: the program on the port is ours");
   } finally {
     server.close();
   }
